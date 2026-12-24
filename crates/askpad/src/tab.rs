@@ -16,6 +16,8 @@ use askpad_core::{
     variables::{Problem, Scopes},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{request_panel::Section, response_panel::Shown};
 
 pub enum ResponseState {
@@ -52,7 +54,7 @@ impl Context {
 }
 
 /// Where a request is saved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub root: PathBuf,
     pub path: PathBuf,
@@ -61,6 +63,36 @@ pub struct Source {
 impl Source {
     pub fn is(&self, root: &Path, path: &Path) -> bool {
         self.root == root && self.path == path
+    }
+}
+
+/// A tab as it is kept until the next start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTab {
+    source: Option<Source>,
+    /// The edited request and the version on disk that it is based on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<Box<(Request, Request)>>,
+}
+
+impl SavedTab {
+    /// `None` if nothing is left of it.
+    pub fn restore(self, id: u64, find: impl Fn(&Source) -> Option<Request>) -> Option<Tab> {
+        let current = self.source.as_ref().and_then(find);
+        match (self.source, self.draft, current) {
+            (Some(source), None, Some(current)) => Some(Tab::open(id, source, current)),
+            (Some(source), Some(draft), Some(current)) => {
+                let (request, saved) = *draft;
+                let mut tab = Tab {
+                    saved,
+                    ..Tab::open(id, source, request)
+                };
+                tab.refresh(&current);
+                Some(tab)
+            }
+            (_, Some(draft), _) => Some(Tab::new(id, draft.0)),
+            (_, None, _) => None,
+        }
     }
 }
 
@@ -99,6 +131,26 @@ impl Tab {
             source: Some(source),
             saved: request.clone(),
             ..Self::new(id, request)
+        }
+    }
+
+    pub fn to_saved(&self) -> SavedTab {
+        SavedTab {
+            source: self.source.clone(),
+            draft: self
+                .is_changed()
+                .then(|| Box::new((self.request.clone(), self.saved.clone()))),
+        }
+    }
+
+    /// Takes over the version that is on disk now, unless there are own changes.
+    pub fn refresh(&mut self, current: &Request) {
+        if !self.is_changed() && self.request != *current {
+            self.request = current.clone();
+            self.check_json();
+        }
+        if self.request == *current {
+            self.saved = current.clone();
         }
     }
 

@@ -3,17 +3,19 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use askpad_core::{
-    http::{Engine, Event},
+    http::{self, Engine},
     local::{LocalStore, default_collections_dir},
     model::{Body, Collection, PartValue, Request},
     state,
     storage::{Error, Store},
 };
 use eframe::egui::{
-    self, Align, CentralPanel, ComboBox, Context, Frame, Key, Layout, Margin, Modifiers, Panel, Ui,
+    self, Align, CentralPanel, ComboBox, Context, Event, Frame, Key, Layout, Margin, Modifiers,
+    Panel, Ui,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +27,7 @@ use crate::{
     response_panel::Shown,
     settings::{self, Settings},
     sidebar,
-    tab::{self, ResponseState, Source, Tab},
+    tab::{self, ResponseState, SavedTab, Source, Tab},
     tab_bar, theme,
     toasts::{Toasts, Undo},
     workspace::{Entry, Workspace},
@@ -34,6 +36,8 @@ use crate::{
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
 const SESSION_FILE: &str = "session.json";
+/// Changes are written to the session at most this often.
+const SESSION_INTERVAL: Duration = Duration::from_secs(2);
 
 /// What is remembered between two starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +46,8 @@ struct Session {
     collections: Vec<PathBuf>,
     /// The folder that is suggested for a new collection.
     collections_dir: PathBuf,
+    tabs: Vec<SavedTab>,
+    active: usize,
 }
 
 impl Default for Session {
@@ -49,6 +55,8 @@ impl Default for Session {
         Self {
             collections: Vec::new(),
             collections_dir: default_collections_dir(),
+            tabs: Vec::new(),
+            active: 0,
         }
     }
 }
@@ -75,6 +83,7 @@ pub struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_tab: u64,
+    session_checked: Instant,
 }
 
 impl App {
@@ -84,6 +93,19 @@ impl App {
         let session: Session = local.load(SESSION_FILE).unwrap_or_default();
         let roots = session.collections.iter().cloned();
         let entries: Vec<_> = roots.map(|root| Entry::load(root, &local)).collect();
+        let workspace = Workspace { entries };
+        let find = |source: &Source| {
+            let stored = workspace.store(&source.root)?.request(&source.path)?;
+            Some(stored.value.clone())
+        };
+        let mut tabs: Vec<_> = (0..)
+            .zip(session.tabs.iter().cloned())
+            .filter_map(|(id, tab)| tab.restore(id, find))
+            .collect();
+        let next_tab = session.tabs.len() as u64;
+        if tabs.is_empty() {
+            tabs.push(Tab::new(next_tab, Request::default()));
+        }
         Ok(Self {
             engine: Engine::new(move || wake.request_repaint())?,
             local,
@@ -91,17 +113,22 @@ impl App {
             toasts: Toasts::default(),
             modal: None,
             settings: None,
-            workspace: Workspace { entries },
+            workspace,
+            active: session.active.min(tabs.len() - 1),
             session,
-            tabs: vec![Tab::new(0, Request::default())],
-            active: 0,
-            next_tab: 1,
+            tabs,
+            next_tab: next_tab + 1,
+            session_checked: Instant::now(),
         })
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.receive_responses();
         self.receive_paths(ui);
+        if ui.input(|input| input.events.contains(&Event::WindowFocused(true))) {
+            self.reload_collections();
+        }
+        self.keep_session(ui);
         if self.modal.is_none() && self.settings.is_none() {
             self.shortcuts(ui);
         }
@@ -420,6 +447,12 @@ impl App {
         match outcome {
             Outcome::Confirmed(modal) => self.confirmed(modal),
             Outcome::Discarded(Modal::CloseChanged { tab, .. }) => self.close(tab),
+            Outcome::Discarded(Modal::Conflict { tab, close, .. }) => {
+                self.load_from_disk(tab);
+                if close {
+                    self.close(tab);
+                }
+            }
             Outcome::Discarded(_) => {}
             Outcome::ChooseParent => {
                 self.dialogs
@@ -503,6 +536,7 @@ impl App {
                 }
             }
             Modal::CloseChanged { tab, .. } => self.save(tab, true),
+            Modal::Conflict { tab, close, .. } => self.write(tab, close, true),
         }
     }
 
@@ -545,21 +579,110 @@ impl App {
             });
             return;
         };
-        let request = tab.request.clone();
-        let saved = tab.saved.clone();
+        let name = tab.request.name.clone();
+        self.reload(&source.root);
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        if tab.source.is_none() {
+            // The file is gone, so the tab needs a new place.
+            self.save(id, close);
+            return;
+        }
+        let store = self.workspace.store(&source.root);
+        let current = store.and_then(|store| store.request(&source.path));
+        if current.is_some_and(|current| current.value == tab.saved) {
+            self.write(id, close, false);
+        } else {
+            self.modal = Some(Modal::Conflict {
+                tab: id,
+                name,
+                close,
+            });
+        }
+    }
+
+    /// Writes a tab to its file. With `force`, whatever is there is replaced.
+    fn write(&mut self, id: u64, close: bool, force: bool) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        let Some(source) = self.tabs[index].source.clone() else {
+            return;
+        };
+        let request = self.tabs[index].request.clone();
         let result = self.change(&source.root, |store| {
-            store.reload()?;
-            let current = store.request(&source.path).map(|stored| &stored.value);
-            if current != Some(&saved) {
-                return Err(Error::Conflict);
-            }
-            store.save_request(&source.path, &request, false)
+            store.save_request(&source.path, &request, force)
         });
         if result.is_some() {
             self.tabs[index].saved = request;
             if close {
                 self.close(id);
             }
+        }
+    }
+
+    fn load_from_disk(&mut self, id: u64) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let store = tab
+            .source
+            .as_ref()
+            .and_then(|source| Some((self.workspace.store(&source.root)?, &source.path)));
+        if let Some(stored) = store.and_then(|(store, path)| store.request(path)) {
+            tab.request = stored.value.clone();
+            tab.saved = stored.value.clone();
+            tab.check_json();
+        } else {
+            self.toasts.error("The file cannot be read");
+        }
+    }
+
+    /// Picks up what other programs, such as git, changed.
+    fn reload_collections(&mut self) {
+        let roots = self
+            .workspace
+            .entries
+            .iter()
+            .map(|entry| entry.root.clone());
+        for root in roots.collect::<Vec<_>>() {
+            self.reload(&root);
+        }
+    }
+
+    fn reload(&mut self, root: &Path) {
+        let Some(entry) = self.workspace.entry_mut(root) else {
+            return;
+        };
+        if !entry.reload(&self.local) {
+            return;
+        }
+        let Ok(store) = &entry.store else { return };
+        let mut gone = Vec::new();
+        for tab in &mut self.tabs {
+            let Some(source) = tab.source.as_ref().filter(|source| source.root == root) else {
+                continue;
+            };
+            if let Some(stored) = store.request(&source.path) {
+                tab.refresh(&stored.value);
+            } else if store.node(&source.path).is_none() {
+                gone.push(source.path.clone());
+            }
+        }
+        for path in gone {
+            self.detach(root, &path);
+        }
+    }
+
+    /// Saves open tabs and drafts, so that a crash loses at most a few seconds.
+    fn keep_session(&mut self, ui: &Ui) {
+        if ui.input(|input| !input.events.is_empty()) {
+            ui.ctx().request_repaint_after(SESSION_INTERVAL);
+        }
+        if self.session_checked.elapsed() >= SESSION_INTERVAL {
+            self.save_session();
         }
     }
 
@@ -661,12 +784,25 @@ impl App {
     }
 
     fn save_session(&mut self) {
-        self.session.collections = self
-            .workspace
-            .entries
-            .iter()
-            .map(|entry| entry.root.clone())
-            .collect();
+        self.session_checked = Instant::now();
+        let is_used = |tab: &&Tab| !tab.is_blank();
+        let entries = self.workspace.entries.iter();
+        let session = Session {
+            collections: entries.map(|entry| entry.root.clone()).collect(),
+            collections_dir: self.session.collections_dir.clone(),
+            active: self.tabs[..self.active].iter().filter(is_used).count(),
+            tabs: self
+                .tabs
+                .iter()
+                .filter(is_used)
+                .map(Tab::to_saved)
+                .collect(),
+        };
+        if session == self.session {
+            return;
+        }
+        // Remembered even if this fails, so that the message does not repeat all the time.
+        self.session = session;
         if let Err(error) = self.local.save(SESSION_FILE, &self.session) {
             self.toasts
                 .error(format!("Could not save the session: {error}"));
@@ -726,7 +862,7 @@ impl App {
     fn receive_responses(&mut self) {
         while let Some(event) = self.engine.poll() {
             match event {
-                Event::Finished { id, result } => {
+                http::Event::Finished { id, result } => {
                     let is_waiting = |tab: &&mut Tab| matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id);
                     if let Some(tab) = self.tabs.iter_mut().find(is_waiting) {
                         tab.response = match result {
@@ -735,7 +871,7 @@ impl App {
                         };
                     }
                 }
-                Event::Downloaded { id, result } => {
+                http::Event::Downloaded { id, result } => {
                     for tab in &mut self.tabs {
                         if tab.download == Some(id) {
                             tab.download = None;
@@ -816,5 +952,9 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         App::ui(self, ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session();
     }
 }

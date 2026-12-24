@@ -36,6 +36,22 @@ impl Entry {
         }
     }
 
+    /// Reads the collection again. Returns whether something changed.
+    pub fn reload(&mut self, local: &LocalStore) -> bool {
+        let Ok(store) = &mut self.store else {
+            *self = Self {
+                is_open: self.is_open,
+                open_folders: std::mem::take(&mut self.open_folders),
+                ..Self::load(self.root.clone(), local)
+            };
+            return true;
+        };
+        store.reload().unwrap_or_else(|error| {
+            self.store = Err(error);
+            true
+        })
+    }
+
     pub fn name(&self) -> String {
         match &self.store {
             Ok(store) => store.collection().name.clone(),

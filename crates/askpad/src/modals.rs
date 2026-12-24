@@ -45,6 +45,12 @@ pub enum Modal {
         tab: u64,
         name: String,
     },
+    /// The file was changed by another program since it was opened.
+    Conflict {
+        tab: u64,
+        name: String,
+        close: bool,
+    },
 }
 
 pub enum Outcome {
@@ -64,6 +70,7 @@ impl Modal {
             Self::Rename { .. } => "Rename",
             Self::SaveAs { .. } => "Save request",
             Self::CloseChanged { .. } => "Unsaved changes",
+            Self::Conflict { .. } => "Changed on disk",
         }
     }
 
@@ -74,6 +81,7 @@ impl Modal {
             }
             Self::Rename { .. } | Self::RenameCollection { .. } => "Rename",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
+            Self::Conflict { .. } => "Keep mine",
         }
     }
 
@@ -85,7 +93,7 @@ impl Modal {
             | Self::NewFolder { name, .. }
             | Self::Rename { name, .. }
             | Self::SaveAs { name, .. } => Some(name),
-            Self::CloseChanged { .. } => None,
+            Self::CloseChanged { .. } | Self::Conflict { .. } => None,
         }
     }
 
@@ -113,6 +121,12 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         ui.add_space(6.0);
         if let Modal::CloseChanged { name, .. } = current {
             ui.label(format!("\"{name}\" has changes that are not saved."));
+        }
+        if let Modal::Conflict { name, .. } = current {
+            ui.label(format!(
+                "Another program changed \"{name}\" while you were editing it. \
+                 Which version do you want?"
+            ));
         }
         if let Some(name) = current.name_mut() {
             submitted |= name_field(ui, name);
@@ -144,8 +158,13 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             let is_complete = current.is_complete();
             confirmed = ui.add_enabled(is_complete, button).clicked() || (is_complete && submitted);
             canceled = ui.button("Cancel").clicked();
-            if matches!(current, Modal::CloseChanged { .. }) {
-                discarded = ui.button("Discard changes").clicked();
+            let discard = match current {
+                Modal::CloseChanged { .. } => Some("Discard changes"),
+                Modal::Conflict { .. } => Some("Load from disk"),
+                _ => None,
+            };
+            if let Some(label) = discard {
+                discarded = ui.button(label).clicked();
             }
         });
     });

@@ -45,6 +45,13 @@ fn harness_in(dir: TempDir) -> TestHarness {
     harness
 }
 
+fn restart(mut harness: TestHarness) -> TestHarness {
+    let state = harness.state_mut();
+    eframe::App::on_exit(state.app.as_mut().unwrap(), None);
+    let dir = std::mem::replace(&mut state.dir, tempfile::tempdir().unwrap());
+    harness_in(dir)
+}
+
 fn request(harness: &mut TestHarness) -> &mut Request {
     harness.state_mut().app.as_mut().unwrap().request_mut()
 }
@@ -238,10 +245,13 @@ fn requests_are_created_edited_and_saved() {
     let saved = store.request("login.json".as_ref()).unwrap();
     assert_eq!(saved.value.url, "https://a.io/login");
 
-    // Everything is back after a restart.
-    let dir = std::mem::replace(&mut harness.state_mut().dir, tempfile::tempdir().unwrap());
-    drop(harness);
-    let mut harness = harness_in(dir);
+    // Everything is back after a restart, including what was not saved.
+    fill(&mut harness, "URL", "https://a.io/draft");
+    let mut harness = restart(harness);
+    assert_eq!(request(&mut harness).url, "https://a.io/draft");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run();
+    click(&mut harness, "Discard changes");
     click(&mut harness, "Login");
     assert_eq!(request(&mut harness).url, "https://a.io/login");
 }
@@ -407,4 +417,67 @@ fn names_are_completed() {
     harness.event(Event::Text("e".into()));
     harness.run();
     assert_eq!(request(&mut harness).url, "https://{{host}}/{{host}}{{be");
+}
+
+/// Changes a request like another program would.
+fn change_on_disk(harness: &TestHarness, path: &str, url: &str) {
+    let mut store = collection(harness, "api");
+    let mut request = store.request(path.as_ref()).unwrap().value.clone();
+    request.url = url.into();
+    store.save_request(path.as_ref(), &request, false).unwrap();
+}
+
+#[test]
+fn changes_of_other_programs_are_noticed() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "One");
+    change_on_disk(&harness, "one.json", "https://theirs");
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    assert_eq!(request(&mut harness).url, "https://theirs");
+
+    // Own changes are kept until the user decides.
+    fill(&mut harness, "URL", "https://ours");
+    change_on_disk(&harness, "one.json", "https://theirs/2");
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    assert_eq!(request(&mut harness).url, "https://ours");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    click(&mut harness, "Load from disk");
+    assert_eq!(request(&mut harness).url, "https://theirs/2");
+
+    fill(&mut harness, "URL", "https://ours");
+    change_on_disk(&harness, "one.json", "https://theirs/3");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    click(&mut harness, "Keep mine");
+    let url = |harness: &TestHarness| {
+        let store = collection(harness, "api");
+        store
+            .request("one.json".as_ref())
+            .unwrap()
+            .value
+            .url
+            .clone()
+    };
+    assert_eq!(url(&harness), "https://ours");
+}
+
+#[test]
+fn a_draft_survives_the_loss_of_its_file() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "One");
+    fill(&mut harness, "URL", "https://ours");
+    let trash = harness.state().dir.path().join("other-trash");
+    collection(&harness, "api")
+        .delete("one.json".as_ref(), &trash)
+        .unwrap();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    assert_eq!(names(&harness, "api"), [""; 0]);
+    click(&mut harness, "Save");
+    assert_eq!(names(&harness, "api"), ["One"]);
 }
