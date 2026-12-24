@@ -1,5 +1,8 @@
 //! Requests, collections, variables and HTTP for askpad. Contains no UI code.
 
+pub mod document;
+pub mod json;
+
 /// Release version. The release workflow sets `ASKPAD_VERSION` from the git tag;
 /// other builds fall back to the version in `Cargo.toml`.
 pub const VERSION: &str = match option_env!("ASKPAD_VERSION") {

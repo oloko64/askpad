@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-
+use askpad::app::App;
 use eframe::egui;
 
 fn main() -> eframe::Result {
@@ -21,5 +20,5 @@ fn main() -> eframe::Result {
             .with_min_inner_size([720.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native("askpad", options, Box::new(|_| Ok(Box::new(app::App))))
+    eframe::run_native("askpad", options, Box::new(|_| Ok(Box::new(App))))
 }

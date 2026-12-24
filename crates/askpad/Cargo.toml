@@ -11,5 +11,8 @@ repository.workspace = true
 askpad-core.workspace = true
 eframe.workspace = true
 
+[dev-dependencies]
+egui_kittest.workspace = true
+
 [lints]
 workspace = true
