@@ -3,13 +3,12 @@
 use askpad_core::{
     json,
     model::{ApiKeyPlacement, Auth, Body, Part, PartValue, Request},
-    prepare::prepare,
 };
 use eframe::egui::{self, Button, ComboBox, DragValue, RichText, ScrollArea, TextStyle, Ui};
 
 use crate::{
-    fields::{code_field, key_value_table, remove_button, secret_field, text_field},
-    tab::{ResponseState, Tab},
+    fields::{code_field, remove_button, secret_field, table, text_field},
+    tab::{Context, ResponseState, Tab},
     theme,
 };
 
@@ -21,6 +20,7 @@ pub enum Section {
     Headers,
     Auth,
     Body,
+    Variables,
     Options,
 }
 
@@ -34,7 +34,7 @@ pub enum Action {
     ChoosePartFile(usize),
 }
 
-pub fn url_bar(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
+pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> {
     let mut action = None;
     let loading = matches!(tab.response, ResponseState::Loading { .. });
     ui.horizontal(|ui| {
@@ -92,7 +92,7 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             action = Some(Action::Save);
         }
     });
-    preview(ui, &tab.request);
+    preview(ui, &tab.request, context);
     action
 }
 
@@ -133,14 +133,13 @@ fn method_menu(ui: &mut Ui, method: &mut String) {
 }
 
 /// Shows the URL that is sent when it differs from the typed one.
-fn preview(ui: &mut Ui, request: &Request) {
+fn preview(ui: &mut Ui, request: &Request, context: &Context) {
     if request.url.trim().is_empty() {
         return;
     }
-    let Ok(prepared) = prepare(request) else {
+    let Some(url) = context.preview_url(request) else {
         return;
     };
-    let url = prepared.url.to_string();
     if url.trim_end_matches('/') == request.url.trim().trim_end_matches('/') {
         return;
     }
@@ -167,6 +166,10 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             marked("Body", !matches!(request.body, Body::None)),
         ),
         (
+            Section::Variables,
+            count("Variables", request.variables.len()),
+        ),
+        (
             Section::Options,
             marked(
                 "Options",
@@ -183,13 +186,19 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
 
     match tab.section {
         Section::Params => scrolled(ui, "params", |ui| {
-            key_value_table(ui, "params", &mut tab.request.params, "Value");
+            table(ui, "params", &mut tab.request.params, "Value", false);
         }),
         Section::Headers => scrolled(ui, "headers", |ui| {
-            key_value_table(ui, "headers", &mut tab.request.headers, "Value");
+            table(ui, "headers", &mut tab.request.headers, "Value", false);
         }),
-        Section::Auth => scrolled(ui, "auth", |ui| auth_editor(ui, &mut tab.request.auth)),
+        Section::Auth => scrolled(ui, "auth", |ui| {
+            auth_editor(ui, &mut tab.request.auth, true);
+        }),
         Section::Body => action = body_editor(ui, tab),
+        Section::Variables => scrolled(ui, "variables", |ui| {
+            ui.weak("Only for this request. They win over the environment and the collection.");
+            table(ui, "variables", &mut tab.request.variables, "Value", false);
+        }),
         Section::Options => scrolled(ui, "options", |ui| options_editor(ui, &mut tab.request)),
     }
     action
@@ -218,7 +227,8 @@ fn scrolled(ui: &mut Ui, id: &str, add_contents: impl FnOnce(&mut Ui)) {
         .show(ui, add_contents);
 }
 
-pub fn auth_editor(ui: &mut Ui, auth: &mut Auth) {
+/// `inherit` offers to use the auth of the collection.
+pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, inherit: bool) {
     let label = |auth: &Auth| match auth {
         Auth::Inherit => "From collection",
         Auth::None => "No auth",
@@ -246,7 +256,7 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth) {
         .width(150.0)
         .selected_text(label(auth))
         .show_ui(ui, |ui| {
-            for choice in choices {
+            for choice in choices.into_iter().skip(usize::from(!inherit)) {
                 let selected = std::mem::discriminant(auth) == std::mem::discriminant(&choice);
                 if ui.selectable_label(selected, label(&choice)).clicked() && !selected {
                     *auth = choice;
@@ -404,7 +414,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 code_field(ui, "GraphQL query", query, "query { me { id } }", false).changed();
         }
         Body::Form { fields } => scrolled(ui, "form", |ui| {
-            key_value_table(ui, "form", fields, "Value");
+            table(ui, "form", fields, "Value", false);
         }),
         Body::Multipart { parts } => scrolled(ui, "multipart", |ui| {
             action = multipart_editor(ui, parts);

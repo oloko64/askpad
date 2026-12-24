@@ -5,20 +5,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use askpad_core::storage::{Error, Store};
+use askpad_core::{
+    local::LocalStore,
+    state::{self, State},
+    storage::{Error, Store},
+};
 
 pub struct Entry {
     pub root: PathBuf,
     pub store: Result<Store, Error>,
+    pub state: State,
     pub is_open: bool,
     /// Folders whose content is visible.
     pub open_folders: HashSet<PathBuf>,
 }
 
 impl Entry {
-    pub fn load(root: PathBuf) -> Self {
+    pub fn load(root: PathBuf, local: &LocalStore) -> Self {
+        let store = Store::load(&root);
+        let saved = store
+            .as_ref()
+            .ok()
+            .and_then(|store| local.load(&state::file_name(store.id())));
         Self {
-            store: Store::load(&root),
+            store,
+            state: saved.unwrap_or_default(),
             root,
             is_open: true,
             open_folders: HashSet::new(),
@@ -46,9 +57,12 @@ impl Workspace {
         self.entries.iter_mut().find(|entry| entry.root == root)
     }
 
+    pub fn entry(&self, root: &Path) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.root == root)
+    }
+
     pub fn store(&self, root: &Path) -> Option<&Store> {
-        let entry = self.entries.iter().find(|entry| entry.root == root)?;
-        entry.store.as_ref().ok()
+        self.entry(root)?.store.as_ref().ok()
     }
 
     pub fn store_mut(&mut self, root: &Path) -> Result<&mut Store, Error> {
@@ -61,16 +75,16 @@ impl Workspace {
     }
 
     /// Opens a collection. Opening it a second time changes nothing.
-    pub fn open(&mut self, root: &Path) -> Result<(), Error> {
+    pub fn open(&mut self, root: &Path, local: &LocalStore) -> Result<(), Error> {
         let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
         if self.entries.iter().any(|entry| entry.root == root) {
             return Ok(());
         }
-        let store = Store::load(&root)?;
-        self.entries.push(Entry {
-            store: Ok(store),
-            ..Entry::load(root)
-        });
+        let entry = Entry::load(root, local);
+        if let Err(error) = &entry.store {
+            return Err(error.clone());
+        }
+        self.entries.push(entry);
         Ok(())
     }
 

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use askpad::app::App;
 use askpad_core::{
     local::LocalStore,
-    model::{ApiKeyPlacement, Auth, Body, KeyValue, Part, PartValue, Request},
+    model::{ApiKeyPlacement, Auth, Body, KeyValue, Part, PartValue, Request, Variable},
     storage::Store,
 };
 use eframe::egui::{Event, Key, Modifiers, accesskit::Role};
@@ -160,7 +160,7 @@ fn a_running_request_can_be_canceled() {
 fn every_editor_is_accessible() {
     let mut harness = harness();
     harness.run();
-    for section in ["Params", "Headers", "Options"] {
+    for section in ["Params", "Headers", "Variables", "Options"] {
         harness.get_by_label(section).click();
         harness.run();
     }
@@ -324,4 +324,87 @@ fn closing_a_changed_tab_asks_first() {
     harness.run();
     click(&mut harness, "Discard changes");
     assert_eq!(request(&mut harness).url, "");
+}
+
+/// Types into the last, empty row of the table on screen.
+fn add_row(harness: &mut TestHarness, name: &str, value: &str) {
+    for (hint, text) in [("Name", name), ("Value", value)] {
+        let fields: Vec<_> = harness
+            .get_all_by(|node| node.placeholder() == Some(hint))
+            .collect();
+        // Typing the name adds a new empty row below.
+        let index = fields.len() - if hint == "Name" { 1 } else { 2 };
+        fields[index].focus();
+        drop(fields);
+        harness.run();
+        harness.event(Event::Paste(text.into()));
+        harness.run();
+    }
+}
+
+#[test]
+fn variables_are_used_and_can_differ_per_environment() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Login");
+    fill(&mut harness, "URL", "{{host}}/x/{{id}}");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "{{host}} is not defined");
+    harness.get_by_label("{{id}} is not defined");
+
+    choose(&mut harness, "Api", "Settings…");
+    add_row(&mut harness, "host", &server.uri());
+    add_row(&mut harness, "id", "1");
+    click(&mut harness, "Add environment");
+    fill(&mut harness, "Environment name", "Dev");
+    add_row(&mut harness, "id", "2");
+    harness.get_all_by_label("🔓").next().unwrap().click();
+    harness.run();
+    click(&mut harness, "Save");
+
+    let store = collection(&harness, "api");
+    let id = &store.environment("dev.json").unwrap().variables[0];
+    assert!(id.secret && id.value.is_empty(), "{id:?}");
+
+    // The first environment is selected when it is created.
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness
+        .get_by_role_and_label(Role::ComboBox, "Environment")
+        .click();
+    harness.run();
+    click(&mut harness, "No environment");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    let paths: Vec<_> = received.iter().map(|r| r.url.path()).collect();
+    assert_eq!(paths, ["/x/2", "/x/1"]);
+}
+
+#[test]
+fn names_are_completed() {
+    let mut harness = harness();
+    request(&mut harness).variables =
+        vec![Variable::new("bearer", "x"), Variable::new("host", "y")];
+    harness.get_by_label("URL").focus();
+    harness.run();
+    harness.event(Event::Text("https://{{ho".into()));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.event(Event::Text("/{{".into()));
+    harness.run();
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    harness.key_press(Key::Tab);
+    harness.run();
+    assert_eq!(request(&mut harness).url, "https://{{host}}/{{host}}");
+    harness.event(Event::Text("{{b".into()));
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.event(Event::Text("e".into()));
+    harness.run();
+    assert_eq!(request(&mut harness).url, "https://{{host}}/{{host}}{{be");
 }

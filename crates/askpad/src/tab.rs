@@ -2,24 +2,53 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
 use askpad_core::{
     http::{Engine, SendId},
     json,
-    model::{Body, KeyValue, Request},
-    prepare::prepare,
+    model::{Body, Collection, KeyValue, Request},
+    prepare::{PreparedRequest, prepare},
+    resolve::{preview, resolve},
     url::split_query,
+    variables::{Problem, Scopes},
 };
 
 use crate::{request_panel::Section, response_panel::Shown};
 
 pub enum ResponseState {
     Empty,
-    Loading { id: SendId, since: Instant },
+    Loading {
+        id: SendId,
+        since: Instant,
+    },
     Failed(String),
+    /// Not sent, because of its variables.
+    Blocked(Vec<Problem>),
     Done(Box<Shown>),
+}
+
+/// What surrounds a request: its collection and the variables it can use.
+#[derive(Default)]
+pub struct Context {
+    pub collection: Option<Collection>,
+    pub scopes: Arc<Scopes>,
+}
+
+impl Context {
+    /// The address that is sent, for showing it while it is typed.
+    pub fn preview_url(&self, request: &Request) -> Option<String> {
+        let only_url = Request {
+            url: request.url.clone(),
+            params: request.params.clone(),
+            auth: request.auth.clone(),
+            ..Request::default()
+        };
+        let resolved = preview(&only_url, self.collection.as_ref(), &self.scopes);
+        Some(prepare(&resolved.request).ok()?.url.to_string())
+    }
 }
 
 /// Where a request is saved.
@@ -82,16 +111,29 @@ impl Tab {
         self.source.is_none() && !self.is_changed()
     }
 
-    pub fn send(&mut self, engine: &mut Engine) {
+    /// Sends the request. With `force`, unknown variables are sent as they are written.
+    pub fn send(&mut self, engine: &mut Engine, context: &Context, force: bool) {
         self.move_query_to_params();
         self.cancel(engine);
-        self.response = match prepare(&self.request) {
+        self.response = match self.prepare(context, force) {
             Ok(request) => ResponseState::Loading {
                 id: engine.send(request),
                 since: Instant::now(),
             },
-            Err(error) => ResponseState::Failed(error),
+            Err(state) => state,
         };
+    }
+
+    pub fn prepare(
+        &self,
+        context: &Context,
+        force: bool,
+    ) -> Result<PreparedRequest, ResponseState> {
+        let resolved = resolve(&self.request, context.collection.as_ref(), &context.scopes);
+        if !resolved.problems.is_empty() && !force {
+            return Err(ResponseState::Blocked(resolved.problems));
+        }
+        prepare(&resolved.request).map_err(ResponseState::Failed)
     }
 
     pub fn cancel(&mut self, engine: &mut Engine) {

@@ -1,24 +1,31 @@
 //! Ties the panels, the collections, the HTTP engine and the dialogs together.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use askpad_core::{
     http::{Engine, Event},
     local::{LocalStore, default_collections_dir},
     model::{Body, Collection, PartValue, Request},
-    prepare::prepare,
+    state,
     storage::{Error, Store},
 };
-use eframe::egui::{self, CentralPanel, Context, Frame, Key, Margin, Modifiers, Panel, Ui};
+use eframe::egui::{
+    self, Align, CentralPanel, ComboBox, Context, Frame, Key, Layout, Margin, Modifiers, Panel, Ui,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     dialogs::Dialogs,
+    fields,
     modals::{self, Modal, Outcome},
     request_panel, response_panel,
     response_panel::Shown,
+    settings::{self, Settings},
     sidebar,
-    tab::{ResponseState, Source, Tab},
+    tab::{self, ResponseState, Source, Tab},
     tab_bar, theme,
     toasts::{Toasts, Undo},
     workspace::{Entry, Workspace},
@@ -62,6 +69,7 @@ pub struct App {
     dialogs: Dialogs<Purpose>,
     toasts: Toasts,
     modal: Option<Modal>,
+    settings: Option<Settings>,
     workspace: Workspace,
     /// Never empty.
     tabs: Vec<Tab>,
@@ -74,16 +82,16 @@ impl App {
         theme::install(ctx);
         let wake = ctx.clone();
         let session: Session = local.load(SESSION_FILE).unwrap_or_default();
-        let entries = session.collections.iter().cloned().map(Entry::load);
+        let roots = session.collections.iter().cloned();
+        let entries: Vec<_> = roots.map(|root| Entry::load(root, &local)).collect();
         Ok(Self {
             engine: Engine::new(move || wake.request_repaint())?,
             local,
             dialogs: Dialogs::default(),
             toasts: Toasts::default(),
             modal: None,
-            workspace: Workspace {
-                entries: entries.collect(),
-            },
+            settings: None,
+            workspace: Workspace { entries },
             session,
             tabs: vec![Tab::new(0, Request::default())],
             active: 0,
@@ -94,9 +102,11 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.receive_responses();
         self.receive_paths(ui);
-        if self.modal.is_none() {
+        if self.modal.is_none() && self.settings.is_none() {
             self.shortcuts(ui);
         }
+        let context = self.context(self.active);
+        fields::set_scopes(ui.ctx(), context.scopes.clone());
 
         let frame = Frame::side_top_panel(ui.style()).inner_margin(Margin::same(10));
         Panel::left("sidebar")
@@ -114,16 +124,27 @@ impl App {
 
         let frame = Frame::central_panel(ui.style()).inner_margin(Margin::same(10));
         CentralPanel::default().frame(frame).show(ui, |ui| {
-            match tab_bar::ui(ui, &self.tabs, self.tab().id) {
-                Some(tab_bar::Action::Select(id)) => self.select(id),
-                Some(tab_bar::Action::Close(id)) => self.ask_to_close(id),
-                Some(tab_bar::Action::New) => self.new_tab(),
-                None => {}
-            }
+            let row = egui::vec2(ui.available_width(), 28.0);
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                self.environment_menu(ui);
+                ui.with_layout(
+                    Layout::left_to_right(Align::Center),
+                    |ui| match tab_bar::ui(ui, &self.tabs, self.tab().id) {
+                        Some(tab_bar::Action::Select(id)) => self.select(id),
+                        Some(tab_bar::Action::Close(id)) => self.ask_to_close(id),
+                        Some(tab_bar::Action::New) => self.new_tab(),
+                        None => {}
+                    },
+                );
+            });
             ui.add_space(2.0);
             let id = self.tab().id;
-            ui.push_id(id, |ui| self.request_and_response(ui));
+            ui.push_id(id, |ui| self.request_and_response(ui, &context));
         });
+
+        if settings::show(ui.ctx(), &mut self.settings) {
+            self.save_settings();
+        }
 
         if let Some(outcome) = modals::show(ui.ctx(), &mut self.modal, &self.workspace) {
             self.answered(ui, outcome);
@@ -138,7 +159,7 @@ impl App {
             ui.input_mut(|input: &mut egui::InputState| input.consume_key(Modifiers::COMMAND, key))
         };
         if pressed(Key::Enter) {
-            self.send();
+            self.send(false);
         }
         if pressed(Key::S) {
             self.save(self.tab().id, false);
@@ -151,9 +172,9 @@ impl App {
         }
     }
 
-    fn request_and_response(&mut self, ui: &mut Ui) {
+    fn request_and_response(&mut self, ui: &mut Ui, context: &tab::Context) {
         let active = self.active;
-        let action = request_panel::url_bar(ui, &mut self.tabs[active]);
+        let action = request_panel::url_bar(ui, &mut self.tabs[active], context);
         self.request_action(ui, action);
         ui.add_space(4.0);
 
@@ -203,6 +224,7 @@ impl App {
             Some(response_panel::Action::Download) => {
                 self.choose_target(ui, Purpose::Download { tab });
             }
+            Some(response_panel::Action::SendAnyway) => self.send(true),
             None => {}
         }
     }
@@ -217,7 +239,7 @@ impl App {
     fn request_action(&mut self, ui: &Ui, action: Option<request_panel::Action>) {
         let tab = self.tab().id;
         match action {
-            Some(request_panel::Action::Send) => self.send(),
+            Some(request_panel::Action::Send) => self.send(false),
             Some(request_panel::Action::Cancel) => self.tabs[self.active].cancel(&mut self.engine),
             Some(request_panel::Action::Save) => self.save(tab, false),
             Some(request_panel::Action::ChooseBodyFile) => {
@@ -231,8 +253,97 @@ impl App {
         }
     }
 
-    fn send(&mut self) {
-        self.tabs[self.active].send(&mut self.engine);
+    fn send(&mut self, force: bool) {
+        let context = self.context(self.active);
+        self.tabs[self.active].send(&mut self.engine, &context, force);
+    }
+
+    fn context(&self, index: usize) -> tab::Context {
+        let tab = &self.tabs[index];
+        let entry = tab
+            .source
+            .as_ref()
+            .and_then(|source| self.workspace.entry(&source.root));
+        let store = entry.and_then(|entry| entry.store.as_ref().ok());
+        let state = entry.map(|entry| entry.state.clone()).unwrap_or_default();
+        tab::Context {
+            collection: store.map(|store| store.collection().clone()),
+            scopes: Arc::new(state.scopes(&tab.request, store)),
+        }
+    }
+
+    /// Selects the environment of the collection of the open request.
+    fn environment_menu(&mut self, ui: &mut Ui) {
+        let Some(root) = self.tab().source.as_ref().map(|s| s.root.clone()) else {
+            return;
+        };
+        let Some(entry) = self.workspace.entry(&root) else {
+            return;
+        };
+        let Ok(store) = &entry.store else { return };
+        let old = entry.state.environment.clone();
+        let mut selected = old.clone();
+        let name = old
+            .as_ref()
+            .and_then(|file| store.environment(file))
+            .map_or("No environment", |environment| &environment.name);
+        let mut edit = false;
+        ComboBox::from_id_salt("environment")
+            .width(130.0)
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, None, "No environment");
+                for environment in store.environments() {
+                    if let Ok(stored) = &environment.environment {
+                        let file = Some(environment.file.clone());
+                        ui.selectable_value(&mut selected, file, &stored.value.name);
+                    }
+                }
+                ui.separator();
+                edit = ui.button("Edit environments…").clicked();
+            })
+            .response
+            .accessible_name("Environment");
+        if edit {
+            self.settings =
+                Settings::new(entry).map(|settings| settings.show_environment(old.as_deref()));
+        }
+        if selected != old {
+            if let Some(entry) = self.workspace.entry_mut(&root) {
+                entry.state.environment = selected;
+            }
+            self.save_state(&root);
+        }
+    }
+
+    fn save_state(&mut self, root: &Path) {
+        let Some(entry) = self.workspace.entry(root) else {
+            return;
+        };
+        let Ok(store) = &entry.store else { return };
+        let saved = self.local.save(&state::file_name(store.id()), &entry.state);
+        if let Err(error) = saved {
+            self.toasts
+                .error(format!("Could not save the values: {error}"));
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let Some(settings) = self.settings.take() else {
+            return;
+        };
+        let trash = self.local.trash();
+        let Some(entry) = self.workspace.entry_mut(&settings.root) else {
+            return;
+        };
+        let Ok(store) = &mut entry.store else { return };
+        match settings.save(store, &mut entry.state, &trash) {
+            Ok(()) => self.save_state(&settings.root),
+            Err(error) => {
+                self.toasts.error(error.to_string());
+                self.settings = Some(settings);
+            }
+        }
     }
 
     fn sidebar_action(&mut self, ui: &Ui, action: sidebar::Action) {
@@ -258,6 +369,9 @@ impl App {
                     .entry_mut(&root)
                     .map_or_else(String::new, |entry| entry.name());
                 self.modal = Some(Modal::RenameCollection { root, name });
+            }
+            Action::Settings(root) => {
+                self.settings = self.workspace.entry(&root).and_then(Settings::new);
             }
             Action::Open { root, path } => self.open(root, path),
             Action::NewRequest { root, folder } => {
@@ -540,7 +654,7 @@ impl App {
     }
 
     fn open_collection(&mut self, root: &Path) {
-        match self.workspace.open(root) {
+        match self.workspace.open(root, &self.local) {
             Ok(()) => self.save_session(),
             Err(error) => self.toasts.error(error.to_string()),
         }
@@ -662,6 +776,7 @@ impl App {
     }
 
     fn use_path(&mut self, index: usize, purpose: &Purpose, path: PathBuf) {
+        let context = self.context(index);
         let tab = &mut self.tabs[index];
         match (purpose, &mut tab.request.body) {
             (Purpose::BodyFile { .. }, Body::File { path: target, .. }) => {
@@ -673,9 +788,9 @@ impl App {
                 }
             }
             (Purpose::SaveBody { .. }, _) => self.save_body(index, &path),
-            (Purpose::Download { .. }, _) => match prepare(&tab.request) {
+            (Purpose::Download { .. }, _) => match tab.prepare(&context, true) {
                 Ok(request) => tab.download = Some(self.engine.download(request, path)),
-                Err(error) => self.toasts.error(error),
+                Err(state) => tab.response = state,
             },
             _ => {}
         }

@@ -4,6 +4,7 @@ mod fields;
 mod modals;
 mod request_panel;
 mod response_panel;
+mod settings;
 mod sidebar;
 mod tab;
 mod tab_bar;

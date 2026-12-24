@@ -1,0 +1,331 @@
+//! The window for the variables, headers and auth of a collection and for its
+//! environments. Nothing changes until "Save" is pressed.
+
+use std::{path::PathBuf, sync::Arc};
+
+use askpad_core::{
+    model::{Auth, Environment, KeyValue, Variable},
+    state::{COLLECTION_SCOPE, State, Values, environment_scope},
+    storage::{Error, Store},
+    variables::{Scopes, Source},
+};
+use eframe::egui::{
+    self, Align, Button, Context, Id, Label, Layout, RichText, ScrollArea, TextEdit, Ui,
+};
+
+use crate::{
+    fields::{self, remove_button, table},
+    request_panel::auth_editor,
+    workspace::Entry,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Collection,
+    Environment(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Variables,
+    Headers,
+    Auth,
+}
+
+struct EnvironmentDraft {
+    /// `None` until it is saved for the first time.
+    file: Option<String>,
+    name: String,
+    variables: Vec<Variable>,
+    captured: Values,
+}
+
+pub struct Settings {
+    pub root: PathBuf,
+    page: Page,
+    section: Section,
+    title: String,
+    variables: Vec<Variable>,
+    captured: Values,
+    headers: Vec<KeyValue>,
+    auth: Auth,
+    environments: Vec<EnvironmentDraft>,
+    removed: Vec<String>,
+}
+
+impl Settings {
+    pub fn new(entry: &Entry) -> Option<Self> {
+        let store = entry.store.as_ref().ok()?;
+        let collection = store.collection();
+        let (variables, captured) = entry.state.load(COLLECTION_SCOPE, &collection.variables);
+        let environments = store.environments().iter().filter_map(|environment| {
+            let file = &environment.file;
+            let value = &environment.environment.as_ref().ok()?.value;
+            let (variables, captured) =
+                entry.state.load(&environment_scope(file), &value.variables);
+            Some(EnvironmentDraft {
+                file: Some(file.clone()),
+                name: value.name.clone(),
+                variables,
+                captured,
+            })
+        });
+        Some(Self {
+            root: entry.root.clone(),
+            page: Page::Collection,
+            section: Section::Variables,
+            title: collection.name.clone(),
+            variables,
+            captured,
+            headers: collection.headers.clone(),
+            auth: collection.auth.clone(),
+            environments: environments.collect(),
+            removed: Vec::new(),
+        })
+    }
+
+    /// Opens the page of an environment, or of a new one if there is none.
+    pub fn show_environment(mut self, file: Option<&str>) -> Self {
+        let index = self
+            .environments
+            .iter()
+            .position(|environment| environment.file.as_deref() == file);
+        match index {
+            Some(index) => self.page = Page::Environment(index),
+            None if self.environments.is_empty() => self.add_environment(),
+            None => self.page = Page::Environment(0),
+        }
+        self
+    }
+
+    fn add_environment(&mut self) {
+        self.environments.push(EnvironmentDraft {
+            file: None,
+            name: "New environment".into(),
+            variables: Vec::new(),
+            captured: Values::new(),
+        });
+        self.page = Page::Environment(self.environments.len() - 1);
+    }
+
+    /// The variables that the fields on the open page can use.
+    fn scopes(&self) -> Scopes {
+        let with_captured = |variables: &[Variable], captured: &Values| {
+            let mut state = State::default();
+            state.values.insert(String::new(), captured.clone());
+            state.apply("", variables)
+        };
+        let mut scopes = Scopes::default();
+        if let Page::Environment(index) = self.page
+            && let Some(environment) = self.environments.get(index)
+        {
+            scopes.add(
+                Source::Environment(environment.name.clone()),
+                &with_captured(&environment.variables, &environment.captured),
+            );
+        }
+        scopes.add(
+            Source::Collection,
+            &with_captured(&self.variables, &self.captured),
+        );
+        scopes
+    }
+
+    /// Writes everything. The state is changed only if all files were written.
+    pub fn save(
+        &self,
+        store: &mut Store,
+        state: &mut State,
+        trash: &std::path::Path,
+    ) -> Result<(), Error> {
+        let mut new_state = state.clone();
+        let public = new_state.store(COLLECTION_SCOPE, &self.variables, &self.captured);
+        store.update_collection(|collection| {
+            collection.variables = public;
+            collection.headers.clone_from(&self.headers);
+            collection.auth = self.auth.clone();
+        })?;
+        for file in &self.removed {
+            store.delete_environment(file, trash)?;
+            new_state.values.remove(&environment_scope(file));
+            if new_state.environment.as_ref() == Some(file) {
+                new_state.environment = None;
+            }
+        }
+        for draft in &self.environments {
+            let name = match draft.name.trim() {
+                "" => "Unnamed",
+                name => name,
+            };
+            let file = match &draft.file {
+                Some(file) => file.clone(),
+                None => store.create_environment(&Environment::new(name))?,
+            };
+            let scope = environment_scope(&file);
+            let public = new_state.store(&scope, &draft.variables, &draft.captured);
+            store.update_environment(&file, |environment| {
+                name.clone_into(&mut environment.name);
+                environment.variables = public;
+            })?;
+            if draft.file.is_none() && new_state.environment.is_none() {
+                new_state.environment = Some(file);
+            }
+        }
+        *state = new_state;
+        Ok(())
+    }
+}
+
+/// Shows the window. Returns whether the user wants to save.
+pub fn show(ctx: &Context, settings: &mut Option<Settings>) -> bool {
+    let Some(current) = settings.as_mut() else {
+        return false;
+    };
+    fields::set_scopes(ctx, Arc::new(current.scopes()));
+    let mut save = false;
+    let mut cancel = false;
+    let screen = ctx.content_rect().size();
+    let response = egui::Modal::new(Id::unique("settings")).show(ctx, |ui| {
+        ui.set_width((screen.x - 80.0).min(780.0));
+        ui.set_height((screen.y - 100.0).min(480.0));
+        egui::Panel::bottom("settings-buttons")
+            .frame(egui::Frame::new())
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button = Button::new(RichText::new("Save").strong())
+                        .fill(ui.visuals().selection.bg_fill);
+                    save = ui.add(button).clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        egui::Panel::left("settings-pages")
+            .frame(egui::Frame::new())
+            .exact_size(180.0)
+            .resizable(false)
+            .show(ui, |ui| pages(ui, current));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 14,
+                ..egui::Margin::ZERO
+            }))
+            .show(ui, |ui| match current.page {
+                Page::Collection => collection_page(ui, current),
+                Page::Environment(index) => environment_page(ui, current, index),
+            });
+    });
+    // A click next to the window must not throw the changes away.
+    let escaped = response.should_close() && !response.backdrop_response.clicked();
+    if cancel || (!save && escaped) {
+        *settings = None;
+        return false;
+    }
+    save
+}
+
+fn pages(ui: &mut Ui, settings: &mut Settings) {
+    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+        ui.selectable_value(&mut settings.page, Page::Collection, &settings.title);
+        ui.add_space(8.0);
+        ui.add(Label::new(RichText::new("Environments").weak().small()));
+        ScrollArea::vertical().show(ui, |ui| {
+            for (index, environment) in settings.environments.iter().enumerate() {
+                ui.push_id(index, |ui| {
+                    ui.selectable_value(
+                        &mut settings.page,
+                        Page::Environment(index),
+                        &environment.name,
+                    );
+                });
+            }
+            if ui.button("Add environment").clicked() {
+                settings.add_environment();
+            }
+        });
+    });
+}
+
+fn collection_page(ui: &mut Ui, settings: &mut Settings) {
+    ui.horizontal(|ui| {
+        for (section, label) in [
+            (Section::Variables, "Variables"),
+            (Section::Headers, "Headers"),
+            (Section::Auth, "Auth"),
+        ] {
+            ui.selectable_value(&mut settings.section, section, label);
+        }
+    });
+    ui.add_space(4.0);
+    let scroll = ScrollArea::vertical().auto_shrink(false);
+    scroll.show(ui, |ui| match settings.section {
+        Section::Variables => {
+            ui.weak("Used by every request, unless the environment or the request sets the name.");
+            table(ui, "variables", &mut settings.variables, "Value", true);
+            captured_table(ui, &mut settings.captured);
+        }
+        Section::Headers => {
+            ui.weak("Sent with every request. A header of the request with the same name wins.");
+            table(ui, "headers", &mut settings.headers, "Value", false);
+        }
+        Section::Auth => {
+            ui.weak("Used by every request whose auth is \"From collection\".");
+            // "From collection" makes no sense here.
+            if settings.auth == Auth::Inherit {
+                settings.auth = Auth::None;
+            }
+            auth_editor(ui, &mut settings.auth, false);
+        }
+    });
+}
+
+fn environment_page(ui: &mut Ui, settings: &mut Settings, index: usize) {
+    let Some(environment) = settings.environments.get_mut(index) else {
+        settings.page = Page::Collection;
+        return;
+    };
+    let mut remove = false;
+    ui.horizontal(|ui| {
+        ui.add(
+            TextEdit::singleline(&mut environment.name)
+                .hint_text("Name")
+                .desired_width(260.0)
+                .margin(egui::Margin::symmetric(7, 5)),
+        )
+        .accessible_name("Environment name");
+        remove = ui.button("Delete environment").clicked();
+    });
+    ui.add_space(4.0);
+    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        table(ui, "environment", &mut environment.variables, "Value", true);
+        captured_table(ui, &mut environment.captured);
+    });
+    if remove {
+        let removed = settings.environments.remove(index);
+        settings.removed.extend(removed.file);
+        settings.page = Page::Collection;
+    }
+}
+
+/// Values that were taken from responses. They win over the values in the files.
+fn captured_table(ui: &mut Ui, captured: &mut Values) {
+    if captured.is_empty() {
+        return;
+    }
+    ui.add_space(12.0);
+    ui.strong("Taken from responses");
+    ui.weak("These stay on this computer and win over the values above.");
+    let mut removed = None;
+    for (name, value) in captured.iter() {
+        ui.horizontal(|ui| {
+            if remove_button(ui, "Forget this value") {
+                removed = Some(name.clone());
+            }
+            ui.monospace(name);
+            ui.add(Label::new(RichText::new(value).monospace().weak()).truncate());
+        });
+    }
+    if let Some(name) = removed {
+        captured.remove(&name);
+    }
+}

@@ -78,13 +78,17 @@ pub fn info(dark: bool) -> Color32 {
     rgb(if dark { 0x0082_b4f5 } else { 0x001d_5fb8 })
 }
 
+pub fn variable(dark: bool) -> Color32 {
+    rgb(if dark { 0x00c5_a3f0 } else { 0x006b_3fa0 })
+}
+
 pub fn method_color(method: &str, dark: bool) -> Color32 {
     match method {
         "GET" => success(dark),
         "POST" => warning(dark),
         "PUT" | "PATCH" => info(dark),
         "DELETE" => error(dark),
-        _ => rgb(if dark { 0x00c5_a3f0 } else { 0x006b_3fa0 }),
+        _ => variable(dark),
     }
 }
 

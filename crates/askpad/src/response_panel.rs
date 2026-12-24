@@ -47,6 +47,7 @@ impl Shown {
 pub enum Action {
     Save,
     Download,
+    SendAnyway,
 }
 
 pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
@@ -72,6 +73,25 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 ui.add(Label::new(RichText::new(error.as_str()).color(color)).wrap());
             });
             None
+        }
+        ResponseState::Blocked(problems) => {
+            let mut action = None;
+            let color = theme::warning(ui.visuals().dark_mode);
+            message(ui, |ui| {
+                ui.strong("Not sent");
+                for problem in problems.iter() {
+                    ui.colored_label(color, problem.to_string());
+                }
+                ui.add_space(8.0);
+                if ui
+                    .button("Send anyway")
+                    .on_hover_text("Sends the text as it is written")
+                    .clicked()
+                {
+                    action = Some(Action::SendAnyway);
+                }
+            });
+            action
         }
         ResponseState::Done(shown) => done(ui, shown, tab.download.is_some()),
     }

@@ -1,42 +1,64 @@
-//! Input fields shared by all editors.
+//! Input fields shared by all editors. They know the variables that can be used.
+
+use std::{ops::Range, sync::Arc};
 
 use askpad_core::{
     json::{self, Token},
-    model::KeyValue,
+    model::{KeyValue, Variable},
+    variables::{Scopes, references},
 };
 use eframe::egui::{
-    self, Button, Color32, Response, RichText, TextBuffer, TextEdit, TextFormat, TextStyle, Ui,
-    text::LayoutJob,
+    self, Area, Button, Color32, Context, EventFilter, Frame, Id, Key, Modifiers, Order, Response,
+    RichText, TextBuffer, TextEdit, TextFormat, TextStyle, Ui, Vec2,
+    text::{CCursor, CCursorRange, LayoutJob},
 };
 
-use crate::viewer::token_color;
+use crate::{theme, viewer::token_color};
 
 /// Highlighting runs over the whole text on every change, so it stops here.
 const MAX_HIGHLIGHTED_BYTES: usize = 300_000;
+const MAX_SUGGESTIONS: usize = 8;
+const REVEAL_WIDTH: f32 = 54.0;
 
-pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
-    ui.add(
-        TextEdit::singleline(text)
-            .hint_text(RichText::new(hint).weak())
-            .font(TextStyle::Monospace)
-            .margin(egui::Margin::symmetric(7, 5))
-            .desired_width(width - 14.0),
-    )
+/// Sets the variables that all fields drawn after this know.
+pub fn set_scopes(ctx: &Context, scopes: Arc<Scopes>) {
+    ctx.data_mut(|data| data.insert_temp(Id::unique("scopes"), scopes));
 }
 
+fn scopes(ctx: &Context) -> Arc<Scopes> {
+    ctx.data(|data| data.get_temp(Id::unique("scopes")))
+        .unwrap_or_default()
+}
+
+pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    edit(ui, text, Coloring::Variables, |edit| {
+        edit.hint_text(RichText::new(hint).weak())
+            .margin(egui::Margin::symmetric(7, 5))
+            .desired_width(width - 14.0)
+    })
+}
+
+/// A field that hides its text, unless it only names a variable.
 pub fn secret_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    if !references(text).is_empty() {
+        return text_field(ui, text, hint, width);
+    }
     let id = ui.next_auto_id().with("reveal");
     let mut reveal = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
     ui.horizontal(|ui| {
-        let response = ui.add(
-            TextEdit::singleline(text)
-                .hint_text(RichText::new(hint).weak())
-                .font(TextStyle::Monospace)
+        let gap = ui.spacing().item_spacing.x;
+        let coloring = if reveal {
+            Coloring::Variables
+        } else {
+            Coloring::Hidden
+        };
+        let response = edit(ui, text, coloring, |edit| {
+            edit.hint_text(RichText::new(hint).weak())
                 .margin(egui::Margin::symmetric(7, 5))
-                .password(!reveal)
-                .desired_width(width - 14.0 - 60.0),
-        );
-        if ui.selectable_label(reveal, "Show").clicked() {
+                .desired_width(width - 14.0 - REVEAL_WIDTH - gap)
+        });
+        let button = Button::selectable(reveal, "Show").min_size(Vec2::new(REVEAL_WIDTH, 0.0));
+        if ui.add(button).clicked() {
             reveal = !reveal;
             ui.data_mut(|data| data.insert_temp(id, reveal));
         }
@@ -47,44 +69,349 @@ pub fn secret_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> R
 
 /// A multi-line editor that fills the available space.
 pub fn code_field(ui: &mut Ui, name: &str, text: &mut String, hint: &str, json: bool) -> Response {
-    let mut layouter = |ui: &Ui, text: &dyn TextBuffer, wrap_width: f32| {
-        let mut job = highlight(ui, text.as_str(), json);
-        job.wrap.max_width = wrap_width;
-        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    let coloring = if json {
+        Coloring::Json
+    } else {
+        Coloring::Variables
     };
     egui::ScrollArea::vertical()
         .id_salt(name)
         .auto_shrink(false)
         .show(ui, |ui| {
-            ui.add_sized(
-                ui.available_size(),
-                TextEdit::multiline(text)
-                    .hint_text(RichText::new(hint).weak())
-                    .font(TextStyle::Monospace)
+            let size = ui.available_size();
+            edit_kind(ui, text, coloring, true, |edit| {
+                edit.hint_text(RichText::new(hint).weak())
                     .margin(egui::Margin::same(8))
-                    .lock_focus(true)
                     .desired_width(f32::INFINITY)
-                    .layouter(&mut layouter),
-            )
+                    .min_size(size)
+            })
             .accessible_name(name)
         })
         .inner
 }
 
-fn highlight(ui: &Ui, text: &str, json: bool) -> LayoutJob {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coloring {
+    Variables,
+    Json,
+    /// Shows dots.
+    Hidden,
+}
+
+/// The list of names that is shown after `{{` was typed.
+#[derive(Clone, Default, PartialEq)]
+struct Suggestions {
+    /// Where the name starts, in bytes.
+    start: usize,
+    names: Vec<String>,
+    selected: usize,
+    dismissed: bool,
+}
+
+fn edit(
+    ui: &mut Ui,
+    text: &mut String,
+    coloring: Coloring,
+    style: impl FnOnce(TextEdit) -> TextEdit,
+) -> Response {
+    edit_kind(ui, text, coloring, false, style)
+}
+
+fn edit_kind(
+    ui: &mut Ui,
+    text: &mut String,
+    coloring: Coloring,
+    multiline: bool,
+    style: impl FnOnce(TextEdit) -> TextEdit,
+) -> Response {
+    let scopes = scopes(ui.ctx());
+    let id = ui.next_auto_id().with("text");
+    let list_id = id.with("suggestions");
+    let mut list: Option<Suggestions> = ui.data(|data| data.get_temp(list_id));
+    let mut inserted = false;
+    let is_open = list.as_ref().is_some_and(|list| !list.dismissed);
+    if is_open && let Some(list) = &mut list {
+        inserted = suggestion_keys(ui, id, text, list);
+    }
+
+    let mut layouter = |ui: &Ui, text: &dyn TextBuffer, wrap_width: f32| {
+        let mut job = highlight(ui, text.as_str(), coloring, &scopes);
+        job.wrap.max_width = if multiline { wrap_width } else { f32::INFINITY };
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let field = if multiline {
+        TextEdit::multiline(text)
+    } else {
+        TextEdit::singleline(text)
+    };
+    let mut field = style(field.id(id).font(TextStyle::Monospace)).event_filter(EventFilter {
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        tab: is_open || multiline,
+        escape: is_open,
+    });
+    if coloring == Coloring::Hidden {
+        field = field.password(true);
+    } else {
+        field = field.layouter(&mut layouter);
+    }
+    let output = field.show(ui);
+    let mut response = output.response.response.clone();
+    if coloring == Coloring::Hidden {
+        return response;
+    }
+
+    if response.has_focus() {
+        let cursor = output.cursor_range.and_then(|range| range.single());
+        let new = cursor.and_then(|cursor| suggest(text, byte_index(text, cursor), &scopes));
+        list = match (new, list) {
+            (Some(new), Some(old)) if new.start == old.start => Some(Suggestions {
+                selected: if new.names == old.names {
+                    old.selected
+                } else {
+                    0
+                },
+                dismissed: old.dismissed,
+                ..new
+            }),
+            (new, _) => new,
+        };
+    } else if !response.lost_focus() {
+        list = None;
+    }
+    if let Some(open) = &list
+        && !open.dismissed
+    {
+        let start = CCursor::new(text[..open.start.min(text.len())].chars().count());
+        let below = output.galley.pos_from_cursor(start).left_bottom();
+        let position = output.galley_pos + below.to_vec2() + Vec2::new(0.0, 6.0);
+        if let Some(index) = suggestion_list(ui, list_id, position, open, &scopes) {
+            insert_name(ui.ctx(), id, text, open, index);
+            response.request_focus();
+            inserted = true;
+            list = None;
+        }
+    }
+    ui.data_mut(|data| match list {
+        Some(list) => {
+            data.insert_temp(list_id, list);
+        }
+        None => data.remove::<Suggestions>(list_id),
+    });
+    if inserted {
+        response.mark_changed();
+        ui.ctx().request_repaint();
+    }
+
+    if let Some(pointer) = response.hover_pos()
+        && text.len() <= MAX_HIGHLIGHTED_BYTES
+        && output
+            .galley
+            .rect
+            .contains((pointer - output.galley_pos).to_pos2())
+    {
+        let cursor = output.galley.cursor_from_pos(pointer - output.galley_pos);
+        let at = byte_index(text, cursor);
+        let found = references(text)
+            .into_iter()
+            .find(|(range, _)| range.contains(&at));
+        if let Some((_, name)) = found {
+            let name = name.to_owned();
+            response = response.on_hover_ui_at_pointer(|ui| describe(ui, &name, &scopes));
+        }
+    }
+    response
+}
+
+fn byte_index(text: &str, cursor: CCursor) -> usize {
+    text.char_indices()
+        .nth(cursor.index.0)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+/// Finds the names that fit to an unfinished `{{name` before the cursor.
+fn suggest(text: &str, cursor: usize, scopes: &Scopes) -> Option<Suggestions> {
+    let line = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+    let start = line + text[line..cursor].rfind("{{")? + 2;
+    let typed = &text[start..cursor];
+    if typed.contains(['{', '}']) {
+        return None;
+    }
+    let typed = typed.trim_start().to_lowercase();
+    let is_closed = text[cursor..].starts_with("}}");
+    let mut names: Vec<_> = scopes
+        .names()
+        .into_iter()
+        .filter(|name| name.to_lowercase().contains(&typed))
+        .collect();
+    names.sort_by_key(|name| !name.to_lowercase().starts_with(&typed));
+    if is_closed && names.iter().any(|name| name.to_lowercase() == typed) {
+        return None;
+    }
+    names.truncate(MAX_SUGGESTIONS);
+    (!names.is_empty()).then_some(Suggestions {
+        start,
+        names,
+        ..Suggestions::default()
+    })
+}
+
+/// Handles the keys that belong to the list. Returns whether a name was inserted.
+fn suggestion_keys(ui: &Ui, id: Id, text: &mut String, list: &mut Suggestions) -> bool {
+    if !ui.memory(|memory| memory.has_focus(id)) {
+        return false;
+    }
+    let pressed = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
+    let count = list.names.len();
+    if pressed(Key::ArrowDown) {
+        list.selected = (list.selected + 1) % count;
+    }
+    if pressed(Key::ArrowUp) {
+        list.selected = (list.selected + count - 1) % count;
+    }
+    if pressed(Key::Escape) {
+        list.dismissed = true;
+    }
+    if pressed(Key::Enter) || pressed(Key::Tab) {
+        insert_name(ui.ctx(), id, text, list, list.selected);
+        return true;
+    }
+    false
+}
+
+fn insert_name(ctx: &Context, id: Id, text: &mut String, list: &Suggestions, index: usize) {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let cursor = state
+        .cursor
+        .char_range()
+        .map_or(text.len(), |range| byte_index(text, range.primary));
+    if list.start > cursor || !text.is_char_boundary(list.start) {
+        return;
+    }
+    text.replace_range(list.start..cursor, &list.names[index]);
+    let end = list.start + list.names[index].len();
+    if !text[end..].starts_with("}}") {
+        text.insert_str(end, "}}");
+    }
+    let cursor = CCursor::new(text[..end + 2].chars().count());
+    state.cursor.set_char_range(Some(CCursorRange::one(cursor)));
+    TextEdit::store_state(ctx, id, state);
+}
+
+/// Shows the names. Returns the one that was pressed.
+fn suggestion_list(
+    ui: &Ui,
+    id: Id,
+    position: egui::Pos2,
+    list: &Suggestions,
+    scopes: &Scopes,
+) -> Option<usize> {
+    let mut chosen = None;
+    Area::new(id)
+        .order(Order::Tooltip)
+        .fixed_pos(position)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            Frame::popup(ui.style()).inner_margin(4).show(ui, |ui| {
+                ui.set_max_width(360.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (index, name) in list.names.iter().enumerate() {
+                    let source = scopes
+                        .info(name)
+                        .map_or_else(String::new, |info| info.source.to_string());
+                    let row = Button::selectable(
+                        index == list.selected,
+                        (
+                            RichText::new(name).monospace(),
+                            RichText::new(source).small().weak(),
+                        ),
+                    );
+                    // Pressing takes the focus from the field, so the click would come too late.
+                    let row = ui.add(row);
+                    if row.contains_pointer() && ui.input(|input| input.pointer.any_pressed()) {
+                        chosen = Some(index);
+                    }
+                }
+            });
+        });
+    chosen
+}
+
+fn describe(ui: &mut Ui, name: &str, scopes: &Scopes) {
+    let dark = ui.visuals().dark_mode;
+    let Some(info) = scopes.info(name) else {
+        ui.colored_label(theme::error(dark), format!("{name} is not defined"));
+        return;
+    };
+    if info.secret {
+        ui.label("Secret value");
+    } else if info.value.is_empty() {
+        ui.weak("Empty");
+    } else {
+        let short: String = info.value.chars().take(300).collect();
+        ui.monospace(short);
+    }
+    ui.weak(match name {
+        "$uuid" => "New for every use".into(),
+        _ => format!("From {}", info.source),
+    });
+    for problem in &info.problems {
+        ui.colored_label(theme::error(dark), problem.to_string());
+    }
+}
+
+fn highlight(ui: &Ui, text: &str, coloring: Coloring, scopes: &Scopes) -> LayoutJob {
     let font = TextStyle::Monospace.resolve(ui.style());
-    let plain = ui.visuals().text_color();
+    let dark = ui.visuals().dark_mode;
+    let plain = ui.visuals().widgets.inactive.text_color();
     let format = |color: Color32| TextFormat::simple(font.clone(), color);
-    if !json || text.len() > MAX_HIGHLIGHTED_BYTES {
+    if text.len() > MAX_HIGHLIGHTED_BYTES {
         return LayoutJob::single_section(text.to_owned(), format(plain));
     }
+
+    let mut parts: Vec<(Range<usize>, TextFormat)> = Vec::new();
+    if coloring == Coloring::Json {
+        for (token, range) in json::tokens(text, false) {
+            let color = match token {
+                Token::Text | Token::Punctuation => plain,
+                _ => token_color(token, dark).unwrap_or(plain),
+            };
+            parts.push((range, format(color)));
+        }
+    } else {
+        parts.push((0..text.len(), format(plain)));
+    }
+
+    let variables = references(text);
     let mut job = LayoutJob::default();
-    for (token, range) in json::tokens(text, false) {
-        let color = match token {
-            Token::Text | Token::Punctuation => plain,
-            _ => token_color(token, ui.visuals().dark_mode).unwrap_or(plain),
-        };
-        job.append(&text[range], 0.0, format(color));
+    let mut variables = variables.iter().peekable();
+    let mut at = 0;
+    for (range, plain_format) in parts {
+        while at < range.end {
+            while variables
+                .next_if(|(variable, _)| variable.end <= at)
+                .is_some()
+            {}
+            let (end, format) = match variables.peek() {
+                Some((variable, name)) if variable.start <= at => {
+                    let is_known = scopes
+                        .info(name)
+                        .is_some_and(|info| info.problems.is_empty());
+                    let color = if is_known {
+                        theme::variable(dark)
+                    } else {
+                        theme::error(dark)
+                    };
+                    let mut format = format(color);
+                    format.background = color.gamma_multiply(0.14);
+                    (variable.end, format)
+                }
+                Some((variable, _)) => (variable.start.min(range.end), plain_format.clone()),
+                None => (range.end, plain_format.clone()),
+            };
+            job.append(&text[at..end], 0.0, format);
+            at = end;
+        }
     }
     job
 }
@@ -95,55 +422,68 @@ pub fn remove_button(ui: &mut Ui, label: &str) -> bool {
         .clicked()
 }
 
+/// The parts of a table row.
+pub struct Parts<'a> {
+    enabled: &'a mut bool,
+    name: &'a mut String,
+    value: &'a mut String,
+    secret: Option<&'a mut bool>,
+}
+
+pub trait Row: Default {
+    fn parts(&mut self) -> Parts<'_>;
+}
+
+impl Row for KeyValue {
+    fn parts(&mut self) -> Parts<'_> {
+        Parts {
+            enabled: &mut self.enabled,
+            name: &mut self.name,
+            value: &mut self.value,
+            secret: None,
+        }
+    }
+}
+
+impl Row for Variable {
+    fn parts(&mut self) -> Parts<'_> {
+        Parts {
+            enabled: &mut self.enabled,
+            name: &mut self.name,
+            value: &mut self.value,
+            secret: Some(&mut self.secret),
+        }
+    }
+}
+
 /// A table of names and values. The empty row at the end becomes a real one as
 /// soon as something is typed into it.
-pub fn key_value_table(ui: &mut Ui, id: &str, rows: &mut Vec<KeyValue>, value_hint: &str) -> bool {
-    let mut changed = false;
+pub fn table<R: Row>(
+    ui: &mut Ui,
+    id: &str,
+    rows: &mut Vec<R>,
+    value_hint: &str,
+    with_secrets: bool,
+) {
     let mut removed = None;
     ui.push_id(id, |ui| {
         let count = rows.len();
         for index in 0..=count {
-            let mut blank = KeyValue::default();
+            let mut blank = R::default();
             let is_blank = index == count;
             let row = if is_blank {
                 &mut blank
             } else {
                 &mut rows[index]
             };
-            let edited = ui
+            let (edited, remove) = ui
                 .push_id(index, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut edited = false;
-                        ui.add_enabled_ui(!is_blank, |ui| {
-                            edited |= ui
-                                .checkbox(&mut row.enabled, "")
-                                .accessible_name("Use this row")
-                                .changed();
-                        });
-                        let space = ui.available_width() - 34.0;
-                        let name_width = (space * 0.38).floor();
-                        ui.scope(|ui| {
-                            if !row.enabled {
-                                ui.set_opacity(0.5);
-                            }
-                            edited |= text_field(ui, &mut row.name, "Name", name_width).changed();
-                            edited |= text_field(
-                                ui,
-                                &mut row.value,
-                                value_hint,
-                                space - name_width - 6.0,
-                            )
-                            .changed();
-                        });
-                        if !is_blank && remove_button(ui, "Remove row") {
-                            removed = Some(index);
-                        }
-                        edited
-                    })
-                    .inner
+                    table_row(ui, row.parts(), is_blank, value_hint, with_secrets)
                 })
                 .inner;
-            changed |= edited;
+            if remove {
+                removed = Some(index);
+            }
             if is_blank && edited {
                 rows.push(blank);
             }
@@ -151,7 +491,78 @@ pub fn key_value_table(ui: &mut Ui, id: &str, rows: &mut Vec<KeyValue>, value_hi
     });
     if let Some(index) = removed {
         rows.remove(index);
-        changed = true;
     }
-    changed
+}
+
+/// Returns whether the text was edited and whether the row should go away.
+fn table_row(
+    ui: &mut Ui,
+    row: Parts,
+    is_blank: bool,
+    value_hint: &str,
+    with_secrets: bool,
+) -> (bool, bool) {
+    let mut edited = false;
+    let mut remove = false;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!is_blank, |ui| {
+            ui.checkbox(row.enabled, "").accessible_name("Use this row");
+        });
+        let secret = row.secret.filter(|_| with_secrets);
+        let buttons = if secret.is_some() { 66.0 } else { 34.0 };
+        let space = ui.available_width() - buttons;
+        let name_width = (space * 0.38).floor();
+        let value_width = space - name_width - 6.0;
+        ui.scope(|ui| {
+            if !*row.enabled {
+                ui.set_opacity(0.5);
+            }
+            edited |= text_field(ui, row.name, "Name", name_width).changed();
+            edited |= if secret.as_ref().is_some_and(|secret| **secret) {
+                secret_field(ui, row.value, "Value on this computer", value_width).changed()
+            } else {
+                text_field(ui, row.value, value_hint, value_width).changed()
+            };
+        });
+        if is_blank {
+            return;
+        }
+        if let Some(secret) = secret {
+            let icon = if *secret { "🔒" } else { "🔓" };
+            if ui
+                .selectable_label(*secret, icon)
+                .on_hover_text("Secret: the value stays on this computer")
+                .clicked()
+            {
+                *secret = !*secret;
+            }
+        }
+        remove = remove_button(ui, "Remove row");
+    });
+    (edited, remove)
+}
+
+#[cfg(test)]
+mod tests {
+    use askpad_core::variables::Source;
+
+    use super::*;
+
+    #[test]
+    fn suggests_names_for_unfinished_variables() {
+        let mut scopes = Scopes::default();
+        let variables = ["host", "bearer", "ghost"].map(|name| Variable::new(name, "x"));
+        scopes.add(Source::Collection, &variables);
+        let names = |text: &str| {
+            let cursor = text.find('|').unwrap();
+            suggest(&text.replace('|', ""), cursor, &scopes).map(|list| list.names)
+        };
+        assert_eq!(names("a {{ho|").unwrap(), ["host", "ghost"]);
+        assert_eq!(names("{{|").unwrap().len(), 6);
+        assert_eq!(names("{{HO|}}").unwrap(), ["host", "ghost"]);
+        assert_eq!(names("{{host|}}"), None);
+        assert_eq!(names("{{host}}|"), None);
+        assert_eq!(names("{{zzz|"), None);
+        assert_eq!(names("{{ho\n|"), None);
+    }
 }
