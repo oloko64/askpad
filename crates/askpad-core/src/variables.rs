@@ -155,7 +155,18 @@ pub struct Resolver<'a> {
     scopes: &'a Scopes,
     pub problems: Vec<Problem>,
     replacements: usize,
-    is_preview: bool,
+    mode: Mode,
+    /// What was put into the text for each variable in [`Mode::Placeholders`].
+    placeholders: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Values,
+    /// Uses the same random values every time, so that a preview stands still.
+    Preview,
+    /// Puts in text that survives encoding, to be replaced by the variables later.
+    Placeholders,
 }
 
 impl<'a> Resolver<'a> {
@@ -164,16 +175,86 @@ impl<'a> Resolver<'a> {
             scopes,
             problems: Vec::new(),
             replacements: 0,
-            is_preview: false,
+            mode: Mode::Values,
+            placeholders: Vec::new(),
         }
     }
 
-    /// Uses the same random values every time, so that a preview stands still.
     pub fn preview(scopes: &'a Scopes) -> Self {
         Self {
-            is_preview: true,
+            mode: Mode::Preview,
             ..Self::new(scopes)
         }
+    }
+
+    pub fn placeholders(scopes: &'a Scopes) -> Self {
+        Self {
+            mode: Mode::Placeholders,
+            ..Self::new(scopes)
+        }
+    }
+
+    pub fn take_placeholders(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.placeholders)
+    }
+
+    /// Like [`Resolver::resolve`]. Placeholders in a URL depend on their place in it.
+    pub fn resolve_url(&mut self, text: &str) -> String {
+        if self.mode != Mode::Placeholders {
+            return self.resolve(text);
+        }
+        let text = text.trim();
+        let mut out = String::new();
+        let mut copied = 0;
+        for (range, _) in references(text) {
+            out.push_str(&text[copied..range.start]);
+            copied = range.end;
+            let variable = &text[range.clone()];
+            let index = self.placeholders.len();
+            let before = &text[..range.start];
+            let is_port = before.ends_with(':')
+                && !before.split("://").last().unwrap_or_default().contains('/');
+            let has_scheme = || {
+                Resolver::preview(self.scopes)
+                    .resolve(variable)
+                    .contains("://")
+            };
+            let placeholder = if is_port {
+                format!("{}", 60_000 + index)
+            } else if range.start == 0 && has_scheme() {
+                let placeholder = format!("https://askpad-variable-{index}-x");
+                if range.end == text.len() {
+                    // The slash is added when the URL is parsed.
+                    let entry = (format!("{placeholder}/"), variable.to_owned());
+                    self.placeholders.push(entry);
+                }
+                placeholder
+            } else {
+                format!("askpad-variable-{index}-x")
+            };
+            out.push_str(&placeholder);
+            let key = if is_port {
+                format!(":{placeholder}")
+            } else {
+                placeholder
+            };
+            let original = if is_port {
+                format!(":{variable}")
+            } else {
+                variable.to_owned()
+            };
+            self.placeholders.push((key, original));
+        }
+        out.push_str(&text[copied..]);
+        out
+    }
+
+    /// Digits stay the same in JSON, in headers and when a URL is encoded.
+    fn placeholder(&mut self, variable: &str) -> String {
+        let placeholder = format!("7203948561{:04}1", self.placeholders.len());
+        self.placeholders
+            .push((placeholder.clone(), variable.to_owned()));
+        placeholder
     }
 
     pub fn resolve(&mut self, text: &str) -> String {
@@ -187,6 +268,11 @@ impl<'a> Resolver<'a> {
         for (range, name) in references(text) {
             out.push_str(&text[copied..range.start]);
             copied = range.end;
+            if self.mode == Mode::Placeholders {
+                let placeholder = self.placeholder(&text[range]);
+                out.push_str(&placeholder);
+                continue;
+            }
             if let Some(problem) = self.append_value(name, open, out) {
                 out.push_str(&text[range]);
                 if !self.problems.contains(&problem) {
@@ -207,7 +293,7 @@ impl<'a> Resolver<'a> {
         if self.replacements > MAX_REPLACEMENTS || out.len() > MAX_LENGTH {
             return Some(Problem::TooLong);
         }
-        if let Some(value) = built_in(name, self.is_preview) {
+        if let Some(value) = built_in(name, self.mode == Mode::Preview) {
             out.push_str(&value);
             return None;
         }

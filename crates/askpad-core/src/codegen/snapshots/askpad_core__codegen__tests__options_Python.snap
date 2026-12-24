@@ -1,0 +1,19 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+import requests
+
+response = requests.request(
+    "DELETE",
+    "https://a.io/[1]",
+    headers={
+        "X-A": "1, 2",
+        "X-Empty": "",
+    },
+    auth=("me", "p'w"),
+    allow_redirects=False,
+    verify=False,
+    timeout=5,
+)
+print(response.status_code, response.text)

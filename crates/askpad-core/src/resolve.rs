@@ -14,19 +14,31 @@ pub struct Resolved {
 }
 
 pub fn resolve(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Resolved {
-    run(request, collection, Resolver::new(scopes))
+    run(request, collection, &mut Resolver::new(scopes))
+}
+
+/// Fills in the settings of the collection, but only marks the variables. Returns
+/// the marks and the variables they stand for.
+pub fn with_placeholders(
+    request: &Request,
+    collection: Option<&Collection>,
+    scopes: &Scopes,
+) -> (Request, Vec<(String, String)>) {
+    let mut marks = Resolver::placeholders(scopes);
+    let resolved = run(request, collection, &mut marks);
+    (resolved.request, marks.take_placeholders())
 }
 
 /// Like [`resolve`], but gives the same result every time.
 pub fn preview(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Resolved {
-    run(request, collection, Resolver::preview(scopes))
+    run(request, collection, &mut Resolver::preview(scopes))
 }
 
-fn run(request: &Request, collection: Option<&Collection>, mut values: Resolver) -> Resolved {
-    let mut headers = pairs(&mut values, &request.headers);
+fn run(request: &Request, collection: Option<&Collection>, values: &mut Resolver) -> Resolved {
+    let mut headers = pairs(values, &request.headers);
     let mut auth = &request.auth;
     if let Some(collection) = collection {
-        let defaults = pairs(&mut values, &collection.headers);
+        let defaults = pairs(values, &collection.headers);
         let missing: Vec<_> = defaults
             .into_iter()
             .filter(|default| {
@@ -43,18 +55,18 @@ fn run(request: &Request, collection: Option<&Collection>, mut values: Resolver)
         }
     }
 
-    let body = resolve_body(&mut values, &request.body);
+    let body = resolve_body(values, &request.body);
     let resolved = Request {
         method: values.resolve(&request.method),
-        url: values.resolve(&request.url),
-        params: pairs(&mut values, &request.params),
+        url: values.resolve_url(&request.url),
+        params: pairs(values, &request.params),
         headers,
-        auth: resolve_auth(&mut values, auth),
+        auth: resolve_auth(values, auth),
         body,
         variables: Vec::new(),
         ..request.clone()
     };
-    let mut problems = values.problems;
+    let mut problems = std::mem::take(&mut values.problems);
     if problems.is_empty()
         && let (Body::Json { text }, Body::Json { text: result }) = (&request.body, &resolved.body)
         && text != result

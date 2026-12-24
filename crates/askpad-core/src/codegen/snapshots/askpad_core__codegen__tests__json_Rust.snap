@@ -1,0 +1,25 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+// [dependencies]
+// reqwest = "0.13"
+// tokio = { version = "1", features = ["full"] }
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    let response = client
+        .post("https://a.io/users?q=a%20b%26c")
+        .header("X-Quote", r#"it's "$HOME" \ `x`"#)
+        .header("Authorization", "Bearer abc")
+        .header("Content-Type", "application/json")
+        .body(r#"{
+  "name": "O'Neil \"x\" ${y} `z` \\ ação"
+}"#)
+        .send()
+        .await?;
+    println!("{}", response.status());
+    println!("{}", response.text().await?);
+    Ok(())
+}

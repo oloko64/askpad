@@ -1,0 +1,25 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+// [dependencies]
+// reqwest = { version = "0.13", features = ["multipart"] }
+// tokio = { version = "1", features = ["full"] }
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    let form = reqwest::multipart::Form::new()
+        .text("text", r#"@a;b"c""#)
+        .part("json", reqwest::multipart::Part::text(r#"{"a": 1}"#).mime_str("application/json")?)
+        .part("file", reqwest::multipart::Part::bytes(std::fs::read("/tmp/a b.png")?).file_name("a b.png"))
+        .part("typed", reqwest::multipart::Part::bytes(std::fs::read("/tmp/x.dat")?).file_name("x.dat").mime_str("text/csv")?);
+    let response = client
+        .post("https://a.io/")
+        .multipart(form)
+        .send()
+        .await?;
+    println!("{}", response.status());
+    println!("{}", response.text().await?);
+    Ok(())
+}

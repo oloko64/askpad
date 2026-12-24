@@ -1,0 +1,38 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+)
+
+func main() {
+	data, err := os.ReadFile("/tmp/data.bin")
+	if err != nil {
+		panic(err)
+	}
+	body := bytes.NewReader(data)
+	request, err := http.NewRequest("PUT", "https://a.io/", body)
+	if err != nil {
+		panic(err)
+	}
+	request.Header.Add("Content-Type", "application/octet-stream")
+
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		panic(err)
+	}
+	defer response.Body.Close()
+	content, err := io.ReadAll(response.Body)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(response.Status)
+	fmt.Println(string(content))
+}

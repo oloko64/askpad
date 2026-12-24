@@ -1,0 +1,15 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+import requests
+
+response = requests.request(
+    "PUT",
+    "https://a.io/",
+    headers={
+        "Content-Type": "application/octet-stream",
+    },
+    data=open("/tmp/data.bin", "rb"),
+)
+print(response.status_code, response.text)

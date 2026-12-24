@@ -1,0 +1,17 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+// fetch always checks certificates. In Node.js, set NODE_TLS_REJECT_UNAUTHORIZED=0.
+const response = await fetch("https://a.io/[1]", {
+  method: "DELETE",
+  headers: [
+    ["X-A", "1"],
+    ["x-a", "2"],
+    ["X-Empty", ""],
+    ["Authorization", "Basic " + btoa("me:p'w")],
+  ],
+  redirect: "manual",
+  signal: AbortSignal.timeout(5000),
+});
+console.log(response.status, await response.text());

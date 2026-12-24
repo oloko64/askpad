@@ -1,0 +1,19 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+import requests
+
+response = requests.request(
+    "POST",
+    "https://a.io/users?q=a%20b%26c",
+    headers={
+        "X-Quote": "it's \"$HOME\" \\ `x`",
+        "Authorization": "Bearer abc",
+        "Content-Type": "application/json",
+    },
+    data="""{
+  "name": "O'Neil \\"x\\" ${y} `z` \\\\ ação"
+}""".encode(),
+)
+print(response.status_code, response.text)

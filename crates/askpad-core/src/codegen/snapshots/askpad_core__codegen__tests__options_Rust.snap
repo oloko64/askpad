@@ -1,0 +1,27 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+// [dependencies]
+// reqwest = "0.13"
+// tokio = { version = "1", features = ["full"] }
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?;
+    let response = client
+        .delete("https://a.io/[1]")
+        .header("X-A", "1")
+        .header("x-a", "2")
+        .header("X-Empty", "")
+        .basic_auth("me", Some("p'w"))
+        .send()
+        .await?;
+    println!("{}", response.status());
+    println!("{}", response.text().await?);
+    Ok(())
+}

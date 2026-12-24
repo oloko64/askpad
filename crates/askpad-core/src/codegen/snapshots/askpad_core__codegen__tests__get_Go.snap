@@ -1,0 +1,30 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+)
+
+func main() {
+	request, err := http.NewRequest("GET", "https://a.io/", nil)
+	if err != nil {
+		panic(err)
+	}
+
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		panic(err)
+	}
+	defer response.Body.Close()
+	content, err := io.ReadAll(response.Body)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(response.Status)
+	fmt.Println(string(content))
+}

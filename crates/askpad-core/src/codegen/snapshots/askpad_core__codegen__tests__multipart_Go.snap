@@ -1,0 +1,75 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"os"
+)
+
+func main() {
+	body := &bytes.Buffer{}
+	form := multipart.NewWriter(body)
+	form.WriteField("text", `@a;b"c"`)
+	{
+		part, err := form.CreatePart(textproto.MIMEHeader{
+			"Content-Disposition": {"form-data; name=\"json\""},
+			"Content-Type":        {"application/json"},
+		})
+		if err != nil {
+			panic(err)
+		}
+		part.Write([]byte(`{"a": 1}`))
+	}
+	{
+		data, err := os.ReadFile("/tmp/a b.png")
+		if err != nil {
+			panic(err)
+		}
+		part, err := form.CreateFormFile("file", "a b.png")
+		if err != nil {
+			panic(err)
+		}
+		part.Write(data)
+	}
+	{
+		data, err := os.ReadFile("/tmp/x.dat")
+		if err != nil {
+			panic(err)
+		}
+		part, err := form.CreatePart(textproto.MIMEHeader{
+			"Content-Disposition": {"form-data; name=\"typed\"; filename=\"x.dat\""},
+			"Content-Type":        {"text/csv"},
+		})
+		if err != nil {
+			panic(err)
+		}
+		part.Write(data)
+	}
+	form.Close()
+
+	request, err := http.NewRequest("POST", "https://a.io/", body)
+	if err != nil {
+		panic(err)
+	}
+	request.Header.Set("Content-Type", form.FormDataContentType())
+
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		panic(err)
+	}
+	defer response.Body.Close()
+	content, err := io.ReadAll(response.Body)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(response.Status)
+	fmt.Println(string(content))
+}

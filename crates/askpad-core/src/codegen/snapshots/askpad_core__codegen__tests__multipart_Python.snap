@@ -1,0 +1,17 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+import requests
+
+response = requests.request(
+    "POST",
+    "https://a.io/",
+    files=[
+        ("text", (None, "@a;b\"c\"")),
+        ("json", (None, "{\"a\": 1}", "application/json")),
+        ("file", ("a b.png", open("/tmp/a b.png", "rb"))),
+        ("typed", ("x.dat", open("/tmp/x.dat", "rb"), "text/csv")),
+    ],
+)
+print(response.status_code, response.text)

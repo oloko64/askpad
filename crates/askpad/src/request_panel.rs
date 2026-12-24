@@ -30,6 +30,7 @@ pub enum Action {
     Send,
     Cancel,
     Save,
+    ShowCode,
     ChooseBodyFile,
     ChoosePartFile(usize),
 }
@@ -41,8 +42,8 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> 
         method_menu(ui, &mut tab.request.method);
         let button_width = 78.0;
         let save_width = 54.0;
-        let gaps = ui.spacing().item_spacing.x * 2.0;
-        let width = ui.available_width() - button_width - save_width - gaps;
+        let gaps = ui.spacing().item_spacing.x * 3.0;
+        let width = ui.available_width() - button_width - save_width * 2.0 - gaps;
         let field = text_field(
             ui,
             &mut tab.request.url,
@@ -90,6 +91,14 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> 
             .clicked()
         {
             action = Some(Action::Save);
+        }
+        let code = Button::new("Code").min_size(egui::vec2(save_width, 28.0));
+        if ui
+            .add(code)
+            .on_hover_text("Copy as curl, JavaScript, Python, Rust or Go")
+            .clicked()
+        {
+            action = Some(Action::ShowCode);
         }
     });
     preview(ui, &tab.request, context);

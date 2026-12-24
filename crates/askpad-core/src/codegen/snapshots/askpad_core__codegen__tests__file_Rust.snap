@@ -1,0 +1,21 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+// [dependencies]
+// reqwest = "0.13"
+// tokio = { version = "1", features = ["full"] }
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    let response = client
+        .put("https://a.io/")
+        .header("Content-Type", "application/octet-stream")
+        .body(std::fs::read("/tmp/data.bin")?)
+        .send()
+        .await?;
+    println!("{}", response.status());
+    println!("{}", response.text().await?);
+    Ok(())
+}

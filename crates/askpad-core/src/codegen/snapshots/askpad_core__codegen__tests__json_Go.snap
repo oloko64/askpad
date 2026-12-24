@@ -1,0 +1,35 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+func main() {
+	body := strings.NewReader("{\n  \"name\": \"O'Neil \\\"x\\\" ${y} `z` \\\\ ação\"\n}")
+	request, err := http.NewRequest("POST", "https://a.io/users?q=a%20b%26c", body)
+	if err != nil {
+		panic(err)
+	}
+	request.Header.Add("X-Quote", "it's \"$HOME\" \\ `x`")
+	request.Header.Add("Authorization", "Bearer abc")
+	request.Header.Add("Content-Type", "application/json")
+
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		panic(err)
+	}
+	defer response.Body.Close()
+	content, err := io.ReadAll(response.Body)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(response.Status)
+	fmt.Println(string(content))
+}

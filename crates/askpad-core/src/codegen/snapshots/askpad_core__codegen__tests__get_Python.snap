@@ -1,0 +1,11 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+import requests
+
+response = requests.request(
+    "GET",
+    "https://a.io/",
+)
+print(response.status_code, response.text)

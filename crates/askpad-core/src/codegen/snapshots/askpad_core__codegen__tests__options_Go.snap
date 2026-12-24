@@ -1,0 +1,45 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+func main() {
+	request, err := http.NewRequest("DELETE", "https://a.io/[1]", nil)
+	if err != nil {
+		panic(err)
+	}
+	request.Header.Add("X-A", "1")
+	request.Header.Add("x-a", "2")
+	request.Header.Add("X-Empty", "")
+	request.SetBasicAuth("me", "p'w")
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		panic(err)
+	}
+	defer response.Body.Close()
+	content, err := io.ReadAll(response.Body)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(response.Status)
+	fmt.Println(string(content))
+}

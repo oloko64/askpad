@@ -1,0 +1,16 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+const response = await fetch("https://a.io/users?q=a%20b%26c", {
+  method: "POST",
+  headers: {
+    "X-Quote": "it's \"$HOME\" \\ `x`",
+    "Authorization": "Bearer abc",
+    "Content-Type": "application/json",
+  },
+  body: `{
+  "name": "O'Neil \\"x\\" \${y} \`z\` \\\\ ação"
+}`,
+});
+console.log(response.status, await response.text());

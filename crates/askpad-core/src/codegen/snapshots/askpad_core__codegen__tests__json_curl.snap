@@ -1,0 +1,11 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+curl -L 'https://a.io/users?q=a%20b%26c' \
+  -H 'X-Quote: it'\''s "$HOME" \ `x`' \
+  -H 'Authorization: Bearer abc' \
+  -H 'Content-Type: application/json' \
+  --data-raw '{
+  "name": "O'\''Neil \"x\" ${y} `z` \\ ação"
+}'

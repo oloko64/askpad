@@ -1,0 +1,5 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+curl -L 'https://a.io/'

@@ -26,6 +26,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+insta.workspace = true
 tokio.workspace = true
 wiremock.workspace = true
 

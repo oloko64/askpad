@@ -1,0 +1,6 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+const response = await fetch("https://a.io/");
+console.log(response.status, await response.text());

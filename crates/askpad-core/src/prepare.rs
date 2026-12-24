@@ -17,6 +17,8 @@ pub struct PreparedRequest {
     pub url: Url,
     /// Without the headers that every client adds, such as `Host`.
     pub headers: Vec<(String, String)>,
+    /// User name and password when they made the `Authorization` header.
+    pub basic_auth: Option<(String, String)>,
     pub body: PreparedBody,
     pub options: Options,
 }
@@ -62,7 +64,16 @@ pub fn prepare(request: &Request) -> Result<PreparedRequest, String> {
     for (name, value) in active_pairs(&request.headers) {
         headers.push((name.trim().to_owned(), value.trim().to_owned()));
     }
+    let has_own_auth = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
     apply_auth(&request.auth, &mut headers, &mut params);
+    let basic_auth = match &request.auth {
+        Auth::Basic { username, password } if !has_own_auth => {
+            Some((username.clone(), password.clone()))
+        }
+        _ => None,
+    };
     for (name, value) in &headers {
         check_header(name, value)?;
     }
@@ -80,6 +91,7 @@ pub fn prepare(request: &Request) -> Result<PreparedRequest, String> {
         method,
         url,
         headers,
+        basic_auth,
         body,
         options: request.options.clone(),
     };

@@ -1,0 +1,11 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+curl -X DELETE -g 'https://a.io/[1]' \
+  -k \
+  --max-time 5 \
+  -u 'me:p'\''w' \
+  -H 'X-A: 1' \
+  -H 'x-a: 2' \
+  -H 'X-Empty;'

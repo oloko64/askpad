@@ -1,0 +1,7 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+curl -X PUT -L 'https://a.io/' \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary '@/tmp/data.bin'

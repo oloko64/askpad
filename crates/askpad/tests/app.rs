@@ -481,3 +481,36 @@ fn a_draft_survives_the_loss_of_its_file() {
     click(&mut harness, "Save");
     assert_eq!(names(&harness, "api"), ["One"]);
 }
+
+#[test]
+fn a_request_is_shown_as_code() {
+    let mut harness = harness();
+    request(&mut harness).url = "https://a.io/{{id}}".into();
+    request(&mut harness).variables = vec![Variable::new("id", "7")];
+    harness.run();
+    click(&mut harness, "Code");
+    click(&mut harness, "Go");
+    click(&mut harness, "Copy code");
+    let copied = |harness: &TestHarness| {
+        let commands = &harness.output().platform_output.commands;
+        commands.iter().find_map(|command| match command {
+            eframe::egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+    };
+    // The language is remembered.
+    click(&mut harness, "Code");
+    harness.get_by_label("Fill in variables").click();
+    harness.run();
+    harness.get_by_label("Copy code").click();
+    let mut code = None;
+    for _ in 0..4 {
+        harness.step();
+        code = code.or_else(|| copied(&harness));
+    }
+    let code = code.unwrap();
+    assert!(
+        code.contains("package main") && code.contains("https://a.io/{{id}}"),
+        "{code}"
+    );
+}

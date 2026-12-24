@@ -7,6 +7,7 @@ use std::{
 };
 
 use askpad_core::{
+    codegen::Language,
     http::{self, Engine},
     local::{LocalStore, default_collections_dir},
     model::{Body, Collection, PartValue, Request},
@@ -20,6 +21,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    code_window::{self, CodeWindow},
     dialogs::Dialogs,
     fields,
     modals::{self, Modal, Outcome},
@@ -48,6 +50,8 @@ struct Session {
     collections_dir: PathBuf,
     tabs: Vec<SavedTab>,
     active: usize,
+    /// Used the last time for showing code.
+    language: Language,
 }
 
 impl Default for Session {
@@ -57,6 +61,7 @@ impl Default for Session {
             collections_dir: default_collections_dir(),
             tabs: Vec::new(),
             active: 0,
+            language: Language::default(),
         }
     }
 }
@@ -78,6 +83,7 @@ pub struct App {
     toasts: Toasts,
     modal: Option<Modal>,
     settings: Option<Settings>,
+    code: Option<CodeWindow>,
     workspace: Workspace,
     /// Never empty.
     tabs: Vec<Tab>,
@@ -113,6 +119,7 @@ impl App {
             toasts: Toasts::default(),
             modal: None,
             settings: None,
+            code: None,
             workspace,
             active: session.active.min(tabs.len() - 1),
             session,
@@ -129,7 +136,7 @@ impl App {
             self.reload_collections();
         }
         self.keep_session(ui);
-        if self.modal.is_none() && self.settings.is_none() {
+        if self.modal.is_none() && self.settings.is_none() && self.code.is_none() {
             self.shortcuts(ui);
         }
         let context = self.context(self.active);
@@ -173,6 +180,13 @@ impl App {
             self.save_settings();
         }
 
+        if let Some(window) = &mut self.code {
+            let is_open = code_window::show(ui.ctx(), window);
+            self.session.language = window.language;
+            if !is_open {
+                self.code = None;
+            }
+        }
         if let Some(outcome) = modals::show(ui.ctx(), &mut self.modal, &self.workspace) {
             self.answered(ui, outcome);
         }
@@ -269,6 +283,13 @@ impl App {
             Some(request_panel::Action::Send) => self.send(false),
             Some(request_panel::Action::Cancel) => self.tabs[self.active].cancel(&mut self.engine),
             Some(request_panel::Action::Save) => self.save(tab, false),
+            Some(request_panel::Action::ShowCode) => {
+                self.tabs[self.active].move_query_to_params();
+                let context = self.context(self.active);
+                let request = self.tab().request.clone();
+                let language = self.session.language;
+                self.code = Some(CodeWindow::new(request, context, language));
+            }
             Some(request_panel::Action::ChooseBodyFile) => {
                 self.dialogs.pick_file(ui.ctx(), Purpose::BodyFile { tab });
             }
@@ -790,6 +811,7 @@ impl App {
         let session = Session {
             collections: entries.map(|entry| entry.root.clone()).collect(),
             collections_dir: self.session.collections_dir.clone(),
+            language: self.session.language,
             active: self.tabs[..self.active].iter().filter(is_used).count(),
             tabs: self
                 .tabs

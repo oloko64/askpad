@@ -1,0 +1,9 @@
+---
+source: crates/askpad-core/src/codegen/mod.rs
+expression: code
+---
+curl -L 'https://a.io/' \
+  --form-string 'text=@a;b"c"' \
+  -F 'json="{\"a\": 1}";type=application/json' \
+  -F 'file=@"/tmp/a b.png"' \
+  -F 'typed=@"/tmp/x.dat";type=text/csv'
