@@ -4,6 +4,7 @@ pub mod decode;
 pub mod document;
 pub mod http;
 pub mod json;
+pub mod local;
 pub mod model;
 pub mod prepare;
 pub mod storage;

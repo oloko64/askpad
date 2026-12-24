@@ -1,28 +1,98 @@
 use std::time::{Duration, Instant};
 
 use askpad::app::App;
-use askpad_core::model::{ApiKeyPlacement, Auth, Body, KeyValue, Part, PartValue};
-use eframe::egui::{Event, Key, Modifiers};
+use askpad_core::{
+    local::LocalStore,
+    model::{ApiKeyPlacement, Auth, Body, KeyValue, Part, PartValue, Request},
+    storage::Store,
+};
+use eframe::egui::{Event, Key, Modifiers, accesskit::Role};
 use egui_kittest::{Harness, kittest::Queryable};
+use tempfile::TempDir;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
-fn harness() -> Harness<'static, Option<App>> {
+struct State {
+    app: Option<App>,
+    dir: TempDir,
+}
+
+type TestHarness = Harness<'static, State>;
+
+/// An app whose files are all in a temporary folder.
+fn harness() -> TestHarness {
+    harness_in(tempfile::tempdir().unwrap())
+}
+
+fn harness_in(dir: TempDir) -> TestHarness {
+    let local = LocalStore::new(&dir.path().join("local")).unwrap();
+    if !local.path("session.json").exists() {
+        let session = serde_json::json!({ "collections_dir": dir.path().join("collections") });
+        local.save("session.json", &session).unwrap();
+    }
     let mut harness = Harness::builder()
-        .with_size([1200.0, 760.0])
+        .with_size([1400.0, 800.0])
         .allow_missing_glyphs()
         .build_ui_state(
-            |ui, app: &mut Option<App>| {
-                app.get_or_insert_with(|| App::new(ui.ctx()).unwrap())
+            move |ui, state: &mut State| {
+                state
+                    .app
+                    .get_or_insert_with(|| App::new(ui.ctx(), local.clone()).unwrap())
                     .ui(ui);
             },
-            None,
+            State { app: None, dir },
         );
     harness.run_steps(3);
     harness
 }
 
+fn request(harness: &mut TestHarness) -> &mut Request {
+    harness.state_mut().app.as_mut().unwrap().request_mut()
+}
+
+fn click(harness: &mut TestHarness, label: &str) {
+    harness.get_by_label(label).click();
+    harness.run();
+}
+
+/// Replaces the text of a field.
+fn fill(harness: &mut TestHarness, label: &str, text: &str) {
+    harness.get_by_label(label).focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(Event::Paste(text.into()));
+    harness.run();
+}
+
+fn choose(harness: &mut TestHarness, row: &str, item: &str) {
+    harness.get_by_label(row).click_secondary();
+    harness.run();
+    click(harness, item);
+}
+
+fn create_collection(harness: &mut TestHarness, name: &str) {
+    click(harness, "Create a collection");
+    fill(harness, "Name", name);
+    click(harness, "Create");
+}
+
+fn create_request(harness: &mut TestHarness, parent: &str, name: &str) {
+    choose(harness, parent, "New request…");
+    fill(harness, "Name", name);
+    harness.key_press(Key::Enter);
+    harness.run();
+}
+
+fn collection(harness: &TestHarness, name: &str) -> Store {
+    Store::load(&harness.state().dir.path().join("collections").join(name)).unwrap()
+}
+
+fn names(harness: &TestHarness, collection_name: &str) -> Vec<String> {
+    let store = collection(harness, collection_name);
+    store.nodes().iter().map(|n| n.name().to_owned()).collect()
+}
+
 /// Runs frames until some text is on screen.
-fn wait_for(harness: &mut Harness<'static, Option<App>>, text: &str) {
+fn wait_for(harness: &mut TestHarness, text: &str) {
     let start = Instant::now();
     while harness.query_by_label_contains(text).is_none() {
         assert!(
@@ -51,12 +121,12 @@ fn server(response: ResponseTemplate) -> (tokio::runtime::Runtime, MockServer) {
 fn a_pasted_url_is_split_and_sent() {
     let (runtime, server) = server(ResponseTemplate::new(200).set_body_string("{\"a\":1}"));
     let mut harness = harness();
-    harness.state_mut().as_mut().unwrap().request_mut().url = String::new();
+    request(&mut harness).url = String::new();
     harness.get_by_label("URL").focus();
     harness.step();
     harness.event(Event::Paste(format!("{}/users?page=2", server.uri())));
     harness.step();
-    let request = harness.state_mut().as_mut().unwrap().request_mut();
+    let request = request(&mut harness);
     assert_eq!(request.url, format!("{}/users", server.uri()));
     assert_eq!(request.params, [KeyValue::new("page", "2")]);
 
@@ -77,7 +147,7 @@ fn errors_are_shown() {
 fn a_running_request_can_be_canceled() {
     let (_runtime, server) = server(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)));
     let mut harness = harness();
-    harness.state_mut().as_mut().unwrap().request_mut().url = server.uri();
+    request(&mut harness).url = server.uri();
     harness.step();
     harness.get_by_label("Send").click();
     wait_for(&mut harness, "Cancel");
@@ -109,7 +179,7 @@ fn every_editor_is_accessible() {
         },
         Auth::Inherit,
     ] {
-        harness.state_mut().as_mut().unwrap().request_mut().auth = auth;
+        request(&mut harness).auth = auth;
         harness.run();
     }
 
@@ -143,7 +213,115 @@ fn every_editor_is_accessible() {
             content_type: String::new(),
         },
     ] {
-        harness.state_mut().as_mut().unwrap().request_mut().body = body;
+        request(&mut harness).body = body;
         harness.run();
     }
+}
+
+#[test]
+fn requests_are_created_edited_and_saved() {
+    let mut harness = harness();
+    create_collection(&mut harness, "My API");
+    create_request(&mut harness, "My API", "Login");
+    fill(&mut harness, "URL", "https://a.io/login");
+    assert_eq!(
+        collection(&harness, "my-api")
+            .request("login.json".as_ref())
+            .unwrap()
+            .value
+            .url,
+        ""
+    );
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    let store = collection(&harness, "my-api");
+    let saved = store.request("login.json".as_ref()).unwrap();
+    assert_eq!(saved.value.url, "https://a.io/login");
+
+    // Everything is back after a restart.
+    let dir = std::mem::replace(&mut harness.state_mut().dir, tempfile::tempdir().unwrap());
+    drop(harness);
+    let mut harness = harness_in(dir);
+    click(&mut harness, "Login");
+    assert_eq!(request(&mut harness).url, "https://a.io/login");
+}
+
+#[test]
+fn a_new_request_is_saved_into_a_folder() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Users");
+    click(&mut harness, "Create");
+
+    fill(&mut harness, "URL", "https://a.io");
+    click(&mut harness, "Save request");
+    fill(&mut harness, "Name", "List");
+    harness
+        .get_by_role_and_label(Role::ComboBox, "Save in")
+        .click();
+    harness.run();
+    click(&mut harness, "Api / Users");
+    click(&mut harness, "Save");
+    let store = collection(&harness, "api");
+    let saved = store.request("users/list.json".as_ref()).unwrap();
+    assert_eq!(saved.value.url, "https://a.io");
+    harness.get_by_label("Tab List");
+}
+
+#[test]
+fn items_are_renamed_duplicated_deleted_and_restored() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "One");
+    choose(&mut harness, "One", "Rename…");
+    fill(&mut harness, "Name", "First");
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(names(&harness, "api"), ["First"]);
+    harness.get_by_label("Tab First");
+
+    choose(&mut harness, "First", "Duplicate");
+    assert_eq!(names(&harness, "api"), ["First", "First copy"]);
+    choose(&mut harness, "First", "Delete");
+    assert_eq!(names(&harness, "api"), ["First copy"]);
+    assert!(harness.query_by_label("Tab First").is_none());
+    harness.get_by_label("Undo").click();
+    harness.run_steps(3);
+    assert_eq!(names(&harness, "api"), ["First", "First copy"]);
+}
+
+#[test]
+fn items_are_reordered_by_dragging() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    for name in ["One", "Two", "Three"] {
+        create_request(&mut harness, "Api", name);
+    }
+    let from = harness.get_by_label("One").rect().center();
+    let to = harness.get_by_label("Three").rect();
+    harness.drag_at(from);
+    harness.run();
+    harness.hover_at(from + eframe::egui::vec2(0.0, 12.0));
+    harness.run();
+    let target = eframe::egui::pos2(to.center().x, to.bottom() - 2.0);
+    harness.hover_at(target);
+    harness.run();
+    harness.drop_at(target);
+    harness.run();
+    assert_eq!(names(&harness, "api"), ["Two", "Three", "One"]);
+}
+
+#[test]
+fn closing_a_changed_tab_asks_first() {
+    let mut harness = harness();
+    fill(&mut harness, "URL", "https://a.io");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run();
+    click(&mut harness, "Cancel");
+    assert_eq!(request(&mut harness).url, "https://a.io");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run();
+    click(&mut harness, "Discard changes");
+    assert_eq!(request(&mut harness).url, "");
 }

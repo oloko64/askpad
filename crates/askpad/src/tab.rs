@@ -1,6 +1,9 @@
 //! One open request with its response.
 
-use std::time::Instant;
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use askpad_core::{
     http::{Engine, SendId},
@@ -19,8 +22,24 @@ pub enum ResponseState {
     Done(Box<Shown>),
 }
 
+/// Where a request is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub root: PathBuf,
+    pub path: PathBuf,
+}
+
+impl Source {
+    pub fn is(&self, root: &Path, path: &Path) -> bool {
+        self.root == root && self.path == path
+    }
+}
+
 pub struct Tab {
     pub id: u64,
+    pub source: Option<Source>,
+    /// The request as it is on disk.
+    pub saved: Request,
     pub request: Request,
     pub section: Section,
     pub response: ResponseState,
@@ -34,6 +53,8 @@ impl Tab {
     pub fn new(id: u64, request: Request) -> Self {
         let mut tab = Self {
             id,
+            source: None,
+            saved: Request::default(),
             request,
             section: Section::Params,
             response: ResponseState::Empty,
@@ -42,6 +63,23 @@ impl Tab {
         };
         tab.check_json();
         tab
+    }
+
+    pub fn open(id: u64, source: Source, request: Request) -> Self {
+        Self {
+            source: Some(source),
+            saved: request.clone(),
+            ..Self::new(id, request)
+        }
+    }
+
+    pub fn is_changed(&self) -> bool {
+        self.request != self.saved
+    }
+
+    /// A new tab that was not used yet.
+    pub fn is_blank(&self) -> bool {
+        self.source.is_none() && !self.is_changed()
     }
 
     pub fn send(&mut self, engine: &mut Engine) {

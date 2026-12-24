@@ -24,6 +24,10 @@ impl<P> Dialogs<P> {
         self.wait(ctx, purpose, AsyncFileDialog::new().pick_file());
     }
 
+    pub fn pick_folder(&mut self, ctx: &Context, purpose: P) {
+        self.wait(ctx, purpose, AsyncFileDialog::new().pick_folder());
+    }
+
     pub fn save_file(&mut self, ctx: &Context, purpose: P, name: &str) {
         self.wait(
             ctx,

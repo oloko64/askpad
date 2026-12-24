@@ -660,8 +660,9 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
     let write = || {
         let mut file = builder.tempfile_in(dir)?;
         file.write_all(text.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(path).map_err(|error| error.error)?;
+        let file = file.persist(path).map_err(|error| error.error)?;
+        // This can take seconds on a busy disk, which must not freeze the window.
+        std::thread::spawn(move || file.sync_all());
         Ok(())
     };
     write().map_err(io_error("write", path))

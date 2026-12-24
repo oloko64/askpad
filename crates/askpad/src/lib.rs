@@ -1,9 +1,13 @@
 pub mod app;
 mod dialogs;
 mod fields;
+mod modals;
 mod request_panel;
 mod response_panel;
+mod sidebar;
 mod tab;
+mod tab_bar;
 mod theme;
 mod toasts;
 pub mod viewer;
+mod workspace;

@@ -1,16 +1,27 @@
 //! Short messages in the corner of the window.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
+use askpad_core::storage::Deleted;
 use eframe::egui::{Align2, Area, Context, Frame, Id, Order, RichText, Vec2};
 
 use crate::theme;
 
 const VISIBLE: Duration = Duration::from_secs(5);
 
+/// A deleted item that can be put back.
+pub struct Undo {
+    pub root: PathBuf,
+    pub deleted: Deleted,
+}
+
 struct Toast {
     text: String,
     is_error: bool,
+    undo: Option<Undo>,
     until: Instant,
 }
 
@@ -19,27 +30,33 @@ pub struct Toasts(Vec<Toast>);
 
 impl Toasts {
     pub fn info(&mut self, text: impl Into<String>) {
-        self.push(text.into(), false);
+        self.push(text.into(), false, None);
+    }
+
+    pub fn undoable(&mut self, text: impl Into<String>, undo: Undo) {
+        self.push(text.into(), false, Some(undo));
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
-        self.push(text.into(), true);
+        self.push(text.into(), true, None);
     }
 
-    fn push(&mut self, text: String, is_error: bool) {
+    fn push(&mut self, text: String, is_error: bool, undo: Option<Undo>) {
+        let visible = if undo.is_some() { VISIBLE * 2 } else { VISIBLE };
         self.0.push(Toast {
             text,
             is_error,
-            until: Instant::now() + VISIBLE,
+            undo,
+            until: Instant::now() + visible,
         });
     }
 
-    pub fn show(&mut self, ctx: &Context) {
+    /// Returns what the user wants to undo.
+    pub fn show(&mut self, ctx: &Context) -> Option<Undo> {
         let now = Instant::now();
         self.0.retain(|toast| toast.until > now);
-        let Some(next) = self.0.iter().map(|toast| toast.until).min() else {
-            return;
-        };
+        let next = self.0.iter().map(|toast| toast.until).min()?;
+        let mut undo = None;
         ctx.request_repaint_after(next - now);
         Area::new(Id::unique("toasts"))
             .order(Order::Foreground)
@@ -52,18 +69,33 @@ impl Toasts {
                     if toast.is_error {
                         text = text.color(theme::error(ui.visuals().dark_mode));
                     }
-                    let frame = Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
-                    if frame
-                        .response
-                        .interact(eframe::egui::Sense::click())
-                        .clicked()
+                    let frame = Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(text);
+                            toast.undo.is_some() && ui.button("Undo").clicked()
+                        })
+                        .inner
+                    });
+                    if frame.inner {
+                        undo = Some(index);
+                        continue;
+                    }
+                    // Undo must not be lost by a click next to the button.
+                    if toast.undo.is_none()
+                        && frame
+                            .response
+                            .interact(eframe::egui::Sense::click())
+                            .clicked()
                     {
                         dismissed = Some(index);
                     }
                 }
-                if let Some(index) = dismissed {
+                if let Some(index) = dismissed
+                    && undo.is_none()
+                {
                     self.0.remove(index);
                 }
             });
+        self.0.remove(undo?).undo
     }
 }

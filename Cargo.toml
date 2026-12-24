@@ -11,6 +11,7 @@ repository = "https://github.com/oloko64/askpad"
 
 [workspace.dependencies]
 askpad-core = { path = "crates/askpad-core", version = "0.1.0" }
+directories = "6"
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",

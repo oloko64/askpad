@@ -29,6 +29,7 @@ pub enum Section {
 pub enum Action {
     Send,
     Cancel,
+    Save,
     ChooseBodyFile,
     ChoosePartFile(usize),
 }
@@ -39,7 +40,9 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     ui.horizontal(|ui| {
         method_menu(ui, &mut tab.request.method);
         let button_width = 78.0;
-        let width = ui.available_width() - button_width - ui.spacing().item_spacing.x;
+        let save_width = 54.0;
+        let gaps = ui.spacing().item_spacing.x * 2.0;
+        let width = ui.available_width() - button_width - save_width - gaps;
         let field = text_field(
             ui,
             &mut tab.request.url,
@@ -78,6 +81,15 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             } else {
                 Action::Send
             });
+        }
+        let save = Button::new("Save").min_size(egui::vec2(save_width, 28.0));
+        if ui
+            .add_enabled(tab.is_changed() || tab.source.is_none(), save)
+            .on_hover_text("Ctrl+S")
+            .accessible_name("Save request")
+            .clicked()
+        {
+            action = Some(Action::Save);
         }
     });
     preview(ui, &tab.request);

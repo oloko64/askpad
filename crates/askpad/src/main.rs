@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use askpad::app::App;
+use askpad_core::local::LocalStore;
 use eframe::egui;
 
 fn main() -> eframe::Result {
@@ -23,6 +24,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "askpad",
         options,
-        Box::new(|creation| Ok(Box::new(App::new(&creation.egui_ctx)?))),
+        Box::new(|creation| {
+            Ok(Box::new(App::new(
+                &creation.egui_ctx,
+                LocalStore::for_user()?,
+            )?))
+        }),
     )
 }
