@@ -1,8 +1,12 @@
 //! Requests, collections, variables and HTTP for askpad. Contains no UI code.
 
+pub mod decode;
 pub mod document;
+pub mod http;
 pub mod json;
 pub mod model;
+pub mod prepare;
+pub mod url;
 
 /// Release version. The release workflow sets `ASKPAD_VERSION` from the git tag;
 /// other builds fall back to the version in `Cargo.toml`.
