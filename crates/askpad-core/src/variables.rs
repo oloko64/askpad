@@ -1,0 +1,392 @@
+//! Finds `{{variables}}` in text and replaces them with their values.
+
+use std::{collections::BTreeMap, fmt, ops::Range};
+
+use uuid::Uuid;
+
+use crate::model::Variable;
+
+pub const BUILT_INS: [&str; 3] = ["$uuid", "$timestamp", "$isoTimestamp"];
+
+/// Stops values that refer to each other so often that the result never ends.
+const MAX_REPLACEMENTS: usize = 10_000;
+const MAX_LENGTH: usize = 50 * 1024 * 1024;
+
+/// Where a value comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Request,
+    Environment(String),
+    Collection,
+    BuiltIn,
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request => f.write_str("request"),
+            Self::Environment(name) => write!(f, "environment {name}"),
+            Self::Collection => f.write_str("collection"),
+            Self::BuiltIn => f.write_str("built in"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    Missing(String),
+    /// A secret that has no value on this computer.
+    NoValue(String),
+    /// The names in the order in which they refer to each other.
+    Cycle(Vec<String>),
+    TooLong,
+    /// The body was valid JSON until the values were inserted.
+    BrokenJson,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(name) => write!(f, "{{{{{name}}}}} is not defined"),
+            Self::NoValue(name) => write!(f, "The secret {{{{{name}}}}} has no value yet"),
+            Self::Cycle(names) => write!(f, "Variables refer to themselves: {}", names.join(" → ")),
+            Self::TooLong => f.write_str("The variables expand to too much text"),
+            Self::BrokenJson => {
+                f.write_str("The JSON body is not valid once the values are filled in")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Layer {
+    source: Source,
+    /// `None` for a secret without a value.
+    values: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Value {
+    text: Option<String>,
+    secret: bool,
+}
+
+/// The variables that a request can use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scopes {
+    layers: Vec<Layer>,
+}
+
+/// What is known about a name, for showing it to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub source: Source,
+    /// With nested variables replaced.
+    pub value: String,
+    pub secret: bool,
+    pub problems: Vec<Problem>,
+}
+
+impl Scopes {
+    /// Adds variables that are used when no scope added before has the name.
+    pub fn add(&mut self, source: Source, variables: &[Variable]) {
+        let values = variables
+            .iter()
+            .filter(|variable| variable.enabled && !variable.name.trim().is_empty())
+            .map(|variable| {
+                let has_no_value = variable.secret && variable.value.is_empty();
+                let value = Value {
+                    text: (!has_no_value).then(|| variable.value.clone()),
+                    secret: variable.secret,
+                };
+                (variable.name.trim().to_owned(), value)
+            })
+            .collect();
+        self.layers.push(Layer { source, values });
+    }
+
+    /// The scope that defines a name.
+    pub fn source(&self, name: &str) -> Option<&Source> {
+        self.find(name).map(|(source, _)| source)
+    }
+
+    fn find(&self, name: &str) -> Option<(&Source, &Value)> {
+        self.layers
+            .iter()
+            .find_map(|layer| Some((&layer.source, layer.values.get(name)?)))
+    }
+
+    pub fn info(&self, name: &str) -> Option<Info> {
+        if BUILT_INS.contains(&name) {
+            return Some(Info {
+                source: Source::BuiltIn,
+                value: built_in(name, true)?,
+                secret: false,
+                problems: Vec::new(),
+            });
+        }
+        let (source, value) = self.find(name)?;
+        let mut resolver = Resolver::preview(self);
+        let text = resolver.resolve(&format!("{{{{{name}}}}}"));
+        Some(Info {
+            source: source.clone(),
+            value: text,
+            secret: value.secret,
+            problems: resolver.problems,
+        })
+    }
+
+    /// All names in alphabetical order, with the built-in ones at the end.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .layers
+            .iter()
+            .flat_map(|layer| layer.values.keys().cloned())
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        names.extend(BUILT_INS.map(str::to_owned));
+        names
+    }
+}
+
+/// Replaces variables and collects what went wrong. Text with a problem stays as it is.
+pub struct Resolver<'a> {
+    scopes: &'a Scopes,
+    pub problems: Vec<Problem>,
+    replacements: usize,
+    is_preview: bool,
+}
+
+impl<'a> Resolver<'a> {
+    pub fn new(scopes: &'a Scopes) -> Self {
+        Self {
+            scopes,
+            problems: Vec::new(),
+            replacements: 0,
+            is_preview: false,
+        }
+    }
+
+    /// Uses the same random values every time, so that a preview stands still.
+    pub fn preview(scopes: &'a Scopes) -> Self {
+        Self {
+            is_preview: true,
+            ..Self::new(scopes)
+        }
+    }
+
+    pub fn resolve(&mut self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        self.append(text, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn append(&mut self, text: &str, open: &mut Vec<String>, out: &mut String) {
+        let mut copied = 0;
+        for (range, name) in references(text) {
+            out.push_str(&text[copied..range.start]);
+            copied = range.end;
+            if let Some(problem) = self.append_value(name, open, out) {
+                out.push_str(&text[range]);
+                if !self.problems.contains(&problem) {
+                    self.problems.push(problem);
+                }
+            }
+        }
+        out.push_str(&text[copied..]);
+    }
+
+    fn append_value(
+        &mut self,
+        name: &str,
+        open: &mut Vec<String>,
+        out: &mut String,
+    ) -> Option<Problem> {
+        self.replacements += 1;
+        if self.replacements > MAX_REPLACEMENTS || out.len() > MAX_LENGTH {
+            return Some(Problem::TooLong);
+        }
+        if let Some(value) = built_in(name, self.is_preview) {
+            out.push_str(&value);
+            return None;
+        }
+        if let Some(start) = open.iter().position(|other| other == name) {
+            let mut names = open[start..].to_vec();
+            names.push(name.to_owned());
+            return Some(Problem::Cycle(names));
+        }
+        let scopes = self.scopes;
+        let Some((_, value)) = scopes.find(name) else {
+            return Some(Problem::Missing(name.to_owned()));
+        };
+        let Some(text) = &value.text else {
+            return Some(Problem::NoValue(name.to_owned()));
+        };
+        open.push(name.to_owned());
+        self.append(text, open, out);
+        open.pop();
+        None
+    }
+}
+
+fn built_in(name: &str, is_preview: bool) -> Option<String> {
+    let now = jiff::Timestamp::now();
+    Some(match name {
+        "$uuid" if is_preview => Uuid::nil().to_string(),
+        "$uuid" => Uuid::new_v4().to_string(),
+        "$timestamp" => now.as_second().to_string(),
+        "$isoTimestamp" => format!("{now:.3}"),
+        _ => return None,
+    })
+}
+
+/// The variables in a text: their place, including the braces, and their name.
+pub fn references(text: &str) -> Vec<(Range<usize>, &str)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(start) = text[from..].find("{{").map(|at| from + at) {
+        let inside = start + 2;
+        let Some(end) = text[inside..].find(['{', '}', '\n']).map(|at| inside + at) else {
+            break;
+        };
+        let name = text[inside..end].trim();
+        if text[end..].starts_with("}}") && is_name(name) {
+            found.push((start..end + 2, name));
+            from = end + 2;
+        } else {
+            // In `{{{a}}`, the variable starts at the second brace.
+            from = start + 1;
+        }
+    }
+    found
+}
+
+/// Template languages also use double braces, such as `{{#if x}}`. Those are left alone.
+fn is_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '-' | '.' | ' '))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn variables(pairs: &[(&str, &str)]) -> Vec<Variable> {
+        pairs.iter().map(|(n, v)| Variable::new(*n, *v)).collect()
+    }
+
+    fn scopes() -> Scopes {
+        let mut scopes = Scopes::default();
+        scopes.add(Source::Request, &variables(&[("id", "7")]));
+        scopes.add(
+            Source::Environment("dev".into()),
+            &variables(&[
+                ("id", "env"),
+                ("host", "dev.io"),
+                ("url", "https://{{host}}"),
+            ]),
+        );
+        scopes.add(
+            Source::Collection,
+            &variables(&[
+                ("host", "prod.io"),
+                ("bearer", "abc"),
+                ("a", "{{b}}"),
+                ("b", "x{{a}}"),
+                ("broken", "{{nope}}"),
+            ]),
+        );
+        scopes
+    }
+
+    #[test]
+    fn replaces_variables() {
+        use Problem::{Cycle, Missing};
+        let missing = |name: &str| vec![Missing(name.into())];
+        let cycle = |names: &[&str]| vec![Cycle(names.iter().map(|n| (*n).into()).collect())];
+        for (text, expected, problems) in [
+            ("no variables", "no variables", vec![]),
+            ("{{id}}", "7", vec![]),
+            ("{{url}}/u/{{ id }}?x", "https://dev.io/u/7?x", vec![]),
+            ("Bearer {{bearer}}", "Bearer abc", vec![]),
+            ("{{x}} {{x}}", "{{x}} {{x}}", missing("x")),
+            ("{{broken}}", "{{nope}}", missing("nope")),
+            ("{{a}}", "x{{a}}", cycle(&["a", "b", "a"])),
+            ("{{ID}}", "{{ID}}", missing("ID")),
+            ("{{{id}}}", "{7}", vec![]),
+            (
+                "{{#if id}}{{/if}} {{}} {{ }} {{id",
+                "{{#if id}}{{/if}} {{}} {{ }} {{id",
+                vec![],
+            ),
+            ("ação {{id}} 日本", "ação 7 日本", vec![]),
+            (r#"{"a":{"b":{{id}}}}"#, r#"{"a":{"b":7}}"#, vec![]),
+        ] {
+            let scopes = scopes();
+            let mut resolver = Resolver::new(&scopes);
+            assert_eq!(resolver.resolve(text), expected, "{text}");
+            assert_eq!(resolver.problems, problems, "{text}");
+        }
+    }
+
+    #[test]
+    fn knows_where_a_value_comes_from() {
+        let scopes = scopes();
+        let info = scopes.info("url").unwrap();
+        assert_eq!(info.source.to_string(), "environment dev");
+        assert_eq!(info.value, "https://dev.io");
+        assert_eq!(scopes.source("id"), Some(&Source::Request));
+        assert_eq!(scopes.source("bearer"), Some(&Source::Collection));
+        assert_eq!(scopes.info("nope"), None);
+        assert_eq!(scopes.info("$uuid").unwrap().source, Source::BuiltIn);
+        assert_eq!(scopes.names()[..3], ["a", "b", "bearer"]);
+    }
+
+    #[test]
+    fn disabled_variables_and_empty_secrets() {
+        let off = Variable {
+            enabled: false,
+            ..Variable::new("x", "off")
+        };
+        let secret = Variable {
+            secret: true,
+            ..Variable::new("s", "")
+        };
+        let mut scopes = Scopes::default();
+        scopes.add(Source::Request, &[off, secret, Variable::new("e", "")]);
+        scopes.add(Source::Collection, &variables(&[("x", "on"), ("s", "no")]));
+        let mut resolver = Resolver::new(&scopes);
+        assert_eq!(resolver.resolve("{{x}}[{{e}}]{{s}}"), "on[]{{s}}");
+        assert_eq!(resolver.problems, [Problem::NoValue("s".into())]);
+    }
+
+    #[test]
+    fn built_ins_are_new_every_time() {
+        let scopes = Scopes::default();
+        let text = Resolver::new(&scopes).resolve("{{$uuid}} {{$uuid}}");
+        let (a, b) = text.split_once(' ').unwrap();
+        assert!(Uuid::parse_str(a).is_ok() && a != b);
+        let preview = |text| Resolver::preview(&scopes).resolve(text);
+        assert_eq!(preview("{{$uuid}}"), preview("{{$uuid}}"));
+        assert!(preview("{{$timestamp}}").parse::<u64>().unwrap() > 1_700_000_000);
+        let iso = preview("{{$isoTimestamp}}");
+        assert!(iso.len() == 24 && iso.ends_with('Z'), "{iso}");
+    }
+
+    #[test]
+    fn exploding_values_stop() {
+        let mut list = variables(&[("v0", "xxxxxxxxxx")]);
+        for i in 1..40 {
+            let previous = format!("{{{{v{}}}}}", i - 1);
+            list.push(Variable::new(format!("v{i}"), previous.repeat(10)));
+        }
+        let mut scopes = Scopes::default();
+        scopes.add(Source::Collection, &list);
+        let mut resolver = Resolver::new(&scopes);
+        assert!(resolver.resolve("{{v39}}").len() < 2_000_000);
+        assert_eq!(resolver.problems, [Problem::TooLong]);
+    }
+}

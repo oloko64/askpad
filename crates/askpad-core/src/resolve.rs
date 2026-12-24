@@ -1,0 +1,255 @@
+//! Fills a request with the settings of its collection and the values of its variables.
+
+use crate::{
+    json,
+    model::{Auth, Body, Collection, KeyValue, Part, PartValue, Request},
+    variables::{Problem, Resolver, Scopes},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// Has no variables left, except those listed in `problems`.
+    pub request: Request,
+    pub problems: Vec<Problem>,
+}
+
+pub fn resolve(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Resolved {
+    run(request, collection, Resolver::new(scopes))
+}
+
+/// Like [`resolve`], but gives the same result every time.
+pub fn preview(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Resolved {
+    run(request, collection, Resolver::preview(scopes))
+}
+
+fn run(request: &Request, collection: Option<&Collection>, mut values: Resolver) -> Resolved {
+    let mut headers = pairs(&mut values, &request.headers);
+    let mut auth = &request.auth;
+    if let Some(collection) = collection {
+        let defaults = pairs(&mut values, &collection.headers);
+        let missing: Vec<_> = defaults
+            .into_iter()
+            .filter(|default| {
+                let is_same = |own: &KeyValue| {
+                    let name = own.name.trim();
+                    name.eq_ignore_ascii_case(default.name.trim())
+                };
+                !headers.iter().any(is_same)
+            })
+            .collect();
+        headers.splice(0..0, missing);
+        if *auth == Auth::Inherit {
+            auth = &collection.auth;
+        }
+    }
+
+    let body = resolve_body(&mut values, &request.body);
+    let resolved = Request {
+        method: values.resolve(&request.method),
+        url: values.resolve(&request.url),
+        params: pairs(&mut values, &request.params),
+        headers,
+        auth: resolve_auth(&mut values, auth),
+        body,
+        variables: Vec::new(),
+        ..request.clone()
+    };
+    let mut problems = values.problems;
+    if problems.is_empty()
+        && let (Body::Json { text }, Body::Json { text: result }) = (&request.body, &resolved.body)
+        && text != result
+        && json::check_template(text).is_ok()
+        && !json::is_valid(result)
+    {
+        problems.push(Problem::BrokenJson);
+    }
+    Resolved {
+        request: resolved,
+        problems,
+    }
+}
+
+/// Leaves out disabled rows, so that their variables do not matter.
+fn pairs(values: &mut Resolver, rows: &[KeyValue]) -> Vec<KeyValue> {
+    rows.iter()
+        .filter(|row| row.enabled && !row.name.trim().is_empty())
+        .map(|row| KeyValue::new(values.resolve(&row.name), values.resolve(&row.value)))
+        .collect()
+}
+
+fn resolve_auth(values: &mut Resolver, auth: &Auth) -> Auth {
+    match auth {
+        Auth::Inherit | Auth::None => Auth::None,
+        Auth::Bearer { token } => Auth::Bearer {
+            token: values.resolve(token),
+        },
+        Auth::Basic { username, password } => Auth::Basic {
+            username: values.resolve(username),
+            password: values.resolve(password),
+        },
+        Auth::ApiKey {
+            name,
+            value,
+            placement,
+        } => Auth::ApiKey {
+            name: values.resolve(name),
+            value: values.resolve(value),
+            placement: *placement,
+        },
+    }
+}
+
+fn resolve_body(values: &mut Resolver, body: &Body) -> Body {
+    match body {
+        Body::None => Body::None,
+        Body::Json { text } => Body::Json {
+            text: values.resolve(text),
+        },
+        Body::Text { text, content_type } => Body::Text {
+            text: values.resolve(text),
+            content_type: values.resolve(content_type),
+        },
+        Body::GraphQl { query, variables } => Body::GraphQl {
+            query: values.resolve(query),
+            variables: values.resolve(variables),
+        },
+        Body::Form { fields } => Body::Form {
+            fields: pairs(values, fields),
+        },
+        Body::Multipart { parts } => Body::Multipart {
+            parts: parts
+                .iter()
+                .filter(|part| part.enabled && !part.name.is_empty())
+                .map(|part| Part {
+                    name: values.resolve(&part.name),
+                    value: match &part.value {
+                        PartValue::Text(text) => PartValue::Text(values.resolve(text)),
+                        PartValue::File(path) => PartValue::File(values.resolve(path)),
+                    },
+                    content_type: values.resolve(&part.content_type),
+                    enabled: true,
+                })
+                .collect(),
+        },
+        Body::File { path, content_type } => Body::File {
+            path: values.resolve(path),
+            content_type: values.resolve(content_type),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::Variable,
+        prepare::{PreparedBody, prepare},
+        variables::Source,
+    };
+
+    fn scopes(pairs: &[(&str, &str)]) -> Scopes {
+        let variables: Vec<_> = pairs.iter().map(|(n, v)| Variable::new(*n, *v)).collect();
+        let mut scopes = Scopes::default();
+        scopes.add(Source::Collection, &variables);
+        scopes
+    }
+
+    fn collection() -> Collection {
+        Collection {
+            headers: vec![
+                KeyValue::new("Accept", "text/plain"),
+                KeyValue::new("X-Team", "{{team}}"),
+            ],
+            auth: Auth::Bearer {
+                token: "{{bearer}}".into(),
+            },
+            ..Collection::new("c")
+        }
+    }
+
+    #[test]
+    fn variables_work_everywhere() {
+        let request = Request {
+            url: "{{host}}/users/{{id}}".into(),
+            params: vec![KeyValue::new("{{key}}", "{{text}}")],
+            headers: vec![KeyValue::new("X-{{key}}", "{{id}}")],
+            body: Body::Json {
+                text: r#"{"id":{{id}},"text":"{{text}}"}"#.into(),
+            },
+            ..Request::default()
+        };
+        let scopes = scopes(&[
+            ("host", "a.io"),
+            ("id", "7"),
+            ("key", "k"),
+            ("text", "a&b"),
+            ("team", "t"),
+            ("bearer", "abc\n"),
+        ]);
+        let resolved = resolve(&request, Some(&collection()), &scopes);
+        assert_eq!(resolved.problems, []);
+        let prepared = prepare(&resolved.request).unwrap();
+        assert_eq!(prepared.url.as_str(), "https://a.io/users/7?k=a%26b");
+        assert_eq!(prepared.header("X-k"), Some("7"));
+        assert_eq!(prepared.header("X-Team"), Some("t"));
+        assert_eq!(prepared.header("Authorization"), Some("Bearer abc"));
+        let body = PreparedBody::Text(r#"{"id":7,"text":"a&b"}"#.into());
+        assert_eq!(prepared.body, body);
+    }
+
+    #[test]
+    fn the_request_wins_over_the_collection() {
+        let request = Request {
+            url: "a.io".into(),
+            headers: vec![KeyValue::new("accept", "text/html")],
+            auth: Auth::None,
+            ..Request::default()
+        };
+        let scopes = scopes(&[("team", "t")]);
+        let resolved = resolve(&request, Some(&collection()), &scopes);
+        let prepared = prepare(&resolved.request).unwrap();
+        let expected = [("X-Team", "t"), ("accept", "text/html")];
+        assert_eq!(
+            prepared.headers,
+            expected.map(|(n, v)| (n.to_owned(), v.to_owned()))
+        );
+        assert_eq!(resolved.problems, []);
+
+        // A disabled header does not replace anything.
+        let off = KeyValue {
+            enabled: false,
+            ..KeyValue::new("Accept", "{{nope}}")
+        };
+        let request = Request {
+            headers: vec![off],
+            ..request
+        };
+        let resolved = resolve(&request, Some(&collection()), &scopes);
+        assert_eq!(resolved.request.headers[0].value, "text/plain");
+        assert_eq!(resolved.problems, []);
+    }
+
+    #[test]
+    fn reports_problems_once() {
+        let request = Request {
+            url: "a.io/{{x}}/{{x}}".into(),
+            ..Request::default()
+        };
+        let resolved = resolve(&request, Some(&collection()), &Scopes::default());
+        let names = ["team", "x", "bearer"].map(|name| Problem::Missing(name.into()));
+        assert_eq!(resolved.problems, names);
+    }
+
+    #[test]
+    fn notices_values_that_break_json() {
+        let request = Request {
+            body: Body::Json {
+                text: r#"{"a":"{{a}}"}"#.into(),
+            },
+            ..Request::default()
+        };
+        let problems = |value| resolve(&request, None, &scopes(&[("a", value)])).problems;
+        assert_eq!(problems("fine"), []);
+        assert_eq!(problems(r#"say "hi""#), [Problem::BrokenJson]);
+    }
+}
