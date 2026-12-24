@@ -1,0 +1,25 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("askpad {}", askpad_core::VERSION);
+        return Ok(());
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("askpad")
+            .with_app_id("askpad")
+            .with_inner_size([1200.0, 760.0])
+            .with_min_inner_size([720.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native("askpad", options, Box::new(|_| Ok(Box::new(app::App))))
+}

@@ -1,0 +1,15 @@
+[package]
+name = "askpad"
+description = "A minimal desktop API client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+askpad-core.workspace = true
+eframe.workspace = true
+
+[lints]
+workspace = true
