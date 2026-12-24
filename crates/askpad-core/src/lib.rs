@@ -2,6 +2,7 @@
 
 pub mod document;
 pub mod json;
+pub mod model;
 
 /// Release version. The release workflow sets `ASKPAD_VERSION` from the git tag;
 /// other builds fall back to the version in `Cargo.toml`.
