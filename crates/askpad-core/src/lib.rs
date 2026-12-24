@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod decode;
 pub mod document;
 pub mod http;
+pub mod import;
 pub mod json;
 pub mod local;
 pub mod model;

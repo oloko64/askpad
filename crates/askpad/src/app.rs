@@ -9,6 +9,7 @@ use std::{
 use askpad_core::{
     codegen::Language,
     http::{self, Engine},
+    import::curl,
     local::{LocalStore, default_collections_dir},
     model::{Body, Collection, PartValue, Request},
     state,
@@ -283,6 +284,18 @@ impl App {
             Some(request_panel::Action::Send) => self.send(false),
             Some(request_panel::Action::Cancel) => self.tabs[self.active].cancel(&mut self.engine),
             Some(request_panel::Action::Save) => self.save(tab, false),
+            Some(request_panel::Action::ImportCurl(text)) => {
+                if let Some(imported) = self.read_curl(&text) {
+                    let tab = &mut self.tabs[self.active];
+                    let has_name = tab.source.is_some();
+                    let old = std::mem::replace(&mut tab.request, imported);
+                    tab.request.variables = old.variables;
+                    if has_name {
+                        tab.request.name = old.name;
+                    }
+                    tab.check_json();
+                }
+            }
             Some(request_panel::Action::ShowCode) => {
                 self.tabs[self.active].move_query_to_params();
                 let context = self.context(self.active);
@@ -304,6 +317,21 @@ impl App {
     fn send(&mut self, force: bool) {
         let context = self.context(self.active);
         self.tabs[self.active].send(&mut self.engine, &context, force);
+    }
+
+    fn read_curl(&mut self, text: &str) -> Option<Request> {
+        match curl::parse(text) {
+            Ok(imported) => {
+                for note in imported.notes {
+                    self.toasts.info(note);
+                }
+                Some(imported.request)
+            }
+            Err(error) => {
+                self.toasts.error(error);
+                None
+            }
+        }
     }
 
     fn context(&self, index: usize) -> tab::Context {
@@ -406,6 +434,11 @@ impl App {
             Action::OpenCollection => {
                 self.dialogs.pick_folder(ui.ctx(), Purpose::OpenCollection);
             }
+            Action::ImportCurl => {
+                self.modal = Some(Modal::ImportCurl {
+                    text: String::new(),
+                });
+            }
             Action::CloseCollection(root) => {
                 self.workspace.entries.retain(|entry| entry.root != root);
                 self.detach(&root, Path::new(""));
@@ -484,6 +517,16 @@ impl App {
 
     fn confirmed(&mut self, modal: Modal) {
         match modal {
+            Modal::ImportCurl { text } => {
+                if let Some(request) = self.read_curl(&text) {
+                    if !self.tab().is_blank() {
+                        self.new_tab();
+                    }
+                    let id = self.tab().id;
+                    // Different from an empty request, so it counts as not saved.
+                    self.tabs[self.active] = Tab::new(id, request);
+                }
+            }
             Modal::NewCollection { name, parent } => {
                 let parent = PathBuf::from(parent.trim());
                 match Store::create(&parent, &Collection::new(name.trim())) {

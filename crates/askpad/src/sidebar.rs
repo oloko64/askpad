@@ -23,6 +23,7 @@ const INDENT: f32 = 14.0;
 pub enum Action {
     NewCollection,
     OpenCollection,
+    ImportCurl,
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
@@ -81,9 +82,14 @@ pub fn ui(
                 if ui.button("Open collection…").clicked() {
                     action = Some(Action::OpenCollection);
                 }
+                ui.separator();
+                if ui.button("Paste curl command…").clicked() {
+                    action = Some(Action::ImportCurl);
+                }
             })
             .response
-            .on_hover_text("Add a collection");
+            .on_hover_text("Create, open or import")
+            .accessible_name("Add");
         });
     });
     ui.add_space(2.0);

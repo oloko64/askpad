@@ -1,6 +1,7 @@
 //! The editor for the parts of a request.
 
 use askpad_core::{
+    import::curl,
     json,
     model::{ApiKeyPlacement, Auth, Body, Part, PartValue, Request},
 };
@@ -25,12 +26,14 @@ pub enum Section {
 }
 
 /// What the user asked for. The app carries it out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Send,
     Cancel,
     Save,
     ShowCode,
+    /// A curl command was pasted as the URL.
+    ImportCurl(String),
     ChooseBodyFile,
     ChoosePartFile(usize),
 }
@@ -44,22 +47,19 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> 
         let save_width = 54.0;
         let gaps = ui.spacing().item_spacing.x * 3.0;
         let width = ui.available_width() - button_width - save_width * 2.0 - gaps;
-        let field = text_field(
-            ui,
-            &mut tab.request.url,
-            "https://api.example.com/users",
-            width,
-        )
-        .accessible_name("URL");
-        let pasted = field.changed()
-            && ui.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, egui::Event::Paste(_)))
-            });
-        if pasted || field.lost_focus() {
-            tab.move_query_to_params();
+        let field = text_field(ui, &mut tab.request.url, "URL or curl command", width)
+            .accessible_name("URL");
+        let pasted = ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            })
+        });
+        match pasted.filter(|_| field.changed()) {
+            Some(text) if curl::is_curl(&text) => action = Some(Action::ImportCurl(text)),
+            Some(_) => tab.move_query_to_params(),
+            None if field.lost_focus() => tab.move_query_to_params(),
+            None => {}
         }
         if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
             action = Some(Action::Send);

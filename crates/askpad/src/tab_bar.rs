@@ -28,6 +28,7 @@ pub fn ui(ui: &mut Ui, tabs: &[Tab], active: u64) -> Option<Action> {
                 if ui
                     .add(Button::new("+").frame(false))
                     .on_hover_text("New request")
+                    .accessible_name("New tab")
                     .clicked()
                 {
                     action = Some(Action::New);

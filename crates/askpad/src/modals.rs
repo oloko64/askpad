@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use askpad_core::storage::Node;
+use askpad_core::{import::curl, storage::Node};
 use eframe::egui::{
     self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
 };
@@ -11,6 +11,9 @@ use crate::workspace::Workspace;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
+    ImportCurl {
+        text: String,
+    },
     NewCollection {
         name: String,
         parent: String,
@@ -63,6 +66,7 @@ pub enum Outcome {
 impl Modal {
     fn title(&self) -> &'static str {
         match self {
+            Self::ImportCurl { .. } => "Paste a curl command",
             Self::NewCollection { .. } => "New collection",
             Self::RenameCollection { .. } => "Rename collection",
             Self::NewRequest { .. } => "New request",
@@ -80,6 +84,7 @@ impl Modal {
                 "Create"
             }
             Self::Rename { .. } | Self::RenameCollection { .. } => "Rename",
+            Self::ImportCurl { .. } => "Import",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::Conflict { .. } => "Keep mine",
         }
@@ -93,7 +98,7 @@ impl Modal {
             | Self::NewFolder { name, .. }
             | Self::Rename { name, .. }
             | Self::SaveAs { name, .. } => Some(name),
-            Self::CloseChanged { .. } | Self::Conflict { .. } => None,
+            Self::ImportCurl { .. } | Self::CloseChanged { .. } | Self::Conflict { .. } => None,
         }
     }
 
@@ -102,7 +107,8 @@ impl Modal {
         let has_parent =
             !matches!(self, Self::NewCollection { parent, .. } if parent.trim().is_empty());
         let has_name = self.name_mut().is_none_or(|name| !name.trim().is_empty());
-        has_target && has_parent && has_name
+        let has_command = !matches!(self, Self::ImportCurl { text } if !curl::is_curl(text));
+        has_target && has_parent && has_name && has_command
     }
 }
 
@@ -147,6 +153,20 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
                         outcome = Some(Outcome::ChooseParent);
                     }
                 });
+            }
+            Modal::ImportCurl { text } => {
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(text)
+                                .code_editor()
+                                .hint_text("curl https://api.example.com/users")
+                                .desired_rows(8)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .accessible_name("Command");
+                    });
             }
             Modal::SaveAs { target, .. } => target_field(ui, target, workspace),
             _ => {}

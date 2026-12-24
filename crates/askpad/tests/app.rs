@@ -514,3 +514,25 @@ fn a_request_is_shown_as_code() {
         "{code}"
     );
 }
+
+#[test]
+fn a_curl_command_becomes_a_request() {
+    let mut harness = harness();
+    let command = "curl 'https://a.io/users?page=2' \\\n  -H 'X-A: 1' \\\n  -d 'a=1'";
+    harness.get_by_label("URL").focus();
+    harness.run();
+    harness.event(Event::Paste(command.into()));
+    harness.run();
+    let imported = request(&mut harness).clone();
+    assert_eq!(imported.url, "https://a.io/users");
+    assert_eq!(imported.method, "POST");
+    assert_eq!(imported.headers, [KeyValue::new("X-A", "1")]);
+
+    harness.get_by_label("Add").click();
+    harness.run();
+    click(&mut harness, "Paste curl command…");
+    fill(&mut harness, "Command", "curl a.io/second");
+    click(&mut harness, "Import");
+    assert_eq!(request(&mut harness).url, "http://a.io/second");
+    harness.get_by_label("Tab users");
+}
