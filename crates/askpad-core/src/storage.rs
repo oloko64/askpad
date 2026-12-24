@@ -31,7 +31,7 @@ const ENVIRONMENTS: &str = "environments";
 const REQUESTS: &str = "requests";
 const MAX_SLUG_CHARS: usize = 60;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The file changed on disk since it was read.
     Conflict,
