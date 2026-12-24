@@ -1,0 +1,124 @@
+//! One open request with its response.
+
+use std::time::Instant;
+
+use askpad_core::{
+    http::{Engine, SendId},
+    json,
+    model::{Body, KeyValue, Request},
+    prepare::prepare,
+    url::split_query,
+};
+
+use crate::{request_panel::Section, response_panel::Shown};
+
+pub enum ResponseState {
+    Empty,
+    Loading { id: SendId, since: Instant },
+    Failed(String),
+    Done(Box<Shown>),
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub request: Request,
+    pub section: Section,
+    pub response: ResponseState,
+    /// A body that is being written to a file.
+    pub download: Option<SendId>,
+    /// Why the JSON body is not valid. Updated when the body changes.
+    pub json_problem: Option<String>,
+}
+
+impl Tab {
+    pub fn new(id: u64, request: Request) -> Self {
+        let mut tab = Self {
+            id,
+            request,
+            section: Section::Params,
+            response: ResponseState::Empty,
+            download: None,
+            json_problem: None,
+        };
+        tab.check_json();
+        tab
+    }
+
+    pub fn send(&mut self, engine: &mut Engine) {
+        self.move_query_to_params();
+        self.cancel(engine);
+        self.response = match prepare(&self.request) {
+            Ok(request) => ResponseState::Loading {
+                id: engine.send(request),
+                since: Instant::now(),
+            },
+            Err(error) => ResponseState::Failed(error),
+        };
+    }
+
+    pub fn cancel(&mut self, engine: &mut Engine) {
+        if let ResponseState::Loading { id, .. } = self.response {
+            engine.cancel(id);
+            self.response = ResponseState::Empty;
+        }
+    }
+
+    /// Moves `?a=b` from the URL into the parameter table.
+    pub fn move_query_to_params(&mut self) {
+        let (base, params) = split_query(&self.request.url);
+        if base == self.request.url {
+            return;
+        }
+        self.request.url = base;
+        for param in params {
+            merge(&mut self.request.params, param);
+        }
+    }
+
+    pub fn check_json(&mut self) {
+        self.json_problem = match &self.request.body {
+            Body::Json { text } if !text.trim().is_empty() => json::check_template(text).err(),
+            Body::GraphQl { variables, .. } if !variables.trim().is_empty() => {
+                json::check_template(variables).err()
+            }
+            _ => None,
+        };
+    }
+}
+
+/// Pasting the same URL twice must not double its parameters.
+fn merge(params: &mut Vec<KeyValue>, param: KeyValue) {
+    if params.contains(&param) {
+        return;
+    }
+    let mut same_name = params
+        .iter_mut()
+        .filter(|p| p.enabled && p.name == param.name);
+    match (same_name.next(), same_name.next()) {
+        (Some(existing), None) => existing.value = param.value,
+        _ => params.push(param),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pasted_query_updates_the_table() {
+        let mut tab = Tab::new(0, Request::default());
+        tab.request.params = vec![KeyValue::new("page", "1"), KeyValue::new("keep", "x")];
+        for _ in 0..2 {
+            tab.request.url = "https://a.io/x?page=2&new=a%20b".into();
+            tab.move_query_to_params();
+        }
+        assert_eq!(tab.request.url, "https://a.io/x");
+        let rows: Vec<_> = tab
+            .request
+            .params
+            .iter()
+            .map(|p| format!("{}={}", p.name, p.value))
+            .collect();
+        assert_eq!(rows, ["page=2", "keep=x", "new=a b"]);
+    }
+}

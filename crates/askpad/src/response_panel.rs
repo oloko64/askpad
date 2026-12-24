@@ -1,0 +1,235 @@
+//! Shows a response.
+
+use std::time::Duration;
+
+use askpad_core::http::{MAX_BODY_BYTES, Response};
+use eframe::egui::{self, Align, Label, Layout, RichText, ScrollArea, Sense, TextStyle, Ui};
+
+use crate::{
+    tab::{ResponseState, Tab},
+    theme,
+    viewer::Viewer,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Body,
+    Headers,
+}
+
+/// A response with the state of its views.
+pub struct Shown {
+    pub response: Response,
+    section: Section,
+    raw: bool,
+    /// The formatted and the raw body. `None` for binary data.
+    viewers: Option<(Viewer, Viewer)>,
+}
+
+impl Shown {
+    pub fn new(response: Response) -> Self {
+        let viewers = response.body.text.as_ref().map(|text| {
+            (
+                Viewer::new(text.pretty.clone()),
+                Viewer::new(text.raw.clone()),
+            )
+        });
+        Self {
+            response,
+            section: Section::Body,
+            raw: false,
+            viewers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Save,
+    Download,
+}
+
+pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
+    match &mut tab.response {
+        ResponseState::Empty => {
+            message(ui, |ui| {
+                ui.weak("Send the request to see the response");
+            });
+            None
+        }
+        ResponseState::Loading { since, .. } => {
+            let elapsed = since.elapsed();
+            message(ui, |ui| {
+                ui.spinner();
+                ui.weak(format!("{:.1} s", elapsed.as_secs_f32()));
+            });
+            ui.request_repaint_after(Duration::from_millis(100));
+            None
+        }
+        ResponseState::Failed(error) => {
+            let color = theme::error(ui.visuals().dark_mode);
+            message(ui, |ui| {
+                ui.add(Label::new(RichText::new(error.as_str()).color(color)).wrap());
+            });
+            None
+        }
+        ResponseState::Done(shown) => done(ui, shown, tab.download.is_some()),
+    }
+}
+
+fn message(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.35).max(0.0));
+        add_contents(ui);
+    });
+}
+
+fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
+    let mut action = None;
+    let response = &shown.response;
+    let dark = ui.visuals().dark_mode;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("{} {}", response.status, response.reason).trim_end())
+                .strong()
+                .color(theme::status_color(response.status, dark)),
+        );
+        ui.weak(duration(response.total)).on_hover_text(format!(
+            "Headers after {}, {}",
+            duration(response.first_byte),
+            response.http_version
+        ));
+        ui.weak(size(response.body.received as u64)).on_hover_text(
+            if response.body.received == response.body.bytes.len() {
+                "Size of the body".to_owned()
+            } else {
+                format!("{} decompressed", size(response.body.bytes.len() as u64))
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Save").on_hover_text("Save the body").clicked() {
+                action = Some(Action::Save);
+            }
+            if let Some((_, raw)) = &shown.viewers
+                && ui.button("Copy").on_hover_text("Copy the body").clicked()
+            {
+                let viewer = if shown.raw {
+                    raw
+                } else {
+                    &shown.viewers.as_ref().expect("checked above").0
+                };
+                ui.copy_text(viewer.document().text().to_owned());
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut shown.section, Section::Body, "Body");
+        let headers = format!("Headers {}", response.headers.len());
+        ui.selectable_value(&mut shown.section, Section::Headers, headers);
+        let formatted = response
+            .body
+            .text
+            .as_ref()
+            .is_some_and(|text| !std::sync::Arc::ptr_eq(&text.pretty, &text.raw));
+        if shown.section == Section::Body && formatted {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.selectable_value(&mut shown.raw, true, "Raw");
+                ui.selectable_value(&mut shown.raw, false, "Pretty");
+            });
+        }
+    });
+
+    match shown.section {
+        Section::Headers => headers(ui, response),
+        Section::Body => {
+            if response.body.truncated {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        theme::warning(dark),
+                        format!("Only the first {} are shown.", size(MAX_BODY_BYTES as u64)),
+                    );
+                    if downloading {
+                        ui.spinner();
+                    } else if ui
+                        .button("Send again and save to a file")
+                        .on_hover_text("The request runs a second time")
+                        .clicked()
+                    {
+                        action = Some(Action::Download);
+                    }
+                });
+            }
+            if let Some(problem) = &response.body.problem {
+                ui.colored_label(theme::warning(dark), problem);
+            }
+            match &mut shown.viewers {
+                _ if response.body.bytes.is_empty() => message(ui, |ui| {
+                    ui.weak("The body is empty");
+                }),
+                Some((pretty, raw)) => {
+                    let viewer = if shown.raw { raw } else { pretty };
+                    egui::Frame::new()
+                        .fill(ui.visuals().extreme_bg_color)
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(0, 6))
+                        .show(ui, |ui| viewer.ui(ui));
+                }
+                None => message(ui, |ui| {
+                    let kind = response.header("content-type").unwrap_or("unknown type");
+                    ui.weak(format!("Binary data, {kind}"));
+                }),
+            }
+        }
+    }
+    action
+}
+
+fn headers(ui: &mut Ui, response: &Response) {
+    ScrollArea::vertical()
+        .id_salt("response-headers")
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.weak(&response.url);
+            ui.add_space(4.0);
+            egui::Grid::new("response-headers")
+                .num_columns(2)
+                .striped(true)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    for (name, value) in &response.headers {
+                        let copy = |ui: &mut Ui, text: &str, strong: bool| {
+                            let mut rich = RichText::new(text).text_style(TextStyle::Monospace);
+                            if strong {
+                                rich = rich.color(theme::info(ui.visuals().dark_mode));
+                            }
+                            ui.add(Label::new(rich).wrap().sense(Sense::click()))
+                        };
+                        copy(ui, name, true);
+                        if copy(ui, value, false)
+                            .on_hover_text("Click to copy")
+                            .clicked()
+                        {
+                            ui.copy_text(value.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+pub fn duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    match millis {
+        0..1000 => format!("{millis} ms"),
+        1000..60_000 => format!("{:.2} s", duration.as_secs_f64()),
+        _ => format!("{} min {} s", millis / 60_000, millis / 1000 % 60),
+    }
+}
+
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} B"),
+        1000..1_000_000 => format!("{:.1} kB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}

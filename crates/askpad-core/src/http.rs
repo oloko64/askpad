@@ -74,6 +74,30 @@ impl Response {
             .map(|(_, value)| value.as_str())
     }
 
+    /// A file name for saving the body, taken from the URL and the content type.
+    pub fn suggested_file_name(&self) -> String {
+        let content_type = self.header("content-type").unwrap_or_default();
+        let content_type = content_type.split(';').next().unwrap_or_default().trim();
+        let extension = match content_type {
+            "application/json" => Some("json"),
+            "text/html" => Some("html"),
+            "text/plain" => Some("txt"),
+            "image/jpeg" => Some("jpg"),
+            _ => mime_guess::get_mime_extensions_str(content_type)
+                .and_then(|extensions| extensions.first().copied()),
+        };
+        let name = url::Url::parse(&self.url)
+            .ok()
+            .and_then(|url| url.path_segments()?.next_back().map(str::to_owned))
+            .map(|name| name.replace(['%', '\\', ':'], "_"))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "response".into());
+        if name.contains('.') {
+            return name;
+        }
+        format!("{name}.{}", extension.unwrap_or("bin"))
+    }
+
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
     }

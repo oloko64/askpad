@@ -14,6 +14,66 @@ pub fn format(text: &str) -> Option<String> {
     is_valid(text).then(|| reindent(text))
 }
 
+/// Like [`format`], but accepts `{{variables}}` where a value is expected.
+pub fn format_template(text: &str) -> Result<String, String> {
+    let (json, variables) = hide_variables(text);
+    check(&json, text)?;
+    let mut out = reindent(&json);
+    for (placeholder, variable) in variables {
+        out = out.replacen(&placeholder, &variable, 1);
+    }
+    Ok(out)
+}
+
+/// Explains why a body is not valid JSON, treating `{{variables}}` as values.
+pub fn check_template(text: &str) -> Result<(), String> {
+    check(&hide_variables(text).0, text)
+}
+
+fn check(json: &str, original: &str) -> Result<(), String> {
+    if original.trim().is_empty() {
+        return Err("The body is empty".into());
+    }
+    match serde_json::from_str::<IgnoredAny>(json) {
+        Ok(_) => Ok(()),
+        // The column would point into the text with placeholders.
+        Err(error) => {
+            let text = error.to_string();
+            let reason = text.split(" at line ").next().unwrap_or(&text);
+            Err(format!("Line {}: {reason}", error.line()))
+        }
+    }
+}
+
+/// Replaces variables outside strings with string placeholders.
+fn hide_variables(text: &str) -> (String, Vec<(String, String)>) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut variables = Vec::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = string_end(bytes, i).min(bytes.len());
+        } else if text[i..].starts_with("{{")
+            && let Some(length) = text[i..].find("}}")
+            && !text[i + 2..i + length].contains(['{', '"', '\n'])
+        {
+            let end = i + length + 2;
+            let placeholder = format!("\"\\u0000{}\"", variables.len());
+            out.push_str(&text[copied..i]);
+            out.push_str(&placeholder);
+            variables.push((placeholder, text[i..end].to_owned()));
+            copied = end;
+            i = end;
+        } else {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out.push_str(&text[copied..]);
+    (out, variables)
+}
+
 fn reindent(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + text.len() / 2);
@@ -211,6 +271,22 @@ mod tests {
     fn rejects_invalid_json() {
         assert_eq!(format("{\"a\":}"), None);
         assert_eq!(format(""), None);
+    }
+
+    #[test]
+    fn formats_around_variables() {
+        assert_eq!(
+            format_template(r#"{"id":{{id}},"n":"{{ name }}","l":[{{a}},{{b}}],"o":{"x":{{y}}}}"#)
+                .unwrap(),
+            "{\n  \"id\": {{id}},\n  \"n\": \"{{ name }}\",\n  \"l\": [\n    {{a}},\n    {{b}}\n  ],\n  \"o\": {\n    \"x\": {{y}}\n  }\n}"
+        );
+        assert!(format_template("{{body}}").is_ok());
+        assert_eq!(
+            format_template("{\n  \"a\": \n}").unwrap_err(),
+            "Line 3: expected value"
+        );
+        assert!(check_template("{\"é\": {{x}} }").is_ok());
+        assert!(check_template("{{x").is_err());
     }
 
     #[test]
