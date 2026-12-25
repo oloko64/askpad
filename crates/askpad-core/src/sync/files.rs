@@ -29,7 +29,8 @@ pub fn is_shared(path: &str) -> bool {
     if path == IGNORE_FILE {
         return true;
     }
-    if is_private(path) {
+    // A line break in a name would mix up the answers of Git.
+    if is_private(path) || path.contains(char::is_control) {
         return false;
     }
     let parts: Vec<_> = path.split('/').collect();
@@ -126,6 +127,7 @@ mod tests {
             "api/requests/a.pem",
             ".hidden/collection.json",
             "api/requests//a.json",
+            "api/requests/a\nb.json",
         ] {
             assert!(!is_shared(path), "{path}");
         }
