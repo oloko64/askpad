@@ -62,7 +62,7 @@ impl std::error::Error for Error {}
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-fn io_error(action: &str, path: &Path) -> impl FnOnce(io::Error) -> Error {
+pub(crate) fn io_error(action: &str, path: &Path) -> impl FnOnce(io::Error) -> Error {
     let text = format!("Could not {action} {}", path.display());
     move |error| Error::Other(format!("{text}: {error}"))
 }
@@ -577,7 +577,7 @@ fn load_nodes(base: &Path, folder: &Path, order: &[String]) -> Result<Vec<Node>>
 
 /// Files and folders sorted by name. Hidden ones and links are left out, since
 /// links can lead in circles or out of the collection.
-fn list(dir: &Path) -> Result<Vec<(String, bool)>> {
+pub(crate) fn list(dir: &Path) -> Result<Vec<(String, bool)>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         // Git does not keep empty folders.
@@ -802,7 +802,7 @@ fn unique_name(dir: &Path, name: &str, suffix: &str) -> Result<String> {
 }
 
 /// Adds a number to a file name if it is taken, ignoring upper and lower case.
-fn free_file_name(dir: &Path, name: &str) -> String {
+pub(crate) fn free_file_name(dir: &Path, name: &str) -> String {
     free_name(&taken_names(dir), name)
 }
 

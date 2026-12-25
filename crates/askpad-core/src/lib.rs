@@ -12,6 +12,7 @@ pub mod history;
 pub mod http;
 pub mod import;
 pub mod json;
+pub mod library;
 pub mod local;
 pub mod model;
 pub mod prepare;
