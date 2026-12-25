@@ -13,7 +13,7 @@ use super::{App, FileSource};
 
 impl App {
     /// Changes the state of a collection and saves it. If that fails, nothing changes.
-    fn change_state(&mut self, root: &Path, change: impl FnOnce(&mut State)) -> bool {
+    pub(super) fn change_state(&mut self, root: &Path, change: impl FnOnce(&mut State)) -> bool {
         let Some(entry) = self.workspace.entry_mut(root) else {
             return true;
         };

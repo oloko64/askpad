@@ -27,13 +27,16 @@ use uuid::Uuid;
 use crate::{
     bundle::{Item, or_untitled},
     files,
-    model::{Collection, Environment, FORMAT_VERSION, Folder, Request},
+    model::{
+        Auth, Collection, EXTENDED_VERSION, Environment, FORMAT_VERSION, Folder, Request, Versioned,
+    },
+    resolve::{active_rows, add_headers},
     trash::Trash,
 };
 
 /// Every folder with this file is a collection.
 pub const COLLECTION_FILE: &str = "collection.json";
-const FOLDER_FILE: &str = "folder.json";
+pub(crate) const FOLDER_FILE: &str = "folder.json";
 pub(crate) const ENVIRONMENTS: &str = "environments";
 pub(crate) const REQUESTS: &str = "requests";
 const MAX_SLUG_CHARS: usize = 60;
@@ -141,6 +144,15 @@ pub struct Store {
     collection: Stored<Collection>,
     environments: Vec<EnvironmentFile>,
     nodes: Vec<Node>,
+}
+
+/// What an item gets from the collection and the folders around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inherited {
+    /// Its headers and auth already include those of the folders.
+    pub collection: Collection,
+    /// The name of the folder that the auth comes from. `None` for the collection.
+    pub auth_from: Option<String>,
 }
 
 /// Something that was moved to the trash and can be put back.
@@ -269,6 +281,42 @@ impl Store {
         }
     }
 
+    /// The settings around an item. The innermost folder wins. Fails if one of the folders
+    /// cannot be read, because the request would then get the auth of something else.
+    pub fn settings_for(&self, path: &Path) -> Result<Inherited> {
+        let mut auth = None;
+        let mut headers = Vec::new();
+        for path in path.ancestors().skip(1) {
+            if path.as_os_str().is_empty() {
+                break;
+            }
+            let Some(Node::Folder { folder, .. }) = self.node(path) else {
+                return Err(missing(path));
+            };
+            let folder = folder
+                .as_ref()
+                .map_err(|error| broken_folder(path, error))?;
+            let folder = &folder.value;
+            if auth.is_none() && folder.auth != Auth::Inherit {
+                auth = Some((folder.auth.clone(), folder.name.clone()));
+            }
+            let own: Vec<_> = active_rows(&folder.headers).cloned().collect();
+            add_headers(&mut headers, &own);
+        }
+        let mut collection = self.collection.value.clone();
+        let own: Vec<_> = active_rows(&collection.headers).cloned().collect();
+        add_headers(&mut headers, &own);
+        collection.headers = headers;
+        let (auth, auth_from) = auth.unzip();
+        if let Some(auth) = auth {
+            collection.auth = auth;
+        }
+        Ok(Inherited {
+            collection,
+            auth_from,
+        })
+    }
+
     fn requests_dir(&self) -> PathBuf {
         self.root.join(REQUESTS)
     }
@@ -393,6 +441,24 @@ impl Store {
         self.reload()?;
         self.place(parent, &file_name, None)?;
         Ok(parent.join(file_name))
+    }
+
+    /// Changes the settings of a folder.
+    pub fn update_folder(&mut self, path: &Path, change: impl FnOnce(&mut Folder)) -> Result<()> {
+        let Some(Node::Folder { folder, .. }) = self.node(path) else {
+            return Err(missing(path));
+        };
+        let stored = folder
+            .as_ref()
+            .map_err(|error| broken_folder(path, error))?;
+        let mut folder = stored.value.clone();
+        change(&mut folder);
+        if folder != stored.value {
+            let file = self.full_path(path)?.join(FOLDER_FILE);
+            replace_json(&file, &folder, Some(&stored.text))?;
+            self.reload()?;
+        }
+        Ok(())
     }
 
     /// Changes the name of a request or folder and of its file. Returns the new path.
@@ -620,19 +686,8 @@ impl Store {
     fn write_order(&mut self, folder: &Path, order: Vec<String>) -> Result<()> {
         if folder.as_os_str().is_empty() {
             self.update_collection(|collection| collection.order = order)?;
-        } else if let Some(Node::Folder {
-            folder: settings, ..
-        }) = self.node(folder)
-        {
-            let stored = settings
-                .as_ref()
-                .map_err(|error| broken_folder(folder, error))?;
-            let settings = Folder {
-                order,
-                ..stored.value.clone()
-            };
-            let file = self.full_path(folder)?.join(FOLDER_FILE);
-            replace_json(&file, &settings, Some(&stored.text))?;
+        } else if self.node(folder).is_some() {
+            self.update_folder(folder, |folder| folder.order = order)?;
         }
         self.reload()?;
         Ok(())
@@ -744,18 +799,23 @@ fn read_folder(path: &Path, name: &str) -> std::result::Result<Stored<Folder>, S
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> std::result::Result<Stored<T>, String> {
+fn read_json<T: DeserializeOwned + Versioned>(
+    path: &Path,
+) -> std::result::Result<Stored<T>, String> {
     parse_json(fs::read_to_string(path).map_err(|error| error.to_string())?)
 }
 
-fn parse_json<T: DeserializeOwned>(text: String) -> std::result::Result<Stored<T>, String> {
-    let value = serde_json::from_str(&text).map_err(|error| {
+fn parse_json<T: DeserializeOwned + Versioned>(
+    text: String,
+) -> std::result::Result<Stored<T>, String> {
+    let mut value: T = serde_json::from_str(&text).map_err(|error| {
         if is_newer(&text) {
             Error::Newer.to_string()
         } else {
             error.to_string()
         }
     })?;
+    *value.version_mut() = FORMAT_VERSION;
     Ok(Stored { value, text })
 }
 
@@ -764,19 +824,25 @@ fn is_newer(text: &str) -> bool {
     struct Version {
         version: u32,
     }
-    serde_json::from_str::<Version>(text).is_ok_and(|file| file.version > FORMAT_VERSION)
+    serde_json::from_str::<Version>(text).is_ok_and(|file| file.version > EXTENDED_VERSION)
 }
 
-fn to_text<T: Serialize>(value: &T) -> Result<String> {
+fn to_text<T: Serialize + Versioned + Clone>(value: &T) -> Result<String> {
+    let mut value = value.clone();
+    *value.version_mut() = value.needed_version();
     let mut text =
-        serde_json::to_string_pretty(value).map_err(|error| Error::Other(error.to_string()))?;
+        serde_json::to_string_pretty(&value).map_err(|error| Error::Other(error.to_string()))?;
     text.push('\n');
     Ok(text)
 }
 
 /// Overwrites a file if it still has the expected text, which is empty for a file that
 /// does not exist. Returns the new text.
-fn replace_json<T: Serialize>(path: &Path, value: &T, expected: Option<&str>) -> Result<String> {
+fn replace_json<T: Serialize + Versioned + Clone>(
+    path: &Path,
+    value: &T,
+    expected: Option<&str>,
+) -> Result<String> {
     let current = match fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -795,7 +861,7 @@ fn replace_json<T: Serialize>(path: &Path, value: &T, expected: Option<&str>) ->
     Ok(text)
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+fn write_json<T: Serialize + Versioned + Clone>(path: &Path, value: &T) -> Result<()> {
     write_text(path, &to_text(value)?)
 }
 
@@ -926,11 +992,18 @@ fn write_items(dir: &Path, items: &[Item], files: &mut Vec<PathBuf>) -> Result<V
                 files.push(path);
                 name
             }
-            Item::Folder { name, items } => {
+            Item::Folder {
+                name,
+                headers,
+                auth,
+                items,
+            } => {
                 let file_name = free_name(&taken, &slug(name));
                 let folder = dir.join(&file_name);
                 fs::create_dir(&folder).map_err(io_error("create", &folder))?;
                 let settings = Folder {
+                    headers: headers.clone(),
+                    auth: auth.clone(),
                     order: write_items(&folder, items, files)?,
                     ..Folder::new(or_untitled(name))
                 };
@@ -946,7 +1019,7 @@ fn write_items(dir: &Path, items: &[Item], files: &mut Vec<PathBuf>) -> Result<V
     Ok(names)
 }
 
-fn write_new<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+fn write_new<T: Serialize + Versioned + Clone>(path: &Path, value: &T) -> Result<()> {
     let mut file = fs::File::create_new(path).map_err(io_error("create", path))?;
     file.write_all(to_text(value)?.as_bytes())
         .map_err(io_error("write", path))
@@ -993,7 +1066,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::model::Variable;
+    use crate::model::{KeyValue, Variable};
 
     struct Fixture {
         dir: TempDir,
@@ -1149,6 +1222,92 @@ mod tests {
         assert_eq!(names(store.nodes()), ["a", "x", "b"]);
     }
 
+    fn bearer(token: &str) -> Auth {
+        Auth::Bearer {
+            token: token.into(),
+        }
+    }
+
+    #[test]
+    fn the_innermost_folder_with_a_setting_wins() {
+        let Fixture {
+            dir: _dir,
+            mut store,
+        } = fixture();
+        let outer = store.create_folder(TOP.as_ref(), "Outer").unwrap();
+        let inner = store.create_folder(&outer, "Inner").unwrap();
+        let path = store.create_request(&inner, &named("a")).unwrap();
+        let off = |name: &str| KeyValue {
+            enabled: false,
+            ..KeyValue::new(name, "off")
+        };
+        store
+            .update_collection(|collection| {
+                collection.auth = bearer("all");
+                collection.headers =
+                    vec![KeyValue::new("X-All", "all"), KeyValue::new("X-A", "all")];
+            })
+            .unwrap();
+        let change = |store: &mut Store, path: &Path, headers: Vec<KeyValue>, auth: Auth| {
+            store
+                .update_folder(path, |folder| {
+                    folder.headers = headers;
+                    folder.auth = auth;
+                })
+                .unwrap();
+        };
+        let auth_for = |store: &Store, path: &Path| {
+            let found = store.settings_for(path).unwrap();
+            (found.collection.auth, found.auth_from)
+        };
+        assert_eq!(auth_for(&store, &path), (bearer("all"), None));
+        let headers = vec![KeyValue::new("X-a", "outer"), off("X-All")];
+        change(&mut store, &outer, headers, bearer("outer"));
+        assert_eq!(
+            auth_for(&store, &path),
+            (bearer("outer"), Some("Outer".into()))
+        );
+        assert_eq!(auth_for(&store, &outer), (bearer("all"), None));
+        change(&mut store, &inner, vec![off("X-A")], Auth::None);
+        assert_eq!(auth_for(&store, &path), (Auth::None, Some("Inner".into())));
+
+        let headers = store.settings_for(&path).unwrap().collection.headers;
+        let expected = [KeyValue::new("X-All", "all"), KeyValue::new("X-a", "outer")];
+        assert_eq!(headers, expected);
+        assert!(store.settings_for("gone/a.json".as_ref()).is_err());
+    }
+
+    #[test]
+    fn folders_keep_their_settings() {
+        let Fixture { dir, mut store } = fixture();
+        let trash = trash_in(&dir);
+        let folder = store.create_folder(TOP.as_ref(), "A").unwrap();
+        let file = |store: &Store, path: &Path| {
+            fs::read_to_string(store.requests_dir().join(path).join(FOLDER_FILE)).unwrap()
+        };
+        assert!(file(&store, &folder).contains("\"version\": 1"));
+        store
+            .update_folder(&folder, |folder| folder.auth = bearer("{{x}}"))
+            .unwrap();
+        store.create_request(&folder, &named("r")).unwrap();
+        let renamed = store.rename(&folder, "B").unwrap();
+        let copy = store.duplicate(&renamed).unwrap();
+        let other = store.create_folder(TOP.as_ref(), "Other").unwrap();
+        let moved = store.move_to(&renamed, &other, 0).unwrap();
+        let deleted = store.delete(&moved, &trash).unwrap();
+        let restored = store.restore(&deleted.packed).unwrap().unwrap();
+        for path in [&copy, &restored] {
+            let found = store.settings_for(&path.join("r.json")).unwrap();
+            assert_eq!(found.collection.auth, bearer("{{x}}"));
+            // An older version would remove the auth when it changes the order.
+            assert!(file(&store, path).contains("\"version\": 2"));
+        }
+        store
+            .update_folder(&copy, |folder| folder.auth = Auth::Inherit)
+            .unwrap();
+        assert!(file(&store, &copy).contains("\"version\": 1"));
+    }
+
     #[test]
     fn a_broken_file_does_not_hide_the_others() {
         let Fixture {
@@ -1221,6 +1380,8 @@ mod tests {
                 store.duplicate(&folder).map(drop),
                 store.duplicate(&a).map(drop),
                 store.restore(&deleted.packed).map(drop),
+                store.settings_for(&a).map(drop),
+                store.update_folder(&folder, |folder| folder.order.clear()),
             ];
             for result in results {
                 let error = result.unwrap_err().to_string();

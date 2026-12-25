@@ -8,11 +8,15 @@ use zeroize::Zeroizing;
 
 use crate::{
     model::{
-        Auth, Body, Collection, Environment, FORMAT_VERSION, KeyValue, PartValue, Request, Variable,
+        Auth, Body, Collection, Environment, FORMAT_VERSION, KeyValue, PartValue, Request,
+        Variable, Versioned,
     },
     state::{COLLECTION_SCOPE, State, Values, environment_scope},
     storage::{Error, Node, Store},
-    typed::{hide_in_collection, hide_in_request, names_around_requests, names_of},
+    typed::{
+        hide_in_collection, hide_in_request, names_around_requests, names_inside_collection,
+        names_of, used_names,
+    },
     vault::{self, Sealed},
 };
 
@@ -46,7 +50,14 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Item {
-    Folder { name: String, items: Vec<Item> },
+    Folder {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<KeyValue>,
+        #[serde(default, skip_serializing_if = "Auth::is_inherited")]
+        auth: Auth,
+        items: Vec<Item>,
+    },
     Request(Box<Request>),
 }
 
@@ -70,7 +81,10 @@ pub struct Converted {
 
 /// The version of a file whose content is encrypted. Older versions of askpad would
 /// otherwise take it for an empty collection.
-const ENCRYPTED_VERSION: u32 = 2;
+pub(crate) const ENCRYPTED_VERSION: u32 = 2;
+
+/// The version of a readable file with settings that older versions would leave out.
+pub(crate) const EXTENDED_BUNDLE_VERSION: u32 = 3;
 
 /// An export with secrets. It has its own password, so that it opens on every computer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +126,8 @@ impl Bundle {
     /// variables first.
     #[must_use]
     pub fn without_secrets(mut self) -> Self {
+        // Without a collection, only the names of the secrets of folders are left.
+        hide_in_folders(&mut self.items, &mut Vec::new(), &BTreeSet::new());
         self.hide_typed_secrets(&BTreeSet::new());
         let settings = self.collection.iter_mut().map(|s| &mut s.variables);
         let environments = self.environments.iter_mut().map(|e| &mut e.variables);
@@ -135,12 +151,19 @@ impl Bundle {
             for request in requests(&self.items) {
                 others.extend(names_of(&request.variables));
             }
+            let mut used = used_names(&(&settings.headers, &settings.auth));
+            add_used_names(&self.items, &mut used);
+            for name in names_of(&settings.variables) {
+                used.remove(&name);
+            }
+            others.extend(used);
             hide_in_collection(
                 &mut settings.variables,
                 &mut settings.headers,
                 &mut settings.auth,
                 &others,
             );
+            hide_in_folders(&mut self.items, &mut settings.variables, &others);
         }
         if let Some(settings) = &self.collection {
             others.extend(names_of(&settings.variables));
@@ -206,6 +229,7 @@ impl Bundle {
 
     /// Creates a new collection inside `parent`.
     pub fn create(mut self, parent: &Path) -> Result<(Store, State), Error> {
+        self.collection.get_or_insert_default();
         self.hide_typed_secrets(&BTreeSet::new());
         let settings = self.collection.clone().unwrap_or_default();
         let name = Some(settings.name.trim()).filter(|name| !name.is_empty());
@@ -232,7 +256,7 @@ impl Bundle {
     }
 
     /// Adds the environments and the items to a collection that exists.
-    /// Secrets that are written out in the fields of a request become variables.
+    /// Secrets that are written out in the fields of a request or folder become variables.
     pub fn add_to(
         mut self,
         store: &mut Store,
@@ -240,6 +264,7 @@ impl Bundle {
         folder: &Path,
     ) -> Result<(), Error> {
         store.check_folders(&[folder])?;
+        self.hide_secrets_of_folders(store, state)?;
         self.hide_typed_secrets(&names_around_requests(store, state));
         state.unconfirmed_files.extend(self.files());
         for environment in self.environments {
@@ -263,6 +288,51 @@ impl Bundle {
         Ok(())
     }
 
+    /// Folders have no variables, so their secrets go to the collection.
+    fn hide_secrets_of_folders(
+        &mut self,
+        store: &mut Store,
+        state: &mut State,
+    ) -> Result<(), Error> {
+        let mut others = names_inside_collection(store, state);
+        for environment in &self.environments {
+            others.extend(names_of(&environment.variables));
+        }
+        for request in requests(&self.items) {
+            others.extend(names_of(&request.variables));
+        }
+        let (mut variables, captured) = state.load(COLLECTION_SCOPE, &store.collection().variables);
+        others.extend(captured.keys().cloned());
+        let mut used = BTreeSet::new();
+        add_used_names(&self.items, &mut used);
+        for name in names_of(&variables) {
+            used.remove(&name);
+        }
+        others.extend(used);
+        let count = variables.len();
+        hide_in_folders(&mut self.items, &mut variables, &others);
+        if variables.len() > count {
+            let public = state.store(COLLECTION_SCOPE, &variables, &captured);
+            store.update_collection(|collection| collection.variables = public)?;
+        }
+        Ok(())
+    }
+
+    /// Older versions would leave out the settings that need a higher one.
+    fn needed_version(&self) -> u32 {
+        let settings = self.collection.iter();
+        let is_extended = settings.clone().any(|settings| {
+            let mut collection = Collection::new("");
+            collection.auth.clone_from(&settings.auth);
+            collection.needed_version() > FORMAT_VERSION
+        });
+        if is_extended || needs_extended(&self.items) {
+            EXTENDED_BUNDLE_VERSION
+        } else {
+            FORMAT_VERSION
+        }
+    }
+
     pub fn count_requests(&self) -> usize {
         requests(&self.items).len()
     }
@@ -277,9 +347,56 @@ impl Bundle {
     }
 
     pub fn to_json(&self) -> String {
-        let mut text = serde_json::to_string_pretty(self).unwrap_or_default();
+        let bundle = Self {
+            askpad: self.needed_version(),
+            ..self.clone()
+        };
+        let mut text = serde_json::to_string_pretty(&bundle).unwrap_or_default();
         text.push('\n');
         text
+    }
+}
+
+fn needs_extended(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Request(request) => request.needed_version() > FORMAT_VERSION,
+        Item::Folder {
+            headers,
+            auth,
+            items,
+            ..
+        } => !headers.is_empty() || !auth.is_inherited() || needs_extended(items),
+    })
+}
+
+/// Moves the secrets of folders into `variables`, which belong to the collection.
+fn hide_in_folders(items: &mut [Item], variables: &mut Vec<Variable>, others: &BTreeSet<String>) {
+    for item in items {
+        if let Item::Folder {
+            headers,
+            auth,
+            items,
+            ..
+        } = item
+        {
+            hide_in_collection(variables, headers, auth, others);
+            hide_in_folders(items, variables, others);
+        }
+    }
+}
+
+fn add_used_names(items: &[Item], names: &mut BTreeSet<String>) {
+    for item in items {
+        if let Item::Folder {
+            headers,
+            auth,
+            items,
+            ..
+        } = item
+        {
+            names.extend(used_names(&(headers, auth)));
+            add_used_names(items, names);
+        }
     }
 }
 
@@ -339,11 +456,14 @@ fn item(
             folder,
             children,
         } => {
-            if folder.is_err() {
+            let settings = folder.as_ref().map(|folder| &folder.value);
+            if settings.is_err() {
                 notes.push(format!("{}/folder.json cannot be read", path.display()));
             }
             Some(Item::Folder {
                 name: node.name().to_owned(),
+                headers: settings.map_or_else(|_| Vec::new(), |folder| folder.headers.clone()),
+                auth: settings.map_or(Auth::Inherit, |folder| folder.auth.clone()),
                 items: children
                     .iter()
                     .filter_map(|node| item(node, read, notes))
@@ -394,6 +514,8 @@ mod tests {
                 request("z"),
                 Item::Folder {
                     name: "Users".into(),
+                    headers: Vec::new(),
+                    auth: Auth::Inherit,
                     items: vec![request("b"), request("a"), request("a")],
                 },
                 request("c"),
@@ -450,6 +572,83 @@ mod tests {
         assert_eq!(request.variables[0].value, "hush-request");
     }
 
+    fn with_folder(headers: Vec<KeyValue>, auth: Auth) -> Bundle {
+        let mut bundle = bundle();
+        bundle.items.push(Item::Folder {
+            name: "Admin".into(),
+            headers,
+            auth,
+            items: vec![request("list")],
+        });
+        bundle
+    }
+
+    #[test]
+    fn typed_secrets_of_a_folder_go_to_the_collection() {
+        let token = "hush-folder".into();
+        let bundle = with_folder(
+            vec![KeyValue::new("X-Api-Key", "hush-header")],
+            Auth::Bearer { token },
+        );
+        assert!(!bundle.clone().without_secrets().to_json().contains("hush"));
+        let part = Bundle {
+            collection: None,
+            environments: Vec::new(),
+            items: vec![bundle.items.last().unwrap().clone()],
+            ..Bundle::default()
+        };
+        assert!(!part.clone().without_secrets().to_json().contains("hush"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut state) = bundle.create(dir.path()).unwrap();
+        part.clone()
+            .add_to(&mut store, &mut state, Path::new(""))
+            .unwrap();
+        let (alone, _) = part.create(dir.path()).unwrap();
+        for file in [
+            "collection.json",
+            "requests/admin/folder.json",
+            "requests/admin-2/folder.json",
+        ] {
+            let text = std::fs::read_to_string(store.root().join(file)).unwrap();
+            assert!(!text.contains("hush"), "{file}");
+        }
+        assert_eq!(alone.collection().variables.len(), 2);
+        for path in ["admin/list.json", "admin-2/list.json"].map(Path::new) {
+            let settings = store.settings_for(path).unwrap().collection;
+            let request = &store.request(path).unwrap().value;
+            let scopes = state.scopes(request, Some(&store));
+            let sent = crate::resolve::resolve(request, Some(&settings), &scopes);
+            assert_eq!(sent.problems, []);
+            let token = "hush-folder".into();
+            assert_eq!(sent.request.auth, Auth::Bearer { token });
+            let key = KeyValue::new("X-Api-Key", "hush-header");
+            assert!(sent.request.headers.contains(&key));
+        }
+        // Both folders have the same secrets, which are kept once.
+        assert_eq!(store.collection().variables.len(), 4);
+    }
+
+    #[test]
+    fn older_versions_refuse_only_files_with_new_settings() {
+        let version = |bundle: &Bundle| {
+            let json: serde_json::Value = serde_json::from_str(&bundle.to_json()).unwrap();
+            json["askpad"].as_u64().unwrap()
+        };
+        assert_eq!(version(&bundle()), 1);
+        for bundle in [
+            with_folder(Vec::new(), Auth::None),
+            with_folder(vec![KeyValue::new("a", "b")], Auth::Inherit),
+        ] {
+            assert_eq!(version(&bundle), 3);
+            assert_eq!(import::read(&bundle.to_json()).unwrap().bundle, bundle);
+        }
+        let encrypted = Encrypted::new(&bundle(), "seven quiet otters paint")
+            .unwrap()
+            .to_json();
+        assert!(import::read(&encrypted).is_err());
+    }
+
     #[test]
     fn secrets_of_requests_stay_out_of_the_files() {
         let with_token = |name: &str, token: &str| {
@@ -470,6 +669,8 @@ mod tests {
             items: vec![
                 Item::Folder {
                     name: "Users".into(),
+                    headers: Vec::new(),
+                    auth: Auth::Inherit,
                     items: vec![with_token("a", "hush-1"), with_token("a", "hush-2")],
                 },
                 with_token("b", "hush-3"),
@@ -546,6 +747,8 @@ mod tests {
                 request(""),
                 Item::Folder {
                     name: "..".into(),
+                    headers: Vec::new(),
+                    auth: Auth::Inherit,
                     items: vec![request("folder")],
                 },
             ],

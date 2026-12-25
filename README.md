@@ -28,6 +28,7 @@
 |---|---|
 | **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth, images are shown, and server-sent events appear while they arrive |
 | **Variables** | `{{name}}` in the address, parameters, headers, auth and body, with environments |
+| **Folders** | Headers and auth for all requests of a folder or a collection |
 | **Certificates** | Client certificates (mutual TLS) per host, from PEM, PFX and P12 files |
 | **Flow** | Values from a response can go into a variable, for example a token after a login |
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
@@ -75,6 +76,8 @@ Write `{{name}}` anywhere in a request. If a name is defined more than once, the
 1. the request
 2. the selected environment
 3. the collection
+
+Folders have no variables, but they have headers and auth of their own: right-click a folder and choose "Settings…". For its requests, they win over the ones of the collection, and the innermost folder wins. The "Auth" of a request shows where it comes from.
 
 The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. A token or password that you type into the auth or a header becomes a secret variable when you save. Click the lock to share the value of one, or to make it secret again.
 

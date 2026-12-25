@@ -436,6 +436,114 @@ fn a_broken_folder_is_marked_and_left_alone() {
 }
 
 #[test]
+fn a_folder_gives_its_settings_to_its_requests() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Admin");
+    harness.key_press(Key::Enter);
+    harness.run();
+    create_request(&mut harness, "Admin", "List");
+    request(&mut harness).url = server.uri();
+    harness.run();
+    shortcut(&mut harness, Key::S);
+
+    choose(&mut harness, "Admin", "Settings…");
+    harness.get_by_label("From the collection, which has no auth");
+    click(&mut harness, "Auth type");
+    click(&mut harness, "Bearer token");
+    fill(&mut harness, "Token", "hush-folder");
+    harness.get_all_by_label("Headers").last().unwrap().click();
+    harness.run();
+    add_row(&mut harness, "X-Team", "admins");
+    save_settings(&mut harness);
+    wait_for(&mut harness, "so it is not in the file: {{token}}");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+    let mut harness = restart(harness);
+
+    click(&mut harness, "Auth");
+    harness.get_by_label("From folder \"Admin\": Bearer token");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[0].headers["authorization"], "Bearer hush-folder");
+    assert_eq!(received[0].headers["x-team"], "admins");
+    click(&mut harness, "Code");
+    harness.get_by_label_contains("Bearer {{token}}");
+    click(&mut harness, "Close");
+
+    // Without the folder, the request would be sent with the auth of the collection.
+    let store = collection(&harness, "api");
+    let file = store.root().join("requests/admin/folder.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "<<<<<<< ours").unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(
+        &mut harness,
+        "The auth and headers of this request are not known",
+    );
+    click(&mut harness, "Code");
+    let code = harness.query_by_label("Copy code");
+    assert!(code.is_none());
+    click(&mut harness, "Close");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received.len(), 1);
+    std::fs::write(&file, good).unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+
+    // Outside of the folder, it gets something else, so the user is told.
+    click(&mut harness, "Admin");
+    let from = harness.get_by_label("List").rect().center();
+    let to = harness.get_by_label("Admin").rect();
+    harness.drag_at(from);
+    harness.run();
+    harness.hover_at(from + eframe::egui::vec2(0.0, 12.0));
+    harness.run();
+    let target = eframe::egui::pos2(to.center().x, to.top() + 2.0);
+    harness.hover_at(target);
+    harness.run();
+    harness.drop_at(target);
+    harness.run();
+    assert_eq!(names(&harness, "api"), ["List", "Admin"]);
+    harness.get_by_label_contains("\"List\" gets other auth and headers now");
+}
+
+#[test]
+fn the_settings_of_a_folder_do_not_replace_what_others_changed() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Admin");
+    harness.key_press(Key::Enter);
+    harness.run();
+    choose(&mut harness, "Admin", "Settings…");
+    click(&mut harness, "Auth type");
+    click(&mut harness, "No auth");
+    let theirs = |auth: &mut Auth| {
+        *auth = Auth::Basic {
+            username: "them".into(),
+            password: String::new(),
+        }
+    };
+    let mut store = collection(&harness, "api");
+    let folder = Path::new("admin");
+    store
+        .update_folder(folder, |folder| theirs(&mut folder.auth))
+        .unwrap();
+    save_settings(&mut harness);
+    wait_for(&mut harness, "The folder was changed by another program");
+    let file = store.root().join("requests/admin/folder.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("them"));
+    click(&mut harness, "Cancel");
+    choose(&mut harness, "Admin", "Settings…");
+    harness.get_by_label("User name");
+}
+
+#[test]
 fn items_are_renamed_duplicated_deleted_and_restored() {
     let mut harness = harness();
     create_collection(&mut harness, "Api");

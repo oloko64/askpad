@@ -33,6 +33,10 @@ impl CodeWindow {
     }
 
     fn update(&mut self) {
+        if let Some(problem) = &self.context.problem {
+            self.code = Err(problem.clone());
+            return;
+        }
         let code = export(
             self.language,
             &self.request,

@@ -6,8 +6,8 @@ use std::{ffi::OsStr, fs, path::Path};
 use serde_json::{Value, json};
 
 use super::common::{
-    Notes, Parent, as_text, convert_generated, decoded, drop_content_type, is_set, list, map_auth,
-    map_request, path_params, text,
+    Notes, Parent, as_text, convert_generated, decoded, drop_content_type, is_set, list,
+    map_request, map_settings, path_params, text,
 };
 use crate::{
     bundle::{Bundle, Converted, Item, Settings, or_untitled},
@@ -145,11 +145,7 @@ fn convert(json: &Value, root: Option<&Path>, mut notes: Notes) -> Converted {
     for variable in &mut settings.variables {
         change(&mut variable.value);
     }
-    for header in &mut settings.headers {
-        change(&mut header.name);
-        change(&mut header.value);
-    }
-    map_auth(&mut settings.auth, &mut change);
+    map_settings(&mut settings.headers, &mut settings.auth, &mut change);
 
     let mut importer = Importer { root, notes };
     let bundle = Bundle {
@@ -226,18 +222,24 @@ impl Importer<'_> {
                 let defaults = &node["request"];
                 note_extras(defaults, &place, &mut self.notes);
                 // Settings without auth mean that there is none.
-                let own_auth = match defaults {
+                let mut auth = match defaults {
                     Value::Object(_) => auth(&defaults["auth"], &place, &mut self.notes),
                     _ => Auth::Inherit,
                 };
+                let mut headers = rows(&defaults["headers"]);
+                map_settings(&mut headers, &mut auth, &mut |text| {
+                    *text = convert_text(text, &place, &mut self.notes);
+                });
                 let parent = parent.child(
-                    Some(own_auth).filter(|auth| *auth != Auth::Inherit),
-                    rows(&defaults["headers"]),
+                    Some(auth.clone()).filter(|auth| !auth.is_inherited()),
+                    &headers,
                     variables(&defaults["variables"]),
                 );
                 let inside = self.items(&node["items"], &format!("{place}/"), &parent, depth + 1);
                 items.push(Item::Folder {
                     name,
+                    headers,
+                    auth,
                     items: inside,
                 });
                 continue;
@@ -245,11 +247,10 @@ impl Importer<'_> {
             let Some(mut request) = self.request(node, name, &place) else {
                 continue;
             };
-            parent.apply(&mut request, |request| {
-                map_request(request, &mut |text| {
-                    convert_text(text, &place, &mut self.notes)
-                });
+            map_request(&mut request, &mut |text| {
+                convert_text(text, &place, &mut self.notes)
             });
+            parent.add_variables(&mut request);
             items.push(Item::Request(Box::new(request)));
         }
         items
@@ -704,9 +705,15 @@ settings: { timeout: 1500, followRedirects: false }
         );
 
         let [
-            Item::Folder { items: open, .. },
+            Item::Folder {
+                items: open,
+                auth: open_auth,
+                ..
+            },
             Item::Folder {
                 name,
+                headers,
+                auth,
                 items: orders,
             },
             Item::Request(ping),
@@ -724,7 +731,9 @@ settings: { timeout: 1500, followRedirects: false }
         );
         assert_eq!(create.params.len(), 2);
         assert_eq!(create.auth, Auth::Inherit);
-        assert_eq!(create.headers, [KeyValue::new("X-F", "f")]);
+        assert_eq!(create.headers, []);
+        assert_eq!(*headers, [KeyValue::new("X-F", "f")]);
+        assert_eq!(*auth, Auth::Inherit);
         assert_eq!(
             create.variables,
             [Variable::new("n", "5"), Variable::new("id", "7")]
@@ -749,7 +758,7 @@ settings: { timeout: 1500, followRedirects: false }
         let live = request_at(open, 1);
         assert!(live.is_websocket());
         // The folder has settings without auth, which turns it off.
-        assert_eq!(live.auth, Auth::None);
+        assert_eq!((&live.auth, open_auth), (&Auth::Inherit, &Auth::None));
 
         let names: Vec<_> = bundle
             .environments

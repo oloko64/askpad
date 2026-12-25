@@ -47,7 +47,12 @@ pub enum ResponseState {
 /// What surrounds a request: its collection and the variables it can use.
 #[derive(Default)]
 pub struct Context {
+    /// With the headers and auth of the folders around the request.
     pub collection: Option<Collection>,
+    /// Says where the auth comes from.
+    pub inherited_auth: String,
+    /// Why nothing can be sent, for example because a folder cannot be read.
+    pub problem: Option<String>,
     pub scopes: Arc<Scopes>,
     pub cookies: Option<Arc<Jar>>,
     pub certificates: Candidates,
@@ -65,6 +70,9 @@ impl Context {
 
     /// The address that is sent, for showing it while it is typed. It has no secrets.
     pub fn preview_url(&self, request: &Request) -> Option<String> {
+        if self.problem.is_some() {
+            return None;
+        }
         let mut auth = match (&request.auth, &self.collection) {
             (Auth::Inherit, Some(collection)) => collection.auth.clone(),
             (auth, _) => auth.clone(),
@@ -285,6 +293,9 @@ impl Tab {
         context: &Context,
         force: bool,
     ) -> Result<PreparedRequest, ResponseState> {
+        if let Some(problem) = &context.problem {
+            return Err(ResponseState::Failed(problem.clone()));
+        }
         let mut resolved = resolve(&self.request, context.collection.as_ref(), &context.scopes);
         let files = files_of(&self.request).into_iter();
         let unconfirmed = files.filter(|file| context.unconfirmed_files.contains(*file));

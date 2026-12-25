@@ -38,6 +38,7 @@ use crate::{
     deleted_window::DeletedWindow,
     dialogs::Dialogs,
     fields,
+    folder_settings::{self, FolderSettings},
     folder_window::FolderWindow,
     history_window::{self, HistoryWindow},
     modals::{self, ExportOptions, Modal, Outcome},
@@ -60,6 +61,7 @@ use crate::{
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
 mod deleted;
 mod folder;
+mod folders;
 mod locking;
 mod secrets;
 mod syncing;
@@ -154,6 +156,7 @@ pub struct App {
     toasts: Toasts,
     modal: Option<Modal>,
     settings: Option<Settings>,
+    folder_settings: Option<FolderSettings>,
     code: Option<CodeWindow>,
     cookies: Option<CookieWindow>,
     history: Option<HistoryWindow>,
@@ -193,6 +196,7 @@ impl App {
             toasts: Toasts::default(),
             modal: None,
             settings: None,
+            folder_settings: None,
             code: None,
             cookies: None,
             history: None,
@@ -286,6 +290,9 @@ impl App {
         if settings::show(ui.ctx(), &mut self.settings) {
             self.save_settings();
         }
+        if folder_settings::show(ui.ctx(), &mut self.folder_settings) {
+            self.save_folder_settings();
+        }
         if let Some(settings) = &mut self.settings
             && let Some(kind) = settings.certificates.take_choice()
         {
@@ -337,6 +344,7 @@ impl App {
     fn has_window(&self) -> bool {
         self.modal.is_some()
             || self.settings.is_some()
+            || self.folder_settings.is_some()
             || self.code.is_some()
             || self.cookies.is_some()
             || self.history.is_some()
@@ -421,8 +429,7 @@ impl App {
             }))
             .show(ui, |ui| {
                 let active = self.active;
-                let is_locked = self.local.is_locked();
-                let action = request_panel::sections(ui, &mut self.tabs[active], is_locked);
+                let action = request_panel::sections(ui, &mut self.tabs[active], context);
                 self.request_action(ui, action);
             });
     }
@@ -562,9 +569,30 @@ impl App {
                 let environment = entry.state.environment.as_deref();
                 Candidates::new(&entry.certificates, environment, &scopes)
             });
+        // A request without a file is in no folder.
+        let path = tab.source.as_ref().map(|source| source.path.as_path());
+        let inherited = store.map(|store| store.settings_for(path.unwrap_or(Path::new(""))));
+        let (collection, inherited_auth, problem) = match inherited {
+            Some(Ok(inherited)) => {
+                let auth = folder_settings::describe(&inherited);
+                (Some(inherited.collection), auth, None)
+            }
+            Some(Err(error)) => {
+                let problem =
+                    format!("The auth and headers of this request are not known: {error}");
+                (
+                    None,
+                    "A folder around it cannot be read".into(),
+                    Some(problem),
+                )
+            }
+            None => (None, "The request is in no collection".into(), None),
+        };
         tab::Context {
             certificates: certificates.unwrap_or_default(),
-            collection: store.map(|store| store.collection().clone()),
+            collection,
+            inherited_auth,
+            problem,
             scopes: Arc::new(scopes),
             cookies: entry.map(|entry| Arc::clone(&entry.cookies)),
             unconfirmed_files: state.unconfirmed_files,
@@ -789,6 +817,7 @@ impl App {
                 let entry = self.workspace.entry(&root);
                 self.settings = entry.and_then(|entry| Settings::new(entry, is_locked));
             }
+            Action::FolderSettings { root, path } => self.open_folder_settings(root, path),
             Action::Password => self.open_password_window(),
             Action::Deleted => self.open_deleted_window(),
             Action::History(_) | Action::Cookies(_) if self.needs_password() => {}
@@ -841,12 +870,7 @@ impl App {
                 path,
                 folder,
                 index,
-            } => {
-                let new = self.change(&root, |store| store.move_to(&path, &folder, index));
-                if let Some(new) = new {
-                    self.moved(&root, &path, &new);
-                }
-            }
+            } => self.move_item(&root, &path, &folder, index),
         }
     }
 

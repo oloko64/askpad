@@ -41,18 +41,7 @@ fn run(request: &Request, collection: Option<&Collection>, values: &mut Resolver
     let mut headers = pairs(values, &request.headers);
     let mut auth = &request.auth;
     if let Some(collection) = collection {
-        let defaults = pairs(values, &collection.headers);
-        let missing: Vec<_> = defaults
-            .into_iter()
-            .filter(|default| {
-                let is_same = |own: &KeyValue| {
-                    let name = own.name.trim();
-                    name.eq_ignore_ascii_case(default.name.trim())
-                };
-                !headers.iter().any(is_same)
-            })
-            .collect();
-        headers.splice(0..0, missing);
+        add_headers(&mut headers, &pairs(values, &collection.headers));
         if *auth == Auth::Inherit {
             auth = &collection.auth;
         }
@@ -101,10 +90,27 @@ pub fn resolve_message(message: &Message, scopes: &Scopes) -> Result<Content, St
         .map_err(|error| format!("The message is not valid Base64: {error}"))
 }
 
-/// Leaves out disabled rows, so that their variables do not matter.
-fn pairs(values: &mut Resolver, rows: &[KeyValue]) -> Vec<KeyValue> {
+/// Adds the headers from outside that are not there yet.
+pub(crate) fn add_headers(headers: &mut Vec<KeyValue>, outer: &[KeyValue]) {
+    let is_missing = |outer: &&KeyValue| {
+        let name = outer.name.trim();
+        !headers
+            .iter()
+            .any(|own| own.name.trim().eq_ignore_ascii_case(name))
+    };
+    let missing: Vec<_> = outer.iter().filter(is_missing).cloned().collect();
+    headers.splice(0..0, missing);
+}
+
+/// The rows that are sent.
+pub(crate) fn active_rows(rows: &[KeyValue]) -> impl Iterator<Item = &KeyValue> {
     rows.iter()
         .filter(|row| row.enabled && !row.name.trim().is_empty())
+}
+
+/// Leaves out disabled rows, so that their variables do not matter.
+fn pairs(values: &mut Resolver, rows: &[KeyValue]) -> Vec<KeyValue> {
+    active_rows(rows)
         .map(|row| KeyValue::new(values.resolve(&row.name), values.resolve(&row.value)))
         .collect()
 }

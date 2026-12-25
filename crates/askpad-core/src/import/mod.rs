@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::{
     bundle::{Bundle, Converted, Encrypted},
+    bundle::{ENCRYPTED_VERSION, EXTENDED_BUNDLE_VERSION},
     model::FORMAT_VERSION,
 };
 
@@ -78,11 +79,16 @@ pub fn read(text: &str) -> Result<Converted, String> {
         Err(_) => yaml(text)?,
     };
     if let Some(version) = json.get("askpad") {
-        if version.as_u64() > Some(FORMAT_VERSION.into()) {
+        let version = version.as_u64();
+        if version > Some(EXTENDED_BUNDLE_VERSION.into()) {
             return Err("This file was exported by a newer version of askpad".into());
         }
-        let bundle: Bundle = serde_json::from_value(json)
+        if version == Some(ENCRYPTED_VERSION.into()) {
+            return Err("The file is encrypted, but it is damaged".into());
+        }
+        let mut bundle: Bundle = serde_json::from_value(json)
             .map_err(|error| format!("The file cannot be read: {error}"))?;
+        bundle.askpad = FORMAT_VERSION;
         return Ok(Converted {
             bundle,
             notes: Vec::new(),

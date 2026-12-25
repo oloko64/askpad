@@ -209,7 +209,7 @@ fn preview(ui: &mut Ui, request: &Request, context: &Context) {
     ui.add(egui::Label::new(RichText::new(url).small().weak()).truncate());
 }
 
-pub fn sections(ui: &mut Ui, tab: &mut Tab, is_locked: bool) -> Option<Action> {
+pub fn sections(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> {
     let mut action = None;
     let active = |rows: &[askpad_core::model::KeyValue]| {
         rows.iter()
@@ -279,13 +279,13 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab, is_locked: bool) -> Option<Action> {
             );
         }),
         Section::Auth => scrolled(ui, "auth", |ui| {
-            auth_editor(ui, &mut tab.request.auth, true);
+            auth_editor(ui, &mut tab.request.auth, Some(&context.inherited_auth));
         }),
         Section::Body if is_websocket => action = message_editor(ui, tab),
         Section::Body => action = body_editor(ui, tab),
         Section::Variables => scrolled(ui, "variables", |ui| {
             ui.weak("Only for this request. They win over the environment and the collection.");
-            let secrets = if is_locked {
+            let secrets = if context.scopes.is_locked {
                 Secrets::Locked
             } else {
                 Secrets::Editable
@@ -330,15 +330,19 @@ fn scrolled(ui: &mut Ui, id: &str, add_contents: impl FnOnce(&mut Ui)) {
         .show(ui, add_contents);
 }
 
-/// `inherit` offers to use the auth of the collection.
-pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, inherit: bool) {
-    let label = |auth: &Auth| match auth {
-        Auth::Inherit => "From collection",
+pub fn auth_label(auth: &Auth) -> &'static str {
+    match auth {
+        Auth::Inherit => "Inherited",
         Auth::None => "No auth",
         Auth::Bearer { .. } => "Bearer token",
         Auth::Basic { .. } => "Basic",
         Auth::ApiKey { .. } => "API key",
-    };
+    }
+}
+
+/// `inherited` says where the auth comes from if this has none. Without it, that cannot be
+/// chosen.
+pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, inherited: Option<&str>) {
     let choices = [
         Auth::Inherit,
         Auth::None,
@@ -357,11 +361,11 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, inherit: bool) {
     ];
     ComboBox::from_id_salt("auth")
         .width(150.0)
-        .selected_text(label(auth))
+        .selected_text(auth_label(auth))
         .show_ui(ui, |ui| {
-            for choice in choices.into_iter().skip(usize::from(!inherit)) {
+            for choice in choices.into_iter().skip(usize::from(inherited.is_none())) {
                 let selected = std::mem::discriminant(auth) == std::mem::discriminant(&choice);
-                if ui.selectable_label(selected, label(&choice)).clicked() && !selected {
+                if ui.selectable_label(selected, auth_label(&choice)).clicked() && !selected {
                     *auth = choice;
                 }
             }
@@ -372,23 +376,23 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, inherit: bool) {
     let width = ui.available_width();
     match auth {
         Auth::Inherit => {
-            ui.weak("Uses the auth of the collection, if it has one.");
+            ui.weak(inherited.unwrap_or_default());
         }
         Auth::None => {}
         Auth::Bearer { token } => {
-            secret_field(ui, token, "Token", width);
+            secret_field(ui, token, "Token", width).accessible_name("Token");
         }
         Auth::Basic { username, password } => {
-            text_field(ui, username, "User name", width);
-            secret_field(ui, password, "Password", width);
+            text_field(ui, username, "User name", width).accessible_name("User name");
+            secret_field(ui, password, "Password", width).accessible_name("Password");
         }
         Auth::ApiKey {
             name,
             value,
             placement,
         } => {
-            text_field(ui, name, "Name", width);
-            secret_field(ui, value, "Value", width);
+            text_field(ui, name, "Name", width).accessible_name("Name of the key");
+            secret_field(ui, value, "Value", width).accessible_name("Value of the key");
             ui.horizontal(|ui| {
                 ui.label("Send in");
                 ui.radio_value(placement, ApiKeyPlacement::Header, "Header");

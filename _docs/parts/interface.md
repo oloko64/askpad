@@ -8,6 +8,7 @@
 | The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
 | Small questions, such as names and "Save changes?" | [modals.rs](../../crates/askpad/src/modals.rs) (`Modal`), handled by `App::confirmed` and `App::answered` |
 | Variables, headers, auth and certificates of a collection | [settings.rs](../../crates/askpad/src/settings.rs), [certificate_panel.rs](../../crates/askpad/src/certificate_panel.rs) |
+| Headers and auth of a folder | [folder_settings.rs](../../crates/askpad/src/folder_settings.rs), [app/folders.rs](../../crates/askpad/src/app/folders.rs) |
 | Deleted items | [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) |
 | The ⚙ menu, theme, size, whether built-in variables are suggested | [preferences.rs](../../crates/askpad/src/preferences.rs) (`Preferences` lives in the egui `Context`), colors in [theme.rs](../../crates/askpad/src/theme.rs) |
 | Keyboard shortcuts | `App::shortcuts` in [app.rs](../../crates/askpad/src/app.rs), the list in [preferences.rs](../../crates/askpad/src/preferences.rs), and the table in the README |

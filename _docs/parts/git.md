@@ -18,6 +18,8 @@
 
 **Fetching.** At the start and when the window gets the focus, at most every five minutes (`FETCH_INTERVAL`). These checks are quiet: they never open a window that asks for a login.
 
+**Findings.** `Scan` reads each kind of file with its own function (`collection`, `folder`, `environment`, `request`), and `Place` says where the user can correct the value.
+
 ## Add a kind of secret
 
 1. Add the pattern to `PATTERNS` in `sync/leaks.rs`. The first match wins, so put the more specific one first.

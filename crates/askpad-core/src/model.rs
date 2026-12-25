@@ -8,9 +8,22 @@ use uuid::Uuid;
 
 use crate::{sync::leaks::is_secret_name, variables::references};
 
-/// Version of the file format. Raise it when an older app could not read, or
-/// would damage, a file written by this version.
+/// Version of files that every version of askpad can read.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Version of files with settings that older apps do not know. They then refuse to
+/// change the file, instead of removing the settings.
+pub const EXTENDED_VERSION: u32 = 2;
+
+/// A file with a version. In memory, the version is always [`FORMAT_VERSION`]. The file
+/// gets the lowest one that is safe for its content.
+pub trait Versioned {
+    fn version_mut(&mut self) -> &mut u32;
+
+    fn needed_version(&self) -> u32 {
+        FORMAT_VERSION
+    }
+}
 
 const fn enabled() -> bool {
     true
@@ -146,7 +159,8 @@ pub enum ApiKeyPlacement {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Auth {
-    /// Use the auth of the collection. Means "no auth" on the collection itself.
+    /// Use the auth of the folder or collection around it. Means "no auth" on the
+    /// collection itself.
     #[default]
     Inherit,
     None,
@@ -163,6 +177,12 @@ pub enum Auth {
         #[serde(default)]
         placement: ApiKeyPlacement,
     },
+}
+
+impl Auth {
+    pub fn is_inherited(&self) -> bool {
+        *self == Self::Inherit
+    }
 }
 
 impl fmt::Debug for Auth {
@@ -376,6 +396,12 @@ impl Request {
     }
 }
 
+impl Versioned for Request {
+    fn version_mut(&mut self) -> &mut u32 {
+        &mut self.version
+    }
+}
+
 impl Default for Request {
     fn default() -> Self {
         Self {
@@ -400,6 +426,12 @@ pub struct Environment {
     pub name: String,
     #[serde(default)]
     pub variables: Vec<Variable>,
+}
+
+impl Versioned for Environment {
+    fn version_mut(&mut self) -> &mut u32 {
+        &mut self.version
+    }
 }
 
 impl Environment {
@@ -430,6 +462,12 @@ pub struct Collection {
     pub order: Vec<String>,
 }
 
+impl Versioned for Collection {
+    fn version_mut(&mut self) -> &mut u32 {
+        &mut self.version
+    }
+}
+
 impl Collection {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -444,13 +482,31 @@ impl Collection {
     }
 }
 
-/// Settings of a folder inside a collection.
+/// Settings of a folder inside a collection. They win over the ones from outside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     pub version: u32,
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<KeyValue>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub auth: Auth,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+}
+
+impl Versioned for Folder {
+    fn version_mut(&mut self) -> &mut u32 {
+        &mut self.version
+    }
+
+    fn needed_version(&self) -> u32 {
+        if self.headers.is_empty() && self.auth == Auth::Inherit {
+            FORMAT_VERSION
+        } else {
+            EXTENDED_VERSION
+        }
+    }
 }
 
 impl Folder {
@@ -458,6 +514,8 @@ impl Folder {
         Self {
             version: FORMAT_VERSION,
             name: name.into(),
+            headers: Vec::new(),
+            auth: Auth::default(),
             order: Vec::new(),
         }
     }

@@ -5,6 +5,7 @@ mod cookie_window;
 mod deleted_window;
 mod dialogs;
 mod fields;
+mod folder_settings;
 mod folder_window;
 mod history_window;
 mod message_list;

@@ -11,9 +11,10 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    bundle::{Bundle, Converted, Encrypted, Item, Settings},
+    bundle::{Bundle, Converted, Encrypted, Item},
     import::common::{Notes, map_request, map_variables},
     model::{ApiKeyPlacement, Auth, Body, Environment, KeyValue, PartValue, Request, Variable},
+    resolve::{active_rows, add_headers},
     url::encode_pairs,
     vault,
 };
@@ -35,7 +36,7 @@ pub fn postman_collection(converted: Converted, name: &str) -> (String, Vec<Stri
             "name": if settings.name.is_empty() { name } else { &settings.name },
             "schema": SCHEMA,
         },
-        "item": items(&bundle.items, &settings, &mut missing),
+        "item": items(&bundle.items, &settings.headers, &mut missing),
     });
     if !settings.variables.is_empty() {
         json["variable"] = settings.variables.iter().map(variable).collect();
@@ -178,23 +179,35 @@ fn variable(row: &Variable) -> Value {
     json
 }
 
-fn items(items: &[Item], settings: &Settings, notes: &mut Notes) -> Value {
+/// Postman has no headers for folders and collections, so they are copied into the requests.
+fn items(items: &[Item], headers: &[KeyValue], notes: &mut Notes) -> Value {
     items
         .iter()
         .filter_map(|item| match item {
-            Item::Folder { name, items: inner } => {
-                Some(json!({ "name": name, "item": self::items(inner, settings, notes) }))
+            Item::Folder {
+                name,
+                headers: own,
+                auth,
+                items: inner,
+            } => {
+                let mut own: Vec<_> = active_rows(own).cloned().collect();
+                add_headers(&mut own, headers);
+                let mut json = json!({ "name": name, "item": self::items(inner, &own, notes) });
+                if let Some(auth) = self::auth(auth) {
+                    json["auth"] = auth;
+                }
+                Some(json)
             }
             Item::Request(request) if request.is_websocket() => {
                 notes.add("WebSocket requests", &request.name);
                 None
             }
-            Item::Request(request) => Some(self::request(request, settings, notes)),
+            Item::Request(request) => Some(self::request(request, headers, notes)),
         })
         .collect()
 }
 
-fn request(original: &Request, settings: &Settings, notes: &mut Notes) -> Value {
+fn request(original: &Request, shared: &[KeyValue], notes: &mut Notes) -> Value {
     let mut request = original.clone();
     fill_own_variables(&mut request);
     map_request(&mut request, &mut |text| {
@@ -220,8 +233,7 @@ fn request(original: &Request, settings: &Settings, notes: &mut Notes) -> Value 
         let is_same = |own: &KeyValue| own.enabled && own.name.trim().eq_ignore_ascii_case(name);
         request.headers.iter().any(is_same)
     };
-    let shared = settings
-        .headers
+    let shared = shared
         .iter()
         .filter(|header| header.enabled && !own(header.name.trim()));
     let headers: Value = shared.chain(&request.headers).map(row).collect();
@@ -441,6 +453,7 @@ fn body(body: &Body) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::{
+        bundle::Settings,
         import,
         model::{Message, Part},
     };
@@ -486,6 +499,8 @@ mod tests {
             request("json", Body::Json { text: "{}".into() }),
             Item::Folder {
                 name: "F".into(),
+                headers: Vec::new(),
+                auth: Auth::Inherit,
                 items: vec![
                     request("none", Body::None),
                     request(
@@ -535,6 +550,52 @@ mod tests {
         let (text, notes) = postman_collection(original.clone(), "");
         assert_eq!(notes, [""; 0]);
         assert_eq!(import::read(&text).unwrap(), original);
+    }
+
+    #[test]
+    fn postman_keeps_the_auth_of_folders_but_not_their_headers() {
+        let folder = |name: &str, headers, auth, items| Item::Folder {
+            name: name.into(),
+            headers,
+            auth,
+            items,
+        };
+        let off = KeyValue {
+            enabled: false,
+            ..KeyValue::new("X-All", "off")
+        };
+        let token = "{{token}}".into();
+        let deep = folder(
+            "Deep",
+            vec![KeyValue::new("x-team", "deep"), off],
+            Auth::None,
+            vec![request("b", Body::None)],
+        );
+        let items = vec![folder(
+            "F",
+            vec![KeyValue::new("X-Team", "f")],
+            Auth::Bearer { token },
+            vec![deep],
+        )];
+        let settings = Settings {
+            headers: vec![KeyValue::new("X-All", "all")],
+            ..Settings::default()
+        };
+        let (text, _) = postman_collection(converted(items, settings), "");
+        let bundle = import::read(&text).unwrap().bundle;
+        let Item::Folder { auth, items, .. } = &bundle.items[0] else {
+            panic!("no folder");
+        };
+        assert!(matches!(auth, Auth::Bearer { .. }));
+        let Item::Folder { auth, items, .. } = &items[0] else {
+            panic!("no folder");
+        };
+        assert_eq!(*auth, Auth::None);
+        let Item::Request(request) = &items[0] else {
+            panic!("no request");
+        };
+        let headers = [("X-All", "all"), ("x-team", "deep"), ("X-A", "1")];
+        assert_eq!(request.headers, headers.map(|(n, v)| KeyValue::new(n, v)));
     }
 
     #[test]
@@ -687,6 +748,10 @@ mod tests {
         assert_eq!(file.open("wrong"), Err(vault::Error::WrongPassword));
         assert_eq!(file.open(password).unwrap(), with_secrets().bundle);
         // Older versions must not take it for an empty collection.
-        assert!(import::read_plain(&target).unwrap_err().contains("newer"));
+        assert!(
+            import::read_plain(&target)
+                .unwrap_err()
+                .contains("encrypted")
+        );
     }
 }

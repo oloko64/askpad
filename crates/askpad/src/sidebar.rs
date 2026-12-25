@@ -37,6 +37,10 @@ pub enum Action {
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
+    FolderSettings {
+        root: PathBuf,
+        path: PathBuf,
+    },
     Cookies(PathBuf),
     History(PathBuf),
     Open {
@@ -442,6 +446,12 @@ fn node_menu(
             });
         }
         ui.separator();
+        if ui.button("Settings…").clicked() {
+            action = Some(Action::FolderSettings {
+                root: root.clone(),
+                path: path.clone(),
+            });
+        }
     }
     if !is_broken {
         if ui.button("Rename…").clicked() {

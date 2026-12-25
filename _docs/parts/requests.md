@@ -16,7 +16,9 @@
 | Images in a response | [picture.rs](../../crates/askpad-core/src/picture.rs) |
 | Cookies, history | [cookies.rs](../../crates/askpad-core/src/cookies.rs), [history.rs](../../crates/askpad-core/src/history.rs), [cookie_window.rs](../../crates/askpad/src/cookie_window.rs), [history_window.rs](../../crates/askpad/src/history_window.rs) |
 
-**Sending.** `Tab::send` → `resolve` (settings of the collection, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
+**Sending.** `Tab::send` → `resolve` (settings of the collection and its folders from `App::context`, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
+
+**Auth and headers from outside.** The innermost folder wins, then the collection. `tab::Context::collection` has them merged, `inherited_auth` says where the auth comes from, and `problem` blocks sending and copying code if a folder cannot be read. `App::move_item` tells the user when a move changes them.
 
 **Client certificates.** `Tab::prepare` adds the ones that the request can use. See [certificates.md](certificates.md).
 

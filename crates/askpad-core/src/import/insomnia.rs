@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use super::common::{
     Notes, Parent, as_text, content_type, drop_content_type, is_set, list, map_auth, map_request,
-    path_params, percent_decoded, text, text_body,
+    map_settings, path_params, percent_decoded, text, text_body,
 };
 use crate::{
     bundle::{Bundle, Converted, Item, Settings, or_untitled},
@@ -182,14 +182,21 @@ fn items(json: &Value, path: &str, parent: &Parent, notes: &mut Notes) -> Vec<It
             .all(|key| node.get(key).is_none());
         if is_folder {
             note_extras(node, &place, notes);
+            let mut auth = auth(&node["authentication"], &place, notes).unwrap_or_default();
+            let mut headers = rows(&node["headers"]);
+            map_settings(&mut headers, &mut auth, &mut |text| {
+                *text = convert_text(text, &place, notes);
+            });
             let parent = parent.child(
-                auth(&node["authentication"], &place, notes),
-                rows(&node["headers"]),
+                Some(auth.clone()).filter(|auth| !auth.is_inherited()),
+                &headers,
                 variables(&json!({ "data": node["environment"] }), &place, notes),
             );
             let items_inside = self::items(&node["children"], &format!("{place}/"), &parent, notes);
             items.push(Item::Folder {
                 name,
+                headers,
+                auth,
                 items: items_inside,
             });
             continue;
@@ -199,9 +206,8 @@ fn items(json: &Value, path: &str, parent: &Parent, notes: &mut Notes) -> Vec<It
         };
         note_extras(node, &place, notes);
         let mut request = request(node, name, body, &place, notes);
-        parent.apply(&mut request, |request| {
-            map_request(request, &mut |text| convert_text(text, &place, notes));
-        });
+        map_request(&mut request, &mut |text| convert_text(text, &place, notes));
+        parent.add_variables(&mut request);
         items.push(Item::Request(Box::new(request)));
     }
     items
@@ -510,8 +516,8 @@ fn merge(all: Vec<Converted>) -> Converted {
         let settings = bundle.collection.unwrap_or_default();
         let mut items = bundle.items;
         let parent = Parent {
-            auth: Some(settings.auth).filter(|auth| *auth != Auth::Inherit),
-            headers: settings.headers,
+            auth: Some(settings.auth.clone()).filter(|auth| !auth.is_inherited()),
+            headers: settings.headers.clone(),
             variables: settings.variables,
         };
         parent.apply_to_items(&mut items);
@@ -521,6 +527,8 @@ fn merge(all: Vec<Converted>) -> Converted {
         }
         merged.bundle.items.push(Item::Folder {
             name: settings.name,
+            headers: settings.headers,
+            auth: settings.auth,
             items,
         });
         merged.notes.extend(notes);
@@ -716,13 +724,13 @@ environments:
         let orders = folder(&bundle.items, 0);
         let create = request_at(orders, 0);
         assert_eq!(create.url, "{{base}}/{{path}}");
-        assert_eq!(
-            create.auth,
-            Auth::Bearer {
-                token: "{{auth.token}}".into()
-            }
-        );
-        assert_eq!(create.headers, [KeyValue::new("X-Folder", "yes")]);
+        assert_eq!((&create.auth, create.headers.len()), (&Auth::Inherit, 0));
+        let Item::Folder { headers, auth, .. } = &bundle.items[0] else {
+            panic!("not a folder");
+        };
+        let token = "{{auth.token}}".into();
+        assert_eq!(*auth, Auth::Bearer { token });
+        assert_eq!(*headers, [KeyValue::new("X-Folder", "yes")]);
         let names: Vec<_> = create.variables.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["shop", "path"]);
         let Body::Json { text } = &create.body else {
@@ -834,6 +842,34 @@ environments:
         let request = request_at(folder(&bundle.items, 0), 0);
         assert_eq!(request.variables, [Variable::new("host", "1.io")]);
         assert_eq!(bundle.environments[0].name, "One Dev");
+    }
+
+    #[test]
+    fn folders_keep_their_settings_and_requests_get_the_variables_for_them() {
+        let resources = json!([
+            { "_id": "w", "_type": "workspace", "name": "W" },
+            { "_id": "f", "_type": "request_group", "parentId": "w", "name": "F",
+              "environment": { "key": "{{ _.part }}", "part": "1", "unused": "2", "team": "a" },
+              "authentication": { "type": "bearer", "token": "{{ _.key }}" },
+              "headers": [
+                  { "name": "X-Team", "value": "{{ _.team }}" },
+                  { "name": "X-Off", "value": "{{ _.unused }}", "disabled": true },
+              ] },
+            { "_id": "r", "_type": "request", "parentId": "f", "name": "R", "method": "GET", "url": "a.io" },
+        ]);
+        let bundle = v4(&resources).bundle;
+        let Item::Folder { headers, auth, .. } = &bundle.items[0] else {
+            panic!("not a folder");
+        };
+        let token = "{{key}}".into();
+        assert_eq!(*auth, Auth::Bearer { token });
+        assert_eq!(headers[0], KeyValue::new("X-Team", "{{team}}"));
+        assert!(!headers[1].enabled);
+        let request = request_at(folder(&bundle.items, 0), 0);
+        assert_eq!((&request.auth, request.headers.len()), (&Auth::Inherit, 0));
+        let mut names: Vec<_> = request.variables.iter().map(|v| v.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["key", "part", "team"]);
     }
 
     #[test]

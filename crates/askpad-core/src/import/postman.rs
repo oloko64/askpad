@@ -3,8 +3,8 @@
 use serde_json::Value;
 
 use super::common::{
-    Notes, content_type, convert_generated, decoded, drop_content_type, is_set, list, map_request,
-    path_params, text, text_body,
+    Notes, content_type, convert_generated, decoded, drop_content_type, is_set, list, map_auth,
+    map_request, path_params, text, text_body,
 };
 use crate::{
     bundle::{Bundle, Converted, Item, Settings, or_untitled},
@@ -47,7 +47,7 @@ pub fn collection(json: &Value) -> Converted {
         variable.value = convert_generated(&variable.value, &name, &mut notes);
     }
     let bundle = Bundle {
-        items: items(&json["item"], "", None, &mut notes),
+        items: items(&json["item"], "", &mut notes),
         collection: Some(Settings {
             name,
             variables,
@@ -74,8 +74,7 @@ fn variable(json: &Value) -> Variable {
     }
 }
 
-/// `folder_auth` comes from the closest folder that has one.
-fn items(json: &Value, path: &str, folder_auth: Option<&Auth>, notes: &mut Notes) -> Vec<Item> {
+fn items(json: &Value, path: &str, notes: &mut Notes) -> Vec<Item> {
     list(json)
         .iter()
         .map(|item| {
@@ -84,17 +83,18 @@ fn items(json: &Value, path: &str, folder_auth: Option<&Auth>, notes: &mut Notes
             let place = format!("{path}{name}");
             note_extras(item, &place, notes);
             if item["item"].is_array() {
-                let own = auth(&item["auth"], &place, notes);
-                let auth = own.as_ref().or(folder_auth);
-                let items = items(&item["item"], &format!("{place}/"), auth, notes);
-                return Item::Folder { name, items };
+                let mut auth = auth(&item["auth"], &place, notes).unwrap_or_default();
+                map_auth(&mut auth, &mut |text| {
+                    *text = convert_generated(text, &place, notes);
+                });
+                return Item::Folder {
+                    name,
+                    headers: Vec::new(),
+                    auth,
+                    items: items(&item["item"], &format!("{place}/"), notes),
+                };
             }
             let mut request = request(item, name, &place, notes);
-            if request.auth == Auth::Inherit
-                && let Some(auth) = folder_auth
-            {
-                request.auth = auth.clone();
-            }
             map_request(&mut request, &mut |text| {
                 convert_generated(text, &place, notes)
             });
@@ -444,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_pass_on_their_auth() {
+    fn folders_keep_their_auth() {
         let json = json!({
             "info": { "name": "Api", "schema": "https://schema.getpostman.com/json/collection/v2.0.0/" },
             "auth": { "type": "apikey", "apikey": { "key": "k", "value": "v", "in": "query" } },
@@ -471,7 +471,14 @@ mod tests {
             [Variable::new("base", "a.io"), Variable::new("old", "5")]
         );
         let text = bundle.to_json();
-        assert_eq!(text.matches("\"username\": \"u\"").count(), 2);
+        assert_eq!(text.matches("\"username\": \"u\"").count(), 1);
+        assert!(matches!(
+            &bundle.items[0],
+            Item::Folder {
+                auth: Auth::Basic { .. },
+                ..
+            }
+        ));
         assert_eq!(bundle.count_requests(), 4);
     }
 

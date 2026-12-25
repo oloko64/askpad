@@ -310,16 +310,16 @@ fn collection_page(ui: &mut Ui, settings: &mut Settings) {
             captured_table(ui, &mut settings.captured);
         }
         Section::Headers => {
-            ui.weak("Sent with every request. A header of the request with the same name wins.");
+            ui.weak("Sent with every request. A header of the request or its folder with the same name wins.");
             table(ui, "headers", &mut settings.headers, "Value", Secrets::None);
         }
         Section::Auth => {
-            ui.weak("Used by every request whose auth is \"From collection\".");
-            // "From collection" makes no sense here.
+            ui.weak("Used by every request and folder whose auth is \"Inherited\".");
+            // "Inherited" makes no sense here.
             if settings.auth == Auth::Inherit {
                 settings.auth = Auth::None;
             }
-            auth_editor(ui, &mut settings.auth, false);
+            auth_editor(ui, &mut settings.auth, None);
         }
         Section::Certificates => {
             // A new environment has no file yet, so it cannot be chosen before it is saved.
