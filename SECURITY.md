@@ -4,7 +4,8 @@ Please report a vulnerability in private, through "Report a vulnerability" in th
 
 ## What askpad does with your data
 
-- It has no accounts, no telemetry and no update check. It only connects to the addresses in your requests, to the token server of a request that uses OAuth 2 and, if you connect your collections folder to a Git remote, to that remote.
+- It has no accounts and no telemetry. It only connects to the addresses in your requests, to the token server of a request that uses OAuth 2, to GitHub when you click "Check for updates" and, if you connect your collections folder to a Git remote, to that remote.
+- "Check for updates" asks GitHub for the newest release. askpad never does this by itself, and it does not download or install anything. GitHub sees your IP address, but no data of yours and not your version.
 - Values that are marked as secret, client certificates with their keys, access tokens, cookies, the history, deleted items and your open tabs are stored in your user data folder, outside of the collection. They are always encrypted (XChaCha20-Poly1305). See "How secrets are encrypted" below.
 - The decrypted data is only in memory while askpad runs.
 - Not encrypted are the files of your collections, and backups from the time when askpad did not encrypt everything yet. Memory that your system writes to the disk, such as swap or hibernation, can also hold secrets.

@@ -13,8 +13,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))
-        .expect("the icon is a valid PNG");
+    let icon = eframe::icon_data::from_png_bytes(askpad::ICON).expect("the icon is a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("askpad")
