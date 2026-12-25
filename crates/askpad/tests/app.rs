@@ -1291,6 +1291,30 @@ fn headers_are_readable() {
 }
 
 #[test]
+fn the_response_fits_into_every_window() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("the body"));
+    for (width, height) in [
+        (720.0, 420.0),
+        (720.0, 800.0),
+        (1000.0, 760.0),
+        (1200.0, 760.0),
+    ] {
+        let mut harness = harness();
+        harness.set_size(eframe::egui::Vec2::new(width, height));
+        harness.run();
+        request(&mut harness).url = server.uri();
+        click(&mut harness, "Send");
+        wait_for(&mut harness, "200 OK");
+        harness.run();
+        let body = harness.get_by_label("the body").rect();
+        assert!(body.height() > height * 0.2, "{width}x{height}: {body:?}");
+        // The smallest window with the largest text.
+        harness.set_size(eframe::egui::Vec2::new(240.0, 140.0));
+        harness.run();
+    }
+}
+
+#[test]
 fn only_json_has_a_filter() {
     let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("plain text"));
     let mut harness = harness();

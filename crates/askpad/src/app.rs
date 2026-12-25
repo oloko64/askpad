@@ -442,6 +442,8 @@ impl App {
     }
 
     fn response(&mut self, ui: &mut Ui) {
+        // Otherwise the panel shrinks to a short content and stays that small.
+        ui.take_available_space();
         let active = self.active;
         let tab = self.tab().id;
         match response_panel::ui(ui, &mut self.tabs[active]) {
