@@ -503,7 +503,7 @@ mod tests {
         Bundle {
             collection: Some(Settings {
                 name: "Payments".into(),
-                variables: vec![secret("token", "abc"), Variable::new("x", "1")],
+                variables: vec![secret("token", "hush-token"), Variable::new("x", "1")],
                 headers: vec![KeyValue::new("X-Team", "{{x}}")],
                 auth: Auth::Bearer {
                     token: "{{token}}".into(),
@@ -535,10 +535,13 @@ mod tests {
 
         let shared = Bundle::collect(&store, &state, all, false).bundle.to_json();
         assert!(shared.contains("\"token\""));
-        assert!(!shared.contains("abc") && !shared.contains("dev-key"));
+        assert!(!shared.contains("hush-token") && !shared.contains("dev-key"));
         for file in ["collection.json", "environments/dev.json"] {
             let text = std::fs::read_to_string(store.root().join(file)).unwrap();
-            assert!(!text.contains("abc") && !text.contains("dev-key"), "{file}");
+            assert!(
+                !text.contains("hush-token") && !text.contains("dev-key"),
+                "{file}"
+            );
         }
 
         // A second import gets an identity of its own.
