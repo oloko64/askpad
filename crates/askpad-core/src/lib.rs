@@ -7,6 +7,7 @@ pub mod cookies;
 pub mod decode;
 pub mod document;
 pub mod export;
+mod files;
 pub mod history;
 pub mod http;
 pub mod import;

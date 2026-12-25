@@ -210,31 +210,31 @@ This is too large for one change. Each milestone ends with an app that works and
 
 ## Definition of Done
 
-- [ ] Two collections can be open at once, and closing and reopening the app restores them with their tabs and unsaved drafts
-- [ ] `{{bearer}}` defined in the collection, the environment and the request resolves to the request value; removing it falls back to the environment, then to the collection
-- [ ] A variable works in the URL, a query parameter, a header name, a header value, an auth field and each body type, each covered by a test
-- [ ] A missing variable and a circular variable both give an error that names them
-- [ ] A 20 MB JSON response scrolls without visible stutter, and the window stays responsive while it loads
-- [ ] Cancelling or resending never shows the response of the earlier request
-- [ ] A login request fills `{{bearer}}`, and the next request uses it without manual steps; a 401 leaves the old value in place
-- [ ] After setting a secret and capturing a token, `git status` in the collection folder shows no secret value
-- [ ] Generated curl, JavaScript, Python, Rust and Go code reaches a local test server with the same method, URL, headers and body as the app, including a body with quotes, newlines and `${`
-- [ ] A curl command copied from Chrome with `$'...'` quoting imports correctly
-- [ ] The app's JSON export imports back into an identical collection, apart from ids and secret values
-- [ ] A GraphQL request with variables runs against a test server, and a 200 answer with `errors` is marked as such
-- [ ] A WebSocket request with `{{bearer}}` in a header connects over `ws://` and `wss://`, exchanges messages, and closes cleanly when its tab is closed
-- [ ] The window stays responsive while a server sends 5,000 messages per second
-- [ ] A collection exported as Postman v2.1 opens in Postman, Insomnia and Bruno
-- [ ] Sample Postman, Insomnia (v4 and v5) and Bruno collections import with a summary of what was skipped
-- [ ] A hostile import with `../` in names writes nothing outside the collection folder
-- [ ] A request file with invalid JSON shows an error in the tree while the rest of the collection loads
-- [ ] `cargo test`, `cargo clippy -- -D warnings` and `cargo fmt --check` pass in CI on Linux, Windows and macOS
-- [ ] A pull request to `main` with a failing test shows a failed check and cannot be merged
-- [ ] Every merge to `main` creates exactly one new tag and one release with the Linux archive and its `.sha256` file, including two merges within a minute
-- [ ] The downloaded archive passes `sha256sum -c`, starts on Ubuntu 22.04, and `askpad --version` prints the tag
-- [ ] A failing test on `main` creates no tag and no release
-- [ ] The repository has the MIT license and a README, and `cargo-deny` reports no incompatible dependency license
-- [ ] `v1.0.0` also has Windows and macOS binaries, and each one was started once on that system
+- [x] Two collections can be open at once, and closing and reopening the app restores them with their tabs and unsaved drafts
+- [x] `{{bearer}}` defined in the collection, the environment and the request resolves to the request value; removing it falls back to the environment, then to the collection
+- [x] A variable works in the URL, a query parameter, a header name, a header value, an auth field and each body type, each covered by a test
+- [x] A missing variable and a circular variable both give an error that names them
+- [x] A 20 MB JSON response scrolls without visible stutter, and the window stays responsive while it loads
+- [x] Cancelling or resending never shows the response of the earlier request
+- [x] A login request fills `{{bearer}}`, and the next request uses it without manual steps; a 401 leaves the old value in place
+- [x] After setting a secret and capturing a token, `git status` in the collection folder shows no secret value
+- [x] Generated curl, JavaScript, Python, Rust and Go code reaches a local test server with the same method, URL, headers and body as the app, including a body with quotes, newlines and `${`
+- [x] A curl command copied from Chrome with `$'...'` quoting imports correctly
+- [x] The app's JSON export imports back into an identical collection, apart from ids and secret values
+- [x] A GraphQL request with variables runs against a test server, and a 200 answer with `errors` is marked as such
+- [x] A WebSocket request with `{{bearer}}` in a header connects over `ws://` and `wss://`, exchanges messages, and closes cleanly when its tab is closed
+- [x] The window stays responsive while a server sends 5,000 messages per second
+- [ ] A collection exported as Postman v2.1 opens in Postman, Insomnia and Bruno *(the libraries of Postman and Bruno read it correctly; not yet opened in the three apps)*
+- [x] Sample Postman, Insomnia (v4 and v5) and Bruno collections import with a summary of what was skipped
+- [x] A hostile import with `../` in names writes nothing outside the collection folder
+- [x] A request file with invalid JSON shows an error in the tree while the rest of the collection loads
+- [x] `cargo test`, `cargo clippy -- -D warnings` and `cargo fmt --check` pass in CI on Linux, Windows and macOS
+- [ ] A pull request to `main` with a failing test shows a failed check and cannot be merged *(needs branch protection, which GitHub offers for this repository once it is public)*
+- [x] Every merge to `main` creates exactly one new tag and one release with the Linux archive and its `.sha256` file, including two merges within a minute
+- [x] The downloaded archive passes `sha256sum -c`, starts on Ubuntu 22.04, and `askpad --version` prints the tag
+- [x] A failing test on `main` creates no tag and no release
+- [x] The repository has the MIT license and a README, and `cargo-deny` reports no incompatible dependency license
+- [x] `v1.0.0` also has Windows and macOS binaries, and each one was started once on that system
 
 ## References
 

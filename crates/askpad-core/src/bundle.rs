@@ -352,6 +352,17 @@ mod tests {
     }
 
     #[test]
+    fn a_large_import_does_not_run_out_of_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = Bundle {
+            items: (0..3000).map(|_| request("same name")).collect(),
+            ..Bundle::default()
+        };
+        let (store, _) = bundle.create(dir.path()).unwrap();
+        assert_eq!(store.nodes().len(), 3000);
+    }
+
+    #[test]
     fn files_must_be_confirmed() {
         let file = |path: &str| PartValue::File(path.into());
         let part = |value| Part {

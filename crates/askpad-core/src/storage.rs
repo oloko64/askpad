@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     bundle::{Item, or_untitled},
+    files,
     model::{Collection, Environment, FORMAT_VERSION, Folder, Request},
 };
 
@@ -304,11 +305,7 @@ impl Store {
             .collect();
         let mut files = Vec::new();
         order.extend(write_items(&dir, items, &mut files)?);
-        std::thread::spawn(move || {
-            for file in files {
-                let _ = file.sync_all();
-            }
-        });
+        files::sync_later(files);
         self.reload()?;
         self.write_order(folder, order)
     }
@@ -687,9 +684,8 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
     let write = || {
         let mut file = builder.tempfile_in(dir)?;
         file.write_all(text.as_bytes())?;
-        let file = file.persist(path).map_err(|error| error.error)?;
-        // This can take seconds on a busy disk, which must not freeze the window.
-        std::thread::spawn(move || file.sync_all());
+        files::replace(file, path)?;
+        files::sync_later(vec![path.to_owned()]);
         Ok(())
     };
     write().map_err(io_error("write", path))
@@ -758,7 +754,7 @@ pub fn slug(name: &str) -> String {
 }
 
 /// Writes new files into a folder. Returns their names in the given order.
-fn write_items(dir: &Path, items: &[Item], files: &mut Vec<fs::File>) -> Result<Vec<String>> {
+fn write_items(dir: &Path, items: &[Item], files: &mut Vec<PathBuf>) -> Result<Vec<String>> {
     let mut taken = taken_names(dir);
     let mut names = Vec::new();
     for item in items {
@@ -767,7 +763,9 @@ fn write_items(dir: &Path, items: &[Item], files: &mut Vec<fs::File>) -> Result<
                 let mut request = request.as_ref().clone();
                 or_untitled(&request.name.clone()).clone_into(&mut request.name);
                 let name = free_name(&taken, &format!("{}.json", slug(&request.name)));
-                files.push(write_new(&dir.join(&name), &request)?);
+                let path = dir.join(&name);
+                write_new(&path, &request)?;
+                files.push(path);
                 name
             }
             Item::Folder { name, items } => {
@@ -778,7 +776,9 @@ fn write_items(dir: &Path, items: &[Item], files: &mut Vec<fs::File>) -> Result<
                     order: write_items(&folder, items, files)?,
                     ..Folder::new(or_untitled(name))
                 };
-                files.push(write_new(&folder.join(FOLDER_FILE), &settings)?);
+                let path = folder.join(FOLDER_FILE);
+                write_new(&path, &settings)?;
+                files.push(path);
                 file_name
             }
         };
@@ -788,11 +788,10 @@ fn write_items(dir: &Path, items: &[Item], files: &mut Vec<fs::File>) -> Result<
     Ok(names)
 }
 
-fn write_new<T: Serialize>(path: &Path, value: &T) -> Result<fs::File> {
+fn write_new<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut file = fs::File::create_new(path).map_err(io_error("create", path))?;
     file.write_all(to_text(value)?.as_bytes())
-        .map_err(io_error("write", path))?;
-    Ok(file)
+        .map_err(io_error("write", path))
 }
 
 fn unique_name(dir: &Path, name: &str, suffix: &str) -> Result<String> {

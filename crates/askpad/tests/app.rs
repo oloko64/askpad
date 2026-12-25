@@ -689,6 +689,50 @@ fn messages_are_sent_over_a_websocket() {
     assert_eq!(messages.len(), 2);
 }
 
+#[test]
+#[ignore = "measures time, needs a release build"]
+fn a_flood_of_messages_stays_smooth() {
+    const PER_SECOND: u32 = 5_000;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    runtime.spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let start = Instant::now();
+        for number in 0_u32.. {
+            let text = format!(r#"{{"event": "price", "number": {number}}}"#);
+            if socket.send(text.into()).await.is_err() {
+                return;
+            }
+            // A pause after each message would be too long for this rate.
+            if number % 50 == 0 {
+                let due = Duration::from_secs(1) * number / PER_SECOND;
+                tokio::time::sleep(due.saturating_sub(start.elapsed())).await;
+            }
+        }
+    });
+    let mut harness = harness();
+    fill(&mut harness, "URL", &url);
+    click(&mut harness, "Connect");
+    wait_for(&mut harness, "Disconnect");
+    let start = Instant::now();
+    let mut frames = Vec::new();
+    while start.elapsed() < Duration::from_secs(4) {
+        let frame = Instant::now();
+        harness.step();
+        frames.push(frame.elapsed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    frames.sort();
+    let slow = frames[frames.len() * 99 / 100];
+    println!("frame median {:?}, 99% {slow:?}", frames[frames.len() / 2]);
+    harness.get_by_label_contains("older removed");
+    assert!(slow < Duration::from_millis(16), "{slow:?}");
+}
+
 fn import(harness: &mut TestHarness, name: &str, text: &str) {
     let path = harness.state().dir.path().join(name);
     std::fs::write(&path, text).unwrap();

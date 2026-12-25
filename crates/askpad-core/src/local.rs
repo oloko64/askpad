@@ -78,7 +78,7 @@ impl LocalStore {
             .prefix(".askpad-")
             .tempfile_in(dir)?;
         file.write_all(&serde_json::to_vec_pretty(value)?)?;
-        file.persist(path).map_err(|error| error.error)?;
+        crate::files::replace(file, &path)?;
         Ok(())
     }
 }
