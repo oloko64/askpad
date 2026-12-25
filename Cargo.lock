@@ -276,7 +276,7 @@ checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
 name = "askpad"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "askpad-core",
  "eframe",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "askpad-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "apple-native-keyring-store",
  "argon2",

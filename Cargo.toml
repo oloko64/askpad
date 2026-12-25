@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/askpad-core", "crates/askpad"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/oloko64/askpad"
 
 [workspace.dependencies]
-askpad-core = { path = "crates/askpad-core", version = "0.5.0" }
+askpad-core = { path = "crates/askpad-core", version = "0.6.0" }
 directories = "6"
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
