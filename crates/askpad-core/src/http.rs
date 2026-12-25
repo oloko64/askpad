@@ -43,6 +43,7 @@ use crate::{
     sent::FinalRequest,
     socket::Socket,
     stream::Stream,
+    updates::{self, Version},
 };
 
 /// Larger bodies are cut here and can be downloaded to a file instead.
@@ -101,6 +102,11 @@ pub enum Event {
     /// Tokens changed as a part of a send and must be saved. Can arrive after it was
     /// canceled.
     TokensChanged,
+    /// The end of [`Engine::check_for_updates`], with the version if there is a newer one.
+    UpdatesChecked {
+        id: SendId,
+        result: Result<Option<Version>, String>,
+    },
 }
 
 #[derive(Clone)]
@@ -388,6 +394,15 @@ impl Engine {
         })
     }
 
+    /// Asks for the newest release at [`updates::LATEST_RELEASE`], or at another address in tests.
+    pub fn check_for_updates(&mut self, address: &str) -> SendId {
+        let address = address.to_owned();
+        self.spawn(move |id, reporter| async move {
+            let result = updates::check(&address, updates::TIMEOUT).await;
+            reporter.send(Event::UpdatesChecked { id, result });
+        })
+    }
+
     /// Closes kept connections and forgets their certificates. Running requests go on.
     pub fn forget_clients(&mut self) {
         self.clients = Clients::default();
@@ -439,7 +454,8 @@ impl Engine {
                 Event::Finished { id, .. }
                 | Event::Streaming { id, .. }
                 | Event::Downloaded { id, .. }
-                | Event::TokenReceived { id, .. } => self.running.remove(id).is_some(),
+                | Event::TokenReceived { id, .. }
+                | Event::UpdatesChecked { id, .. } => self.running.remove(id).is_some(),
             };
             if is_wanted {
                 return Some(event);

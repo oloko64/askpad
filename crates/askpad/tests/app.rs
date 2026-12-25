@@ -38,6 +38,8 @@ struct State {
     dir: TempDir,
     /// Tests must not touch the key store of the person who runs them.
     keys: Arc<MemoryKeyStore>,
+    /// Tests must not ask GitHub. Nothing answers here, unless a test has a server.
+    releases: String,
 }
 
 type TestHarness = Harness<'static, State>;
@@ -65,13 +67,18 @@ fn harness_with_keys(dir: TempDir, keys: Arc<MemoryKeyStore>) -> TestHarness {
             move |ui, state: &mut State| {
                 state
                     .app
-                    .get_or_insert_with(|| App::new(ui.ctx(), local.clone()).unwrap())
+                    .get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), local.clone()).unwrap();
+                        app.look_for_updates_at(state.releases.clone());
+                        app
+                    })
                     .ui(ui);
             },
             State {
                 app: None,
                 dir,
                 keys,
+                releases: "http://127.0.0.1:9".into(),
             },
         );
     // Until the key store answered, nothing is shown, or a window that also has "Quit".
@@ -2355,6 +2362,91 @@ fn the_theme_and_the_size_are_kept() {
     let harness = restart(harness);
     assert!(!harness.ctx.global_style().visuals.dark_mode);
     assert!((harness.ctx.zoom_factor() - 1.25).abs() < 0.01);
+}
+
+/// Starts the app again with the server in the place of GitHub, and opens "About…".
+fn open_about(harness: &mut TestHarness, server: &MockServer) {
+    let state = harness.state_mut();
+    state.releases = server.uri();
+    state.app = None;
+    harness.step();
+    wait_for(harness, "Preferences");
+    harness.run();
+    click(harness, "Preferences");
+    click(harness, "About…");
+}
+
+fn release(tag: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "tag_name": tag }))
+}
+
+fn requests_to(runtime: &tokio::runtime::Runtime, server: &MockServer) -> usize {
+    let requests = runtime.block_on(server.received_requests());
+    requests.unwrap().len()
+}
+
+#[test]
+fn updates_are_looked_for_only_after_a_click() {
+    let (runtime, server) = server(release("v999.0.1"));
+    let mut harness = harness();
+    open_about(&mut harness, &server);
+    harness.get_by_label(&format!("Version {}", askpad_core::VERSION));
+    std::thread::sleep(Duration::from_millis(200));
+    harness.run();
+    assert_eq!(requests_to(&runtime, &server), 0);
+
+    click(&mut harness, "Check for updates");
+    wait_for(&mut harness, "Version 999.0.1 is available");
+    assert_eq!(requests_to(&runtime, &server), 1);
+    harness.get_by_label("Version 999.0.1 is available").click();
+    harness.step();
+    let commands = &harness.output().platform_output.commands;
+    let opened = commands.iter().find_map(|command| match command {
+        eframe::egui::OutputCommand::OpenUrl(open) => Some(open.url.as_str()),
+        _ => None,
+    });
+    let page = "https://github.com/oloko64/askpad/releases/tag/v999.0.1";
+    assert_eq!(opened, Some(page));
+}
+
+#[test]
+fn the_installed_version_can_be_the_newest() {
+    let (_runtime, server) = server(release(&format!("v{}", askpad_core::VERSION)));
+    let mut harness = harness();
+    open_about(&mut harness, &server);
+    click(&mut harness, "Check for updates");
+    wait_for(&mut harness, "askpad is up to date.");
+}
+
+#[test]
+fn a_failed_check_for_updates_can_be_repeated() {
+    let (runtime, server) = server(ResponseTemplate::new(429));
+    let mut harness = harness();
+    open_about(&mut harness, &server);
+    click(&mut harness, "Check for updates");
+    wait_for(&mut harness, "Try again later");
+    assert!(harness.query_by_label("askpad is up to date.").is_none());
+    click_when_shown(&mut harness, "Check for updates");
+    wait_for(&mut harness, "Try again later");
+    assert_eq!(requests_to(&runtime, &server), 2);
+}
+
+#[test]
+fn a_check_for_updates_ends_with_its_window() {
+    let slow = release("v999.0.1").set_delay(Duration::from_millis(300));
+    let (_runtime, server) = server(slow);
+    let mut harness = harness();
+    open_about(&mut harness, &server);
+    click(&mut harness, "Check for updates");
+    harness.get_by_label("Checking…");
+    let button = harness.get_by_label("Check for updates");
+    assert!(button.accesskit_node().is_disabled());
+    click(&mut harness, "Close");
+    std::thread::sleep(Duration::from_millis(500));
+    click(&mut harness, "Preferences");
+    click(&mut harness, "About…");
+    assert!(harness.query_by_label_contains("is available").is_none());
+    assert!(harness.query_by_label("Checking…").is_none());
 }
 
 /// What a new user does, only with the mouse and the keyboard.

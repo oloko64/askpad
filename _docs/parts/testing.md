@@ -21,7 +21,7 @@ cargo test --workspace --locked
 
 Five tests are ignored by default: four measure time and need `--release`, and one builds a Rust project.
 
-Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `harness_with_keys` (with a certain key store), `restart`, `open_protection`, `set_password`, `unlock`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`, `server_for_certificates`, `token_server` (gives tokens of OAuth 2), `redirecting_server` (leads to another server, or to none), `press_secondary` (the right mouse button), `point_in_body` (a row of the response), `copied` (the clipboard), `copy_with` (clicks and returns what was copied), `save_settings`, `files_with` (files that contain a text), `local_state` (what is kept outside of the files), `send_to` (sends to an address and waits for the answer), `open_shared_history`.
+Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `harness_with_keys` (with a certain key store), `restart`, `open_protection`, `set_password`, `unlock`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`, `server_for_certificates`, `token_server` (gives tokens of OAuth 2), `redirecting_server` (leads to another server, or to none), `press_secondary` (the right mouse button), `point_in_body` (a row of the response), `copied` (the clipboard), `copy_with` (clicks and returns what was copied), `save_settings`, `files_with` (files that contain a text), `local_state` (what is kept outside of the files), `send_to` (sends to an address and waits for the answer), `open_shared_history`, `open_about` (with a server in the place of GitHub).
 
 Things that cost time before:
 
@@ -33,6 +33,7 @@ Things that cost time before:
 - A test server that refuses a client must wait until the client closes the connection. Windows otherwise throws the reason away. See `accept` in `tests/certificates.rs`.
 - Tests that use Git must not depend on the settings of the person who runs them, such as signing. See `set_up_repository`.
 - Tests and trials never use `SystemKeyStore`, because that is the key store of the person who runs them. Use `MemoryKeyStore`. `fail` makes it missing or locked. `restart` keeps it, like a computer does.
+- Tests never ask GitHub for updates. `harness_with_keys` sets an address where nothing answers, and `State::releases` changes it.
 - An `App` with a `LocalStore` in a temporary folder still opens the real collections of the person who runs it, unless `collections_dir` is in its preferences. `harness_with_keys` sets it.
 - The app opens its data on a thread. `harness_with_keys` waits until it is there. On a slow computer, a window with "Quit" and "Please wait" is shown until then, so "Quit" alone does not mean that the app is ready.
 - The password function is slow without optimization. `Cargo.toml` therefore optimizes `argon2` and `blake2` in development.
