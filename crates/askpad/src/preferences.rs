@@ -89,7 +89,8 @@ impl Preferences {
     }
 }
 
-pub fn menu(ui: &mut Ui) {
+/// Returns whether the window for the password should open.
+pub fn menu(ui: &mut Ui) -> bool {
     let ctx = ui.ctx().clone();
     let old = Preferences::read(&ctx);
     let mut new = old;
@@ -103,6 +104,7 @@ pub fn menu(ui: &mut Ui) {
             ui.radio_value(&mut new.size, size, format!("{size}%"));
         }
     });
+    let password = ui.button("Password for secrets…").clicked();
     ui.menu_button("Shortcuts", |ui| {
         Grid::new("shortcuts").num_columns(2).show(ui, |ui| {
             let modifier = if cfg!(target_os = "macos") {
@@ -124,6 +126,7 @@ pub fn menu(ui: &mut Ui) {
     if new != old {
         new.apply(&ctx);
     }
+    password
 }
 
 #[cfg(test)]

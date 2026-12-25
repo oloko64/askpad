@@ -27,7 +27,8 @@ impl App {
             Some(node) => node.name().to_owned(),
             None => store.collection().name.clone(),
         };
-        let has_secrets = path.as_os_str().is_empty()
+        let has_secrets = !self.local.is_locked()
+            && path.as_os_str().is_empty()
             && (store.collection().variables.iter().any(|v| v.secret)
                 || store
                     .environments()
@@ -107,6 +108,9 @@ impl App {
             self.open_collection(path);
             return;
         }
+        if self.needs_password() {
+            return;
+        }
         match import::read_path(path) {
             Ok(converted) => self.add_import(converted),
             Err(error) => self.toasts.error(error),
@@ -164,7 +168,7 @@ impl App {
 
     fn create_from(&mut self, bundle: Bundle) -> Result<String, String> {
         let (store, state) = bundle
-            .create(&self.session.collections_dir)
+            .create(&self.basics.collections_dir)
             .map_err(|error| error.to_string())?;
         let root = store.root().to_owned();
         let name = store.collection().name.clone();

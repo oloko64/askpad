@@ -56,6 +56,10 @@ pub enum Modal {
         tab: u64,
         name: String,
     },
+    /// Tabs with changes would be lost, since drafts are locked.
+    QuitLocked {
+        changed: usize,
+    },
     /// The file was changed by another program since it was opened.
     Conflict {
         tab: u64,
@@ -102,7 +106,7 @@ impl Modal {
             Self::NewFolder { .. } => "New folder",
             Self::Rename { .. } => "Rename",
             Self::SaveAs { .. } => "Save request",
-            Self::CloseChanged { .. } => "Unsaved changes",
+            Self::CloseChanged { .. } | Self::QuitLocked { .. } => "Unsaved changes",
             Self::Conflict { .. } => "Changed on disk",
         }
     }
@@ -118,6 +122,7 @@ impl Modal {
             Self::Imported(_) => "OK",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::Conflict { .. } => "Keep mine",
+            Self::QuitLocked { .. } => "Quit without saving",
         }
     }
 
@@ -133,6 +138,7 @@ impl Modal {
             | Self::Imported(_)
             | Self::ImportCurl { .. }
             | Self::CloseChanged { .. }
+            | Self::QuitLocked { .. }
             | Self::Conflict { .. } => None,
         }
     }
@@ -162,6 +168,13 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         ui.add_space(6.0);
         if let Modal::CloseChanged { name, .. } = current {
             ui.label(format!("\"{name}\" has changes that are not saved."));
+        }
+        if let Modal::QuitLocked { changed } = current {
+            let requests = count(*changed, "open request");
+            ui.label(format!(
+                "{requests} with changes that are not saved. \
+                 Drafts cannot be kept while your secrets are locked."
+            ));
         }
         if let Modal::Conflict { name, .. } = current {
             ui.label(format!(
@@ -220,6 +233,7 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             let discard = match current {
                 Modal::CloseChanged { .. } => Some("Discard changes"),
                 Modal::Conflict { .. } => Some("Load from disk"),
+                Modal::QuitLocked { .. } => Some("Unlock secrets…"),
                 _ => None,
             };
             if let Some(label) = discard {
@@ -264,11 +278,12 @@ fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
     }
 }
 
+pub fn count(count: usize, name: &str) -> String {
+    let end = if count == 1 { "" } else { "s" };
+    format!("{count} {name}{end}")
+}
+
 fn import_summary(ui: &mut Ui, summary: &Summary) {
-    let count = |count: usize, name: &str| {
-        let end = if count == 1 { "" } else { "s" };
-        format!("{count} {name}{end}")
-    };
     let requests = count(summary.requests, "request");
     let environments = count(summary.environments, "environment");
     ui.label(format!(

@@ -10,7 +10,7 @@ use askpad_core::{
 use eframe::egui::{self, Button, ComboBox, DragValue, RichText, ScrollArea, TextStyle, Ui};
 
 use crate::{
-    fields::{code_field, remove_button, secret_field, table, text_field},
+    fields::{Secrets, code_field, remove_button, secret_field, table, text_field},
     tab::{Context, Tab},
     theme,
 };
@@ -251,10 +251,22 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
 
     match tab.section {
         Section::Params => scrolled(ui, "params", |ui| {
-            table(ui, "params", &mut tab.request.params, "Value", false);
+            table(
+                ui,
+                "params",
+                &mut tab.request.params,
+                "Value",
+                Secrets::None,
+            );
         }),
         Section::Headers => scrolled(ui, "headers", |ui| {
-            table(ui, "headers", &mut tab.request.headers, "Value", false);
+            table(
+                ui,
+                "headers",
+                &mut tab.request.headers,
+                "Value",
+                Secrets::None,
+            );
         }),
         Section::Auth => scrolled(ui, "auth", |ui| {
             auth_editor(ui, &mut tab.request.auth, true);
@@ -263,7 +275,13 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         Section::Body => action = body_editor(ui, tab),
         Section::Variables => scrolled(ui, "variables", |ui| {
             ui.weak("Only for this request. They win over the environment and the collection.");
-            table(ui, "variables", &mut tab.request.variables, "Value", false);
+            table(
+                ui,
+                "variables",
+                &mut tab.request.variables,
+                "Value",
+                Secrets::None,
+            );
         }),
         Section::Extract => scrolled(ui, "extract", |ui| {
             ui.weak("Puts parts of a successful response into variables, such as a token.");
@@ -569,7 +587,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 code_field(ui, "GraphQL query", query, "query { me { id } }", false).changed();
         }
         Body::Form { fields } => scrolled(ui, "form", |ui| {
-            table(ui, "form", fields, "Value", false);
+            table(ui, "form", fields, "Value", Secrets::None);
         }),
         Body::Multipart { parts } => scrolled(ui, "multipart", |ui| {
             action = multipart_editor(ui, parts);

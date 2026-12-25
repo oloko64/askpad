@@ -430,6 +430,15 @@ pub struct Parts<'a> {
     secret: Option<&'a mut bool>,
 }
 
+/// Whether the variables in a table can be secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Secrets {
+    None,
+    Editable,
+    /// Changing or removing one would lose its value.
+    Locked,
+}
+
 pub trait Row: Default {
     fn parts(&mut self) -> Parts<'_>;
 }
@@ -458,13 +467,7 @@ impl Row for Variable {
 
 /// A table of names and values. The empty row at the end becomes a real one as
 /// soon as something is typed into it.
-pub fn table<R: Row>(
-    ui: &mut Ui,
-    id: &str,
-    rows: &mut Vec<R>,
-    value_hint: &str,
-    with_secrets: bool,
-) {
+pub fn table<R: Row>(ui: &mut Ui, id: &str, rows: &mut Vec<R>, value_hint: &str, secrets: Secrets) {
     let mut removed = None;
     ui.push_id(id, |ui| {
         let count = rows.len();
@@ -478,7 +481,7 @@ pub fn table<R: Row>(
             };
             let (edited, remove) = ui
                 .push_id(index, |ui| {
-                    table_row(ui, row.parts(), is_blank, value_hint, with_secrets)
+                    table_row(ui, row.parts(), is_blank, value_hint, secrets)
                 })
                 .inner;
             if remove {
@@ -500,26 +503,35 @@ fn table_row(
     row: Parts,
     is_blank: bool,
     value_hint: &str,
-    with_secrets: bool,
+    secrets: Secrets,
 ) -> (bool, bool) {
     let mut edited = false;
     let mut remove = false;
     ui.horizontal(|ui| {
+        let is_secret = row.secret.as_ref().is_some_and(|secret| **secret);
+        if secrets == Secrets::Locked && is_secret {
+            ui.disable();
+        }
         ui.add_enabled_ui(!is_blank, |ui| {
             ui.checkbox(row.enabled, "").accessible_name("Use this row");
         });
-        let secret = row.secret.filter(|_| with_secrets);
+        let secret = row.secret.filter(|_| secrets != Secrets::None);
         let buttons = if secret.is_some() { 66.0 } else { 34.0 };
         let space = ui.available_width() - buttons;
         let name_width = (space * 0.38).floor();
         let value_width = space - name_width - 6.0;
+        let secret_hint = if secrets == Secrets::Locked {
+            "Locked"
+        } else {
+            "Value on this computer"
+        };
         ui.scope(|ui| {
             if !*row.enabled {
                 ui.set_opacity(0.5);
             }
             edited |= text_field(ui, row.name, "Name", name_width).changed();
             edited |= if secret.as_ref().is_some_and(|secret| **secret) {
-                secret_field(ui, row.value, "Value on this computer", value_width).changed()
+                secret_field(ui, row.value, secret_hint, value_width).changed()
             } else {
                 text_field(ui, row.value, value_hint, value_width).changed()
             };
@@ -529,9 +541,11 @@ fn table_row(
         }
         if let Some(secret) = secret {
             let icon = if *secret { "🔒" } else { "🔓" };
+            let button = Button::selectable(*secret, icon);
             if ui
-                .selectable_label(*secret, icon)
+                .add_enabled(secrets == Secrets::Editable, button)
                 .on_hover_text("Secret: the value stays on this computer")
+                .on_disabled_hover_text("Unlock your secrets first")
                 .clicked()
             {
                 *secret = !*secret;

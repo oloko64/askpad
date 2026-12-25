@@ -37,6 +37,8 @@ pub enum Problem {
     Missing(String),
     /// A secret that has no value on this computer.
     NoValue(String),
+    /// A secret whose value needs the password first.
+    Locked(String),
     /// The names in the order in which they refer to each other.
     Cycle(Vec<String>),
     TooLong,
@@ -51,6 +53,12 @@ impl fmt::Display for Problem {
         match self {
             Self::Missing(name) => write!(f, "{{{{{name}}}}} is not defined"),
             Self::NoValue(name) => write!(f, "The secret {{{{{name}}}}} has no value yet"),
+            Self::Locked(name) => {
+                write!(
+                    f,
+                    "The secret {{{{{name}}}}} is locked. Unlock your secrets first"
+                )
+            }
             Self::Cycle(names) => write!(f, "Variables refer to themselves: {}", names.join(" → ")),
             Self::TooLong => f.write_str("The variables expand to too much text"),
             Self::ImportedFile(path) => {
@@ -80,6 +88,8 @@ struct Value {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Scopes {
     layers: Vec<Layer>,
+    /// The values of secrets are not known until the password is entered.
+    pub is_locked: bool,
 }
 
 /// What is known about a name, for showing it to the user.
@@ -312,7 +322,12 @@ impl<'a> Resolver<'a> {
             return Some(Problem::Missing(name.to_owned()));
         };
         let Some(text) = &value.text else {
-            return Some(Problem::NoValue(name.to_owned()));
+            let name = name.to_owned();
+            return Some(if scopes.is_locked {
+                Problem::Locked(name)
+            } else {
+                Problem::NoValue(name)
+            });
         };
         open.push(name.to_owned());
         self.append(text, open, out);

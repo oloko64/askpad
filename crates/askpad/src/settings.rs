@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    fields::{self, remove_button, table},
+    fields::{self, Secrets, remove_button, table},
     request_panel::auth_editor,
     workspace::Entry,
 };
@@ -51,10 +51,11 @@ pub struct Settings {
     auth: Auth,
     environments: Vec<EnvironmentDraft>,
     removed: Vec<String>,
+    is_locked: bool,
 }
 
 impl Settings {
-    pub fn new(entry: &Entry) -> Option<Self> {
+    pub fn new(entry: &Entry, is_locked: bool) -> Option<Self> {
         let store = entry.store.as_ref().ok()?;
         let collection = store.collection();
         let (variables, captured) = entry.state.load(COLLECTION_SCOPE, &collection.variables);
@@ -81,6 +82,7 @@ impl Settings {
             auth: collection.auth.clone(),
             environments: environments.collect(),
             removed: Vec::new(),
+            is_locked,
         })
     }
 
@@ -108,6 +110,14 @@ impl Settings {
         self.page = Page::Environment(self.environments.len() - 1);
     }
 
+    fn secrets(&self) -> Secrets {
+        if self.is_locked {
+            Secrets::Locked
+        } else {
+            Secrets::Editable
+        }
+    }
+
     /// The variables that the fields on the open page can use.
     fn scopes(&self) -> Scopes {
         let with_captured = |variables: &[Variable], captured: &Values| {
@@ -116,6 +126,7 @@ impl Settings {
             state.apply("", variables)
         };
         let mut scopes = Scopes::default();
+        scopes.is_locked = self.is_locked;
         if let Page::Environment(index) = self.page
             && let Some(environment) = self.environments.get(index)
         {
@@ -261,12 +272,13 @@ fn collection_page(ui: &mut Ui, settings: &mut Settings) {
     scroll.show(ui, |ui| match settings.section {
         Section::Variables => {
             ui.weak("Used by every request, unless the environment or the request sets the name.");
-            table(ui, "variables", &mut settings.variables, "Value", true);
+            let secrets = settings.secrets();
+            table(ui, "variables", &mut settings.variables, "Value", secrets);
             captured_table(ui, &mut settings.captured);
         }
         Section::Headers => {
             ui.weak("Sent with every request. A header of the request with the same name wins.");
-            table(ui, "headers", &mut settings.headers, "Value", false);
+            table(ui, "headers", &mut settings.headers, "Value", Secrets::None);
         }
         Section::Auth => {
             ui.weak("Used by every request whose auth is \"From collection\".");
@@ -280,6 +292,7 @@ fn collection_page(ui: &mut Ui, settings: &mut Settings) {
 }
 
 fn environment_page(ui: &mut Ui, settings: &mut Settings, index: usize) {
+    let (secrets, is_locked) = (settings.secrets(), settings.is_locked);
     let Some(environment) = settings.environments.get_mut(index) else {
         settings.page = Page::Collection;
         return;
@@ -293,11 +306,20 @@ fn environment_page(ui: &mut Ui, settings: &mut Settings, index: usize) {
                 .margin(egui::Margin::symmetric(7, 5)),
         )
         .accessible_name("Environment name");
-        remove = ui.button("Delete environment").clicked();
+        remove = ui
+            .add_enabled(!is_locked, Button::new("Delete environment"))
+            .on_disabled_hover_text("Unlock your secrets first")
+            .clicked();
     });
     ui.add_space(4.0);
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        table(ui, "environment", &mut environment.variables, "Value", true);
+        table(
+            ui,
+            "environment",
+            &mut environment.variables,
+            "Value",
+            secrets,
+        );
         captured_table(ui, &mut environment.captured);
     });
     if remove {

@@ -15,6 +15,7 @@ pollster.workspace = true
 rfd.workspace = true
 serde.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true

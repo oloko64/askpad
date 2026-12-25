@@ -31,6 +31,7 @@ pub enum Action {
         root: PathBuf,
         path: PathBuf,
     },
+    Password,
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
@@ -79,6 +80,7 @@ pub fn ui(
     ui: &mut Ui,
     workspace: &mut Workspace,
     active: Option<(&Path, &Path)>,
+    is_locked: bool,
 ) -> Option<Action> {
     let mut action = None;
     ui.horizontal(|ui| {
@@ -92,11 +94,10 @@ pub fn ui(
                     action = Some(Action::OpenCollection);
                 }
                 ui.separator();
-                if ui.button("Import file…").clicked() {
+                if button_unless(ui, is_locked, "Import file…").clicked() {
                     action = Some(Action::Import);
                 }
-                if ui
-                    .button("Import folder…")
+                if button_unless(ui, is_locked, "Import folder…")
                     .on_hover_text("A collection of Bruno")
                     .clicked()
                 {
@@ -109,8 +110,11 @@ pub fn ui(
             .response
             .on_hover_text("Create, open or import")
             .accessible_name("Add");
-            ui.menu_button("⚙", preferences::menu)
-                .response
+            let menu = ui.menu_button("⚙", preferences::menu);
+            if menu.inner == Some(true) {
+                action = Some(Action::Password);
+            }
+            menu.response
                 .on_hover_text("Theme, size and shortcuts")
                 .accessible_name("Preferences");
         });
@@ -136,7 +140,7 @@ pub fn ui(
                 let active = active
                     .filter(|(root, _)| *root == entry.root)
                     .map(|(_, path)| path);
-                if let Some(chosen) = collection(ui, entry, active) {
+                if let Some(chosen) = collection(ui, entry, active, is_locked) {
                     action = Some(chosen);
                 }
                 ui.add_space(6.0);
@@ -145,7 +149,17 @@ pub fn ui(
     action
 }
 
-fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>) -> Option<Action> {
+fn button_unless(ui: &mut Ui, is_locked: bool, label: &str) -> Response {
+    ui.add_enabled(!is_locked, Button::new(label))
+        .on_disabled_hover_text("Unlock your secrets first")
+}
+
+fn collection(
+    ui: &mut Ui,
+    entry: &mut Entry,
+    active: Option<&Path>,
+    is_locked: bool,
+) -> Option<Action> {
     let mut action = None;
     let root = entry.root.clone();
     let name = entry.name();
@@ -183,10 +197,10 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>) -> Option<A
             if ui.button("Settings…").clicked() {
                 action = Some(Action::Settings(root.clone()));
             }
-            if ui.button("History…").clicked() {
+            if button_unless(ui, is_locked, "History…").clicked() {
                 action = Some(Action::History(root.clone()));
             }
-            if ui.button("Cookies…").clicked() {
+            if button_unless(ui, is_locked, "Cookies…").clicked() {
                 action = Some(Action::Cookies(root.clone()));
             }
             if ui.button("Export…").clicked() {
