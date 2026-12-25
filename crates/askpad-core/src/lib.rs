@@ -21,6 +21,7 @@ pub mod state;
 pub mod storage;
 pub mod url;
 pub mod variables;
+pub mod vault;
 
 /// Release version. The release workflow sets `ASKPAD_VERSION` from the git tag;
 /// other builds fall back to the version in `Cargo.toml`.
