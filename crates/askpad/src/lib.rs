@@ -5,6 +5,8 @@ mod dialogs;
 mod fields;
 mod history_window;
 mod modals;
+mod preferences;
+mod quick_open;
 mod request_panel;
 mod response_panel;
 mod settings;

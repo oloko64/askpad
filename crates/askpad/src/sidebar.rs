@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    theme,
+    preferences, theme,
     workspace::{Entry, Workspace},
 };
 
@@ -109,6 +109,10 @@ pub fn ui(
             .response
             .on_hover_text("Create, open or import")
             .accessible_name("Add");
+            ui.menu_button("⚙", preferences::menu)
+                .response
+                .on_hover_text("Theme, size and shortcuts")
+                .accessible_name("Preferences");
         });
     });
     ui.add_space(2.0);

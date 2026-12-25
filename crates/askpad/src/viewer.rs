@@ -15,9 +15,12 @@ use eframe::egui::{
     text::{CCursor, LayoutJob},
 };
 
+use crate::theme;
+
 const BAR_SIZE: f32 = 10.0;
 const MIN_HANDLE: f32 = 24.0;
 const GUTTER_PADDING: f32 = 10.0;
+const MAX_MATCHES: usize = 10_000;
 
 pub struct Viewer {
     document: Arc<Document>,
@@ -26,6 +29,11 @@ pub struct Viewer {
     left: f32,
     /// Byte offsets where the selection started and where it ends.
     selection: Option<(usize, usize)>,
+    needle: String,
+    matches: Vec<Range<usize>>,
+    current: usize,
+    /// Moves the current match into view when the size is known.
+    reveal: bool,
 }
 
 impl Viewer {
@@ -35,6 +43,61 @@ impl Viewer {
             top: 0.0,
             left: 0.0,
             selection: None,
+            needle: String::new(),
+            matches: Vec::new(),
+            current: 0,
+            reveal: false,
+        }
+    }
+
+    /// Marks a text and shows the first place after the top of the view.
+    pub fn find(&mut self, needle: &str) {
+        if self.needle == needle {
+            return;
+        }
+        needle.clone_into(&mut self.needle);
+        self.matches = self.document.find(needle, MAX_MATCHES);
+        let top = (self.top as usize).min(self.document.row_count().saturating_sub(1));
+        let top = self.document.row_range(top).start;
+        let next = self.matches.partition_point(|found| found.start < top);
+        self.current = if next < self.matches.len() { next } else { 0 };
+        self.reveal = !self.matches.is_empty();
+    }
+
+    /// Goes to another match, and from the last one to the first.
+    pub fn step(&mut self, forward: bool) {
+        let count = self.matches.len();
+        if count > 0 {
+            let step = if forward { 1 } else { count - 1 };
+            self.current = (self.current + step) % count;
+            self.reveal = true;
+        }
+    }
+
+    /// Such as "2 of 7".
+    pub fn position(&self) -> String {
+        match self.matches.len() {
+            0 => "Not found".into(),
+            MAX_MATCHES => format!("{} of {MAX_MATCHES}+", self.current + 1),
+            count => format!("{} of {count}", self.current + 1),
+        }
+    }
+
+    fn reveal_match(&mut self, visible_rows: f64, char_width: f32, width: f32) {
+        self.reveal = false;
+        let Some(found) = self.matches.get(self.current) else {
+            return;
+        };
+        let row = self.document.row_at(found.start);
+        let is_visible = (self.top..self.top + visible_rows - 1.0).contains(&(row as f64));
+        if !is_visible {
+            self.top = row as f64 - visible_rows / 3.0;
+        }
+        let start = found.start - self.document.row_range(row).start;
+        let before = self.document.row_text(row)[..start].chars().count();
+        let x = before as f32 * char_width;
+        if x < self.left || x > self.left + width * 0.8 {
+            self.left = x - width / 3.0;
         }
     }
 
@@ -89,6 +152,9 @@ impl Viewer {
             self.handle_keys(ui, id, visible_rows);
         }
 
+        if self.reveal {
+            self.reveal_match(visible_rows, char_width, text_rect.width());
+        }
         let max_top = (self.document.row_count() as f64 - visible_rows + 1.0).max(0.0);
         let content_width = (self.document.widest_row() + 2) as f32 * char_width;
         let max_left = (content_width - text_rect.width()).max(0.0);
@@ -142,8 +208,22 @@ impl Viewer {
             .with_clip_rect(Rect::from_min_max(rect.min, text_rect.max));
         for (row, galley) in rows {
             let y = y_of(row);
+            let origin = Pos2::new(x, y);
+            let row_range = self.document.row_range(row);
+            let from = self
+                .matches
+                .partition_point(|found| found.end <= row_range.start);
+            for (index, found) in self.matches.iter().enumerate().skip(from) {
+                if found.start >= row_range.end {
+                    break;
+                }
+                let strength = if index == self.current { 0.6 } else { 0.25 };
+                let color = theme::warning(ui.visuals().dark_mode).gamma_multiply(strength);
+                self.paint_range(&text_painter, row, &galley, found, origin, color);
+            }
             if let Some(selected) = &selected {
-                self.paint_selection(&text_painter, row, &galley, selected, Pos2::new(x, y), ui);
+                let color = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
+                self.paint_range(&text_painter, row, &galley, selected, origin, color);
             }
             text_painter.galley(Pos2::new(x, y), galley, ui.visuals().text_color());
             if let Some(line) = self.document.line_number(row) {
@@ -206,14 +286,14 @@ impl Viewer {
         }
     }
 
-    fn paint_selection(
+    fn paint_range(
         &self,
         painter: &egui::Painter,
         row: usize,
         galley: &Galley,
         selected: &Range<usize>,
         origin: Pos2,
-        ui: &Ui,
+        color: Color32,
     ) {
         let range = self.document.row_range(row);
         if selected.start > range.end || selected.end < range.start {
@@ -236,7 +316,7 @@ impl Viewer {
                 origin + Vec2::new(right, galley.size().y),
             ),
             CornerRadius::ZERO,
-            ui.visuals().selection.bg_fill.gamma_multiply(0.6),
+            color,
         );
     }
 

@@ -4,9 +4,12 @@ use std::time::Duration;
 
 use askpad_core::{
     http::{MAX_BODY_BYTES, Response},
+    model::{Body, Request},
     variables::Source,
 };
-use eframe::egui::{self, Align, Label, Layout, RichText, ScrollArea, Sense, TextStyle, Ui};
+use eframe::egui::{
+    self, Align, Key, Label, Layout, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui,
+};
 
 use crate::{
     socket_panel,
@@ -30,25 +33,55 @@ pub struct Shown {
     viewers: Option<(Viewer, Viewer)>,
     /// What happened to the variables that are taken from the response.
     pub captured: Vec<(String, Result<Source, String>)>,
+    /// Servers report the errors of GraphQL with the status 200.
+    graphql_errors: usize,
+    /// The text that is searched, while the search bar is open.
+    search: Option<String>,
+    focus_search: bool,
     /// When it arrived, for a response from the history.
     pub from_history: Option<String>,
 }
 
 impl Shown {
-    pub fn new(response: Response) -> Self {
+    pub fn new(response: Response, request: Option<&Request>) -> Self {
         let viewers = response.body.text.as_ref().map(|text| {
             (
                 Viewer::new(text.pretty.clone()),
                 Viewer::new(text.raw.clone()),
             )
         });
+        let is_graphql = request.is_some_and(|r| matches!(r.body, Body::GraphQl { .. }));
+        let graphql_errors = if is_graphql {
+            response.graphql_errors()
+        } else {
+            0
+        };
         Self {
             response,
             section: Section::Body,
             raw: false,
             viewers,
             captured: Vec::new(),
+            graphql_errors,
+            search: None,
+            focus_search: false,
             from_history: None,
+        }
+    }
+}
+
+impl Shown {
+    pub fn open_search(&mut self) {
+        self.section = Section::Body;
+        self.search.get_or_insert_default();
+        self.focus_search = true;
+    }
+
+    fn close_search(&mut self) {
+        self.search = None;
+        if let Some((pretty, raw)) = &mut self.viewers {
+            pretty.find("");
+            raw.find("");
         }
     }
 }
@@ -128,6 +161,11 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
                 .strong()
                 .color(theme::status_color(response.status, dark)),
         );
+        if shown.graphql_errors > 0 {
+            let count = shown.graphql_errors;
+            let end = if count == 1 { "" } else { "s" };
+            ui.colored_label(theme::error(dark), format!("{count} GraphQL error{end}"));
+        }
         ui.weak(duration(response.total)).on_hover_text(format!(
             "Headers after {}, {}",
             duration(response.first_byte),
@@ -190,6 +228,7 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
             }
         });
     }
+    let mut close_search = false;
     match shown.section {
         Section::Headers => headers(ui, response),
         Section::Body => {
@@ -219,6 +258,10 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
                 }),
                 Some((pretty, raw)) => {
                     let viewer = if shown.raw { raw } else { pretty };
+                    if let Some(text) = &mut shown.search {
+                        let focus = std::mem::take(&mut shown.focus_search);
+                        close_search = !search_bar(ui, text, viewer, focus);
+                    }
                     egui::Frame::new()
                         .fill(ui.visuals().extreme_bg_color)
                         .corner_radius(4)
@@ -232,7 +275,56 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
             }
         }
     }
+    if close_search {
+        shown.close_search();
+    }
     action
+}
+
+/// Returns whether the bar stays open.
+fn search_bar(ui: &mut Ui, text: &mut String, viewer: &mut Viewer, focus: bool) -> bool {
+    let mut is_open = true;
+    ui.horizontal(|ui| {
+        let field = ui.add(
+            TextEdit::singleline(text)
+                .hint_text("Find")
+                .desired_width(200.0)
+                .return_key(None),
+        );
+        let field = field.accessible_name("Find in the response");
+        if focus {
+            field.request_focus();
+        }
+        viewer.find(text);
+        let (enter, shift, escape) = ui.input(|input| {
+            (
+                input.key_pressed(Key::Enter),
+                input.modifiers.shift,
+                input.key_pressed(Key::Escape),
+            )
+        });
+        let has_focus = field.has_focus();
+        if has_focus && enter {
+            viewer.step(!shift);
+        }
+        let button = |ui: &mut Ui, text: &str, name: &str| {
+            let button = ui.button(text).on_hover_text(name);
+            button.accessible_name(name).clicked()
+        };
+        if button(ui, "⏶", "Previous") {
+            viewer.step(false);
+        }
+        if button(ui, "⏷", "Next") {
+            viewer.step(true);
+        }
+        if !text.is_empty() {
+            ui.weak(viewer.position());
+        }
+        if button(ui, "✖", "Close search") || escape && (has_focus || field.lost_focus()) {
+            is_open = false;
+        }
+    });
+    is_open
 }
 
 fn headers(ui: &mut Ui, response: &Response) {

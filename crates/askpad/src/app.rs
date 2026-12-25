@@ -34,6 +34,8 @@ use crate::{
     fields,
     history_window::{self, HistoryWindow},
     modals::{self, ExportOptions, Modal, Outcome},
+    preferences::Preferences,
+    quick_open::{self, QuickOpen},
     request_panel, response_panel,
     response_panel::Shown,
     settings::{self, Settings},
@@ -64,6 +66,7 @@ struct Session {
     /// Used the last time for showing code.
     language: Language,
     keep_history: bool,
+    preferences: Preferences,
 }
 
 impl Default for Session {
@@ -75,6 +78,7 @@ impl Default for Session {
             active: 0,
             language: Language::default(),
             keep_history: true,
+            preferences: Preferences::default(),
         }
     }
 }
@@ -108,6 +112,8 @@ pub struct App {
     engine: Engine,
     local: LocalStore,
     session: Session,
+    /// The session as it is on disk.
+    saved_session: Session,
     dialogs: Dialogs<Purpose>,
     toasts: Toasts,
     modal: Option<Modal>,
@@ -115,6 +121,7 @@ pub struct App {
     code: Option<CodeWindow>,
     cookies: Option<CookieWindow>,
     history: Option<HistoryWindow>,
+    quick_open: Option<QuickOpen>,
     workspace: Workspace,
     /// Never empty.
     tabs: Vec<Tab>,
@@ -128,6 +135,7 @@ impl App {
         theme::install(ctx);
         let wake = ctx.clone();
         let session: Session = local.load(SESSION_FILE).unwrap_or_default();
+        session.preferences.apply(ctx);
         let roots = session.collections.iter().cloned();
         let entries: Vec<_> = roots.map(|root| Entry::load(root, &local)).collect();
         let workspace = Workspace { entries };
@@ -153,8 +161,10 @@ impl App {
             code: None,
             cookies: None,
             history: None,
+            quick_open: None,
             workspace,
             active: session.active.min(tabs.len() - 1),
+            saved_session: session.clone(),
             session,
             tabs,
             next_tab: next_tab + 1,
@@ -237,6 +247,16 @@ impl App {
                 self.history_action(&action);
             }
         }
+        self.session.preferences = Preferences::read(ui.ctx());
+        if let Some(window) = &mut self.quick_open
+            && let Some(outcome) = window.show(ui.ctx())
+        {
+            self.quick_open = None;
+            if let quick_open::Outcome::Open(root, path) = outcome {
+                self.workspace.reveal(&root, &path);
+                self.open(root, path);
+            }
+        }
         if let Some(outcome) = modals::show(ui.ctx(), &mut self.modal, &self.workspace) {
             self.answered(ui, outcome);
         }
@@ -251,6 +271,7 @@ impl App {
             || self.code.is_some()
             || self.cookies.is_some()
             || self.history.is_some()
+            || self.quick_open.is_some()
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
@@ -267,11 +288,26 @@ impl App {
         if pressed(Key::S) {
             self.save(self.tab().id, false);
         }
-        if pressed(Key::T) {
+        if pressed(Key::T) || pressed(Key::N) {
             self.new_tab();
         }
         if pressed(Key::W) {
             self.ask_to_close(self.tab().id);
+        }
+        if pressed(Key::K) {
+            self.quick_open = Some(QuickOpen::new(&self.workspace));
+        }
+        if pressed(Key::F)
+            && let ResponseState::Done(shown) = &mut self.tabs[self.active].response
+        {
+            shown.open_search();
+        }
+        let step_tab = |modifiers| ui.input_mut(|input| input.consume_key(modifiers, Key::Tab));
+        let count = self.tabs.len();
+        if step_tab(Modifiers::CTRL | Modifiers::SHIFT) {
+            self.active = (self.active + count - 1) % count;
+        } else if step_tab(Modifiers::CTRL) {
+            self.active = (self.active + 1) % count;
         }
     }
 
@@ -533,7 +569,7 @@ impl App {
                         // The messages of a connection are not kept.
                         Ok(_) if request.is_websocket() => ResponseState::Empty,
                         Ok(response) => {
-                            let mut shown = Shown::new(response);
+                            let mut shown = Shown::new(response, Some(&request));
                             shown.from_history = time;
                             ResponseState::Done(Box::new(shown))
                         }
@@ -1043,6 +1079,7 @@ impl App {
             collections: entries.map(|entry| entry.root.clone()).collect(),
             collections_dir: self.session.collections_dir.clone(),
             language: self.session.language,
+            preferences: self.session.preferences,
             keep_history: self.session.keep_history,
             active: self.tabs[..self.active].iter().filter(is_used).count(),
             tabs: self
@@ -1052,10 +1089,11 @@ impl App {
                 .map(Tab::to_saved)
                 .collect(),
         };
-        if session == self.session {
+        if session == self.saved_session {
             return;
         }
         // Remembered even if this fails, so that the message does not repeat all the time.
+        self.saved_session = session.clone();
         self.session = session;
         if let Err(error) = self.local.save(SESSION_FILE, &self.session) {
             self.toasts
@@ -1156,7 +1194,8 @@ impl App {
                         self.tabs[index].response = match result {
                             Ok(response) => {
                                 let captured = self.capture(index, &response);
-                                let mut shown = Shown::new(*response);
+                                let sent = self.tabs[index].sent.as_ref();
+                                let mut shown = Shown::new(*response, sent);
                                 shown.captured = captured;
                                 ResponseState::Done(Box::new(shown))
                             }

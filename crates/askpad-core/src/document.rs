@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use regex::RegexBuilder;
+
 use crate::json;
 
 /// Longer lines are split into several rows, because laying out one row takes
@@ -95,6 +97,21 @@ impl Document {
     }
 
     /// Number of rows. Always at least one.
+    /// The places of a text, without regard to upper and lower case. Stops at the
+    /// limit.
+    pub fn find(&self, needle: &str, limit: usize) -> Vec<Range<usize>> {
+        let pattern = RegexBuilder::new(&regex::escape(needle))
+            .case_insensitive(true)
+            .build();
+        match pattern {
+            Ok(pattern) if !needle.is_empty() => {
+                let matches = pattern.find_iter(&self.text).take(limit);
+                matches.map(|found| found.range()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn row_count(&self) -> usize {
         self.rows.len()
     }
@@ -148,6 +165,20 @@ fn split_at_char(text: &str, max: usize) -> (&str, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_text_in_any_case() {
+        let document = Document::new("Äpfel a.b\nAXB äpfel".into(), Syntax::Plain);
+        let find = |needle: &str| -> Vec<_> {
+            let found = document.find(needle, 10);
+            found.into_iter().map(|r| &document.text()[r]).collect()
+        };
+        assert_eq!(find("äPFEL"), ["Äpfel", "äpfel"]);
+        assert_eq!(find("a.b"), ["a.b"]);
+        assert_eq!(find("b\na"), ["b\nA"]);
+        assert!(find("").is_empty() && find("(").is_empty());
+        assert_eq!(document.find("a", 1).len(), 1);
+    }
 
     #[test]
     fn splits_lines_and_drops_carriage_returns() {

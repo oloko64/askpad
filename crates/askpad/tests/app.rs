@@ -747,3 +747,74 @@ fn an_import_is_summarized_and_its_files_are_confirmed() {
     choose(&mut harness, "Shared", "Export…");
     harness.get_by_label("Choose file…");
 }
+
+fn shortcut(harness: &mut TestHarness, key: Key) {
+    harness.key_press_modifiers(Modifiers::COMMAND, key);
+    harness.run();
+}
+
+#[test]
+fn the_response_can_be_searched() {
+    let body = r#"{"a": "Needle", "b": ["needle", 1], "errors": [{}]}"#;
+    let (_runtime, server) =
+        server(ResponseTemplate::new(200).set_body_raw(body, "application/json"));
+    let mut harness = harness();
+    let request = request(&mut harness);
+    request.url = server.uri();
+    request.body = Body::GraphQl {
+        query: "{a}".into(),
+        variables: String::new(),
+    };
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "1 GraphQL error");
+    shortcut(&mut harness, Key::F);
+    harness.event(Event::Text("needle".into()));
+    harness.run();
+    harness.get_by_label("1 of 2");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("2 of 2");
+    click(&mut harness, "Next");
+    harness.get_by_label("1 of 2");
+    harness.get_by_label("Find in the response").focus();
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Find in the response").is_none());
+}
+
+#[test]
+fn a_request_is_found_by_its_name() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Shop");
+    for name in ["List orders", "Create order", "Ping"] {
+        create_request(&mut harness, "Shop", name);
+    }
+    shortcut(&mut harness, Key::N);
+    shortcut(&mut harness, Key::K);
+    harness.event(Event::Text("shop ORDER".into()));
+    harness.run();
+    assert!(harness.query_all_by_label("List orders").count() > 1);
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("Find a request").is_none());
+    assert_eq!(request(&mut harness).name, "Create order");
+}
+
+#[test]
+fn the_theme_and_the_size_are_kept() {
+    let mut harness = harness();
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Theme");
+    click(&mut harness, "Light");
+    harness.key_press(Key::Escape);
+    harness.run();
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Size");
+    click(&mut harness, "125%");
+    let harness = restart(harness);
+    assert!(!harness.ctx.global_style().visuals.dark_mode);
+    assert!((harness.ctx.zoom_factor() - 1.25).abs() < 0.01);
+}

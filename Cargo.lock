@@ -251,6 +251,7 @@ dependencies = [
  "mime_guess",
  "percent-encoding",
  "rcgen",
+ "regex",
  "reqwest",
  "reqwest-websocket",
  "serde",

@@ -70,6 +70,18 @@ pub struct Response {
 }
 
 impl Response {
+    /// The number of errors in a reply of a GraphQL server, which reports them with
+    /// the status 200.
+    pub fn graphql_errors(&self) -> usize {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            errors: Option<Vec<serde::de::IgnoredAny>>,
+        }
+        let reply = serde_json::from_slice::<Reply>(&self.body.bytes);
+        let errors = reply.ok().and_then(|reply| reply.errors);
+        errors.map_or(0, |errors| errors.len())
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
