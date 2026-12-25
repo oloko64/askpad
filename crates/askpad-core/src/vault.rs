@@ -23,7 +23,7 @@ const KEY_BYTES: usize = 32;
 /// What the encrypted key is bound to.
 const KEY_NAME: &str = "vault key";
 
-const MEMORY_KIB: u32 = 64 * 1024;
+const MEMORY_KIB: u32 = if cfg!(test) { 64 } else { 64 * 1024 };
 const PASSES: u32 = 3;
 /// A changed file must not make the app use all memory or never finish.
 const MAX_MEMORY_KIB: u32 = 1024 * 1024;
