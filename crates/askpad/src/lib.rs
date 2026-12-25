@@ -1,4 +1,5 @@
 pub mod app;
+mod certificate_panel;
 mod code_window;
 mod cookie_window;
 mod deleted_window;

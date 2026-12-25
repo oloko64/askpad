@@ -15,6 +15,8 @@
 
 **Sending.** `Tab::send` → `resolve` (settings of the collection, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
 
+**Client certificates.** `Tab::prepare` adds the ones that the request can use. See [certificates.md](certificates.md).
+
 **Variables.** The request wins over the environment, the environment over the collection, and the collection over the built-in variables. `Resolver` replaces names and collects problems. New variables start as secret, unless the secrets are locked (`Secrets::Editable` in [fields.rs](../../crates/askpad/src/fields.rs)). Rows with the same name keep separate secrets (`secret_keys` in [state.rs](../../crates/askpad-core/src/state.rs)).
 
 **Hidden values.** `Resolver::preview` puts `HIDDEN` in the place of secrets, and `with_dots` makes that readable. Use it for everything that is only shown. Lists use `reveal_button` and `DOTS` from [fields.rs](../../crates/askpad/src/fields.rs), and `is_secret_header` decides which headers of a response are hidden.

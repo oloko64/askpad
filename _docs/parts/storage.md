@@ -43,6 +43,7 @@ In the user data folder (`LocalStore::for_user`), never shared:
 | `session.json` | Open tabs and drafts (`Session`) | Encrypted |
 | `collections/<id>.json` | Secrets, captured values, selected environment | Encrypted |
 | `cookies/<id>.json` | Cookies | Encrypted |
+| `certificates/<id>.json` | Client certificates with their keys | Encrypted |
 | `history/<id>/` | Sent requests and their responses | Encrypted |
 | `trash/` | Deleted requests, folders and environments (`Packed`) | Encrypted |
 

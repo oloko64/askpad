@@ -497,7 +497,7 @@ impl PasswordWindow {
         });
         for item in [
             "the values of secrets and values from responses",
-            "cookies, the history and deleted items",
+            "cookies, client certificates, the history and deleted items",
             "open tabs and changes that are not saved in a collection",
         ] {
             ui.label(format!("• {item}"));

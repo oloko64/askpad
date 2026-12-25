@@ -28,6 +28,7 @@
 |---|---|
 | **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth |
 | **Variables** | `{{name}}` in the address, parameters, headers, auth and body, with environments |
+| **Certificates** | Client certificates (mutual TLS) per host, from PEM, PFX and P12 files |
 | **Flow** | Values from a response can go into a variable, for example a token after a login |
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
 | **Import and export** | Postman, Insomnia, Bruno and curl in, Postman out |
@@ -91,13 +92,27 @@ Email addresses, phone numbers, URLs and IP addresses are reserved for examples,
 
 ## Secrets and the password
 
-Secrets, cookies, the history and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
+Secrets, client certificates, cookies, the history, deleted items and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
 
 For more protection, set a password under "⚙", "Protection of secrets…". Your secrets then need both the key store and the password, and askpad asks for it at the start. You can also continue without it: your collections work, but their secrets stay locked. You can remove the password at any time, and your secrets stay encrypted.
 
 Some Linux systems have no key store. There, askpad needs a password.
 
 **Your secrets open only on this computer.** Another computer cannot open them, and neither can this one after its system was installed again, not even with the password. To move them, export your collections with their secrets. Nobody can recover a forgotten password or a lost key. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) has the details.
+
+Deleted requests, folders and environments can be restored under "⚙", "Deleted items…", but without the values of their secrets.
+
+## Client certificates
+
+Some servers only accept clients that show a certificate (mutual TLS). Add yours in the settings of the collection, under "Certificates":
+
+1. Enter the host, such as `api.example.com`, `api.example.com:8443` or `*.example.com`. Variables work too, but a fixed host is safer in a collection that you share, because others can change a variable.
+2. Choose the certificate: PEM or DER with its key, or one PFX or P12 file. Enter the passphrase if the file has one.
+3. If two environments use the same host, limit each certificate to its environment.
+
+askpad keeps its own encrypted copy, so you can delete the files after saving. Certificates are never part of the collection or an export: everybody adds their own. After a renewal, click "Replace…".
+
+If the server uses a private authority, install that authority in your system, or turn off "Check certificates" for the request.
 
 ## Share collections with Git
 

@@ -36,7 +36,9 @@ insta = "1"
 jiff = "0.2"
 keyring-core = "1.1"
 mime_guess = "2"
+p12-keystore = "0.4.3"
 percent-encoding = "2"
+pkcs8 = { version = "0.11", features = ["3des", "encryption", "sha1-insecure", "std"] }
 pollster = "0.4"
 rcgen = "0.14"
 reqwest = { version = "0.13.5", default-features = false, features = [
@@ -49,6 +51,7 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "system-proxy",
 ] }
 reqwest-websocket = "0.6"
+rustls-pki-types = "1"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 cookie_store = "0.22"
 secret-service = { version = "5", default-features = false }
@@ -73,6 +76,7 @@ url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 wiremock = "0.6"
 windows-native-keyring-store = { version = "1", default-features = false }
+x509-parser = "0.18"
 winresource = { version = "0.1.34", default-features = false }
 zbus = { version = "5", default-features = false }
 # Version 2 needs another version of zbus than the window library.

@@ -8,6 +8,7 @@ use std::{
 };
 
 use askpad_core::{
+    certificates::{self, Certificate},
     cookies::Jar,
     local::LocalStore,
     model::Request,
@@ -22,6 +23,8 @@ pub struct Entry {
     pub store: Result<Store, Error>,
     pub state: State,
     pub cookies: Arc<Jar>,
+    /// Empty while they are locked.
+    pub certificates: Arc<Vec<Certificate>>,
     pub is_open: bool,
     /// Folders whose content is visible.
     pub open_folders: HashSet<PathBuf>,
@@ -44,6 +47,7 @@ impl Entry {
             store: Store::load(&root),
             state: State::default(),
             cookies: Arc::default(),
+            certificates: Arc::default(),
             root,
             is_open: true,
             open_folders: HashSet::new(),
@@ -58,6 +62,7 @@ impl Entry {
         self.state = local
             .load(&state::file_name(store.id()))
             .unwrap_or_default();
+        self.certificates = Arc::new(certificates::load(local, store.id()));
         let cookies = local.load(&cookie_file(store.id()));
         self.cookies = Arc::new(cookies.map_or_else(Jar::default, |saved| Jar::load(&saved)));
     }

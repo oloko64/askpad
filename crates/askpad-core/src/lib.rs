@@ -3,6 +3,7 @@
 pub mod built_ins;
 pub mod bundle;
 pub mod capture;
+pub mod certificates;
 pub mod codegen;
 pub mod cookies;
 pub mod decode;

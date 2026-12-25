@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use askpad_core::{
-    http::{MAX_BODY_BYTES, Response},
+    http::{MAX_BODY_BYTES, NEEDS_CERTIFICATE, REFUSES_CERTIFICATE, Response},
     model::{Body, Request},
     sync::leaks::is_secret_header,
     variables::Source,
@@ -13,7 +13,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    fields::{DOTS, reveal_button},
+    fields::{self, DOTS, reveal_button},
     socket_panel,
     tab::{ResponseState, Tab},
     theme,
@@ -95,6 +95,27 @@ pub enum Action {
     SendAnyway,
 }
 
+/// Shows why there is no response, and what can help.
+pub fn failure(ui: &mut Ui, error: &str) {
+    let color = theme::error(ui.visuals().dark_mode);
+    let is_locked = fields::scopes(ui.ctx()).is_locked;
+    message(ui, |ui| {
+        ui.add(Label::new(RichText::new(error).color(color)).wrap());
+        // Older servers do not say more when the certificate is missing.
+        let is_unclear = error.contains("HandshakeFailure");
+        if is_unclear {
+            ui.weak("The server may require a client certificate.");
+        }
+        if is_unclear || error.contains(NEEDS_CERTIFICATE) || error.contains(REFUSES_CERTIFICATE) {
+            ui.weak(if is_locked {
+                "Unlock your secrets first, so askpad can use your certificates."
+            } else {
+                "Certificates belong to a collection. Add or check yours in its settings."
+            });
+        }
+    });
+}
+
 pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     match &mut tab.response {
         ResponseState::Empty => {
@@ -113,10 +134,7 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             None
         }
         ResponseState::Failed(error) => {
-            let color = theme::error(ui.visuals().dark_mode);
-            message(ui, |ui| {
-                ui.add(Label::new(RichText::new(error.as_str()).color(color)).wrap());
-            });
+            failure(ui, error);
             None
         }
         ResponseState::Blocked(problems) => {

@@ -26,7 +26,7 @@ pub fn set_scopes(ctx: &Context, scopes: Arc<Scopes>) {
     ctx.data_mut(|data| data.insert_temp(Id::unique("scopes"), scopes));
 }
 
-fn scopes(ctx: &Context) -> Arc<Scopes> {
+pub fn scopes(ctx: &Context) -> Arc<Scopes> {
     ctx.data(|data| data.get_temp(Id::unique("scopes")))
         .unwrap_or_default()
 }
@@ -456,6 +456,7 @@ fn highlight(ui: &Ui, text: &str, coloring: Coloring, scopes: &Scopes) -> Layout
 pub fn remove_button(ui: &mut Ui, label: &str) -> bool {
     ui.add(Button::new(RichText::new("✕").weak()).frame(false))
         .on_hover_text(label)
+        .accessible_name(label)
         .clicked()
 }
 

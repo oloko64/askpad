@@ -10,6 +10,7 @@ use std::{
 use askpad_core::{
     bundle::files_of,
     capture,
+    certificates::{self, Candidates},
     codegen::Language,
     history::History,
     http::{self, Engine},
@@ -31,6 +32,7 @@ use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    certificate_panel::FileKind,
     code_window::{self, CodeWindow},
     cookie_window::{self, CookieWindow},
     deleted_window::DeletedWindow,
@@ -127,6 +129,7 @@ enum Purpose {
     },
     OpenCollection,
     CollectionsFolder,
+    Certificate(FileKind),
     Import,
     Export {
         root: PathBuf,
@@ -281,6 +284,11 @@ impl App {
 
         if settings::show(ui.ctx(), &mut self.settings) {
             self.save_settings();
+        }
+        if let Some(settings) = &mut self.settings
+            && let Some(kind) = settings.certificates.take_choice()
+        {
+            self.dialogs.pick_file(ui.ctx(), Purpose::Certificate(kind));
         }
 
         if let Some(window) = &mut self.code {
@@ -542,7 +550,16 @@ impl App {
             let files = files_of(&tab.request).into_iter();
             state.unconfirmed_files = files.map(str::to_owned).collect();
         }
+        let certificates = entry
+            .filter(|entry| !entry.certificates.is_empty())
+            .map(|entry| {
+                // A request from others must not choose who gets a certificate.
+                let scopes = entry.state.scopes(&Request::default(), store);
+                let environment = entry.state.environment.as_deref();
+                Candidates::new(&entry.certificates, environment, &scopes)
+            });
         tab::Context {
+            certificates: certificates.unwrap_or_default(),
             collection: store.map(|store| store.collection().clone()),
             scopes: Arc::new(scopes),
             cookies: entry.map(|entry| Arc::clone(&entry.cookies)),
@@ -709,6 +726,18 @@ impl App {
             return;
         };
         let Ok(store) = &mut entry.store else { return };
+        if let Some(rows) = settings.certificates.rows()
+            && rows != entry.certificates.as_slice()
+        {
+            if let Err(error) = certificates::save(&self.local, store.id(), rows) {
+                self.toasts
+                    .error(format!("Could not save the certificates: {error}"));
+                self.settings = Some(settings);
+                return;
+            }
+            entry.certificates = Arc::new(rows.to_vec());
+            self.engine.forget_clients();
+        }
         match settings.save(store, &mut entry.state, &trash) {
             Ok(()) => {
                 self.save_state(&settings.root);
@@ -1375,6 +1404,11 @@ impl App {
                     name,
                     options,
                 } => self.export(ui.ctx(), &root, &item, &name, options, &path),
+                Purpose::Certificate(kind) => {
+                    if let Some(settings) = &mut self.settings {
+                        settings.certificates.set_file(kind, &path);
+                    }
+                }
                 Purpose::CollectionsFolder => {
                     if let Some(window) = &mut self.folder_window {
                         window.folder = path.display().to_string();

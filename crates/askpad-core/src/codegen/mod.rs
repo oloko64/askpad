@@ -99,6 +99,17 @@ pub fn export(
     Ok(code)
 }
 
+/// Says in the code that a client certificate is needed. Its files are not known, because
+/// askpad only keeps an encrypted copy.
+pub fn with_certificate(language: Language, code: &str) -> String {
+    let comment = "This server needs a client certificate, which askpad does not copy";
+    match language {
+        Language::Curl => code.replacen("curl ", "curl --cert client.pem --key client.key ", 1),
+        Language::Python => format!("# {comment}\n{code}"),
+        Language::JavaScript | Language::Rust | Language::Go => format!("// {comment}\n{code}"),
+    }
+}
+
 /// Collects lines of code.
 #[derive(Default)]
 struct Code(String);
@@ -176,6 +187,24 @@ mod tests {
             assert!(!hidden.contains("hush"), "{hidden}");
             assert!(hidden.contains("{{xApiKey}}") && hidden.contains("{{token}}"));
             assert!(code(true).contains("hush-request"));
+        }
+    }
+
+    #[test]
+    fn a_client_certificate_is_only_mentioned() {
+        let request = prepare(&Request {
+            url: "https://a.io".into(),
+            ..Request::default()
+        });
+        let request = request.unwrap();
+        for language in Language::ALL {
+            let code = with_certificate(language, &generate(language, &request));
+            let start = match language {
+                Language::Curl => "curl --cert client.pem --key client.key",
+                Language::Python => "# This server needs a client certificate",
+                _ => "// This server needs a client certificate",
+            };
+            assert!(code.starts_with(start), "{code}");
         }
     }
 

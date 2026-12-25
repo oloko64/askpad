@@ -13,6 +13,7 @@ Open only the part that you need.
 | [Encryption](parts/password.md) | The key store, the password, unlocking, working without the secrets |
 | [Git](parts/git.md) | Pull, push, conflicts, ignore rules, the check for secrets |
 | [Requests](parts/requests.md) | Fields, variables, sending, WebSocket, responses, cookies, history |
+| [Certificates](parts/certificates.md) | Client certificates (mutual TLS): files, hosts, redirects |
 | [Transfer](parts/transfer.md) | Import, export, copy as code |
 | [Interface](parts/interface.md) | Panels, windows, tabs, menus, shortcuts, theme |
 | [Tests](parts/testing.md) | Commands, test helpers, common mistakes |

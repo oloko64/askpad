@@ -7,6 +7,7 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use url::Url;
 
 use crate::{
+    certificates::Candidates,
     model::{ApiKeyPlacement, Auth, Body, KeyValue, Options, PartValue, Request},
     url::{encode_pairs, parse},
 };
@@ -21,6 +22,8 @@ pub struct PreparedRequest {
     pub basic_auth: Option<(String, String)>,
     pub body: PreparedBody,
     pub options: Options,
+    /// Client certificates that it can use, for this address or after a redirect.
+    pub certificates: Candidates,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +116,7 @@ pub fn prepare(request: &Request) -> Result<PreparedRequest, String> {
         basic_auth,
         body,
         options: request.options.clone(),
+        certificates: Candidates::default(),
     };
     if let Some(content_type) = content_type
         && prepared.header("content-type").is_none()

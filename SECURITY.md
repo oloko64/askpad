@@ -5,7 +5,7 @@ Please report a vulnerability in private, through "Report a vulnerability" in th
 ## What askpad does with your data
 
 - It has no accounts, no telemetry and no update check. It only connects to the addresses in your requests and, if you connect your collections folder to a Git remote, to that remote.
-- Values that are marked as secret, cookies, the history and your open tabs are stored in your user data folder, outside of the collection. They are always encrypted (XChaCha20-Poly1305). See "How secrets are encrypted" below.
+- Values that are marked as secret, client certificates with their keys, cookies, the history, deleted items and your open tabs are stored in your user data folder, outside of the collection. They are always encrypted (XChaCha20-Poly1305). See "How secrets are encrypted" below.
 - The decrypted data is only in memory while askpad runs.
 - Not encrypted are the files of your collections, and backups from the time when askpad did not encrypt everything yet. Memory that your system writes to the disk, such as swap or hibernation, can also hold secrets.
 - Files of a collection hold the names of secrets, never their values. A token or password that you type into the auth, a header, a parameter or a form field becomes a secret variable when you save. askpad cannot recognize every secret in an address or a body, so use a variable there.
@@ -14,7 +14,9 @@ Please report a vulnerability in private, through "Report a vulnerability" in th
 - Git runs only for your collections folder. In the background, askpad looks for changes and asks the remote for news, at most every five minutes. It pulls and pushes only when you click.
 - A push contains only the files of collections and `.gitignore`. Before it, askpad looks for values that look like secrets in the changed files and in all commits that are not pushed yet. This finds many mistakes, but not every secret, so read the list before you push.
 - Imported requests that send a file from your computer ask before the first time.
-- Certificates are checked, unless a request turns that off in its options.
+- Certificates of servers are checked, unless a request turns that off in its options.
+- A client certificate is sent only over an encrypted connection, only to the hosts that you enter, and only if the server asks for it. After a redirect, askpad chooses again for the new host. The key never leaves your computer: the server gets the certificate and a signature. askpad cannot show, copy or export the key, and it does not save the passphrase of the file.
+- askpad does not delete the file that you add a certificate from. Delete it yourself, or keep it in a safe place.
 
 ## How secrets are encrypted
 

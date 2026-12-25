@@ -10,6 +10,7 @@ use std::{
 
 use askpad_core::{
     bundle::files_of,
+    certificates::Candidates,
     cookies::Jar,
     http::{Engine, SendId},
     json,
@@ -44,11 +45,19 @@ pub struct Context {
     pub collection: Option<Collection>,
     pub scopes: Arc<Scopes>,
     pub cookies: Option<Arc<Jar>>,
+    pub certificates: Candidates,
     /// Files that must not be sent before the user agreed.
     pub unconfirmed_files: BTreeSet<String>,
 }
 
 impl Context {
+    /// Whether the address gets a client certificate.
+    pub fn needs_certificate(&self, request: &Request) -> bool {
+        let resolved = resolve(request, self.collection.as_ref(), &self.scopes);
+        prepare(&resolved.request)
+            .is_ok_and(|request| self.certificates.choose(&request.url).is_some())
+    }
+
     /// The address that is sent, for showing it while it is typed. It has no secrets.
     pub fn preview_url(&self, request: &Request) -> Option<String> {
         let mut auth = match (&request.auth, &self.collection) {
@@ -280,7 +289,9 @@ impl Tab {
         if !resolved.problems.is_empty() && !force {
             return Err(ResponseState::Blocked(resolved.problems));
         }
-        prepare(&resolved.request).map_err(ResponseState::Failed)
+        let mut prepared = prepare(&resolved.request).map_err(ResponseState::Failed)?;
+        prepared.certificates = context.certificates.clone();
+        Ok(prepared)
     }
 
     pub fn cancel(&mut self, engine: &mut Engine) {

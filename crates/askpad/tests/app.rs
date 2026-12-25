@@ -22,7 +22,15 @@ use egui_kittest::{
     kittest::{AccessKitNode, By, NodeT, Queryable},
 };
 use futures_util::{SinkExt, StreamExt};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::rustls::{
+    RootCertStore, ServerConfig, crypto::aws_lc_rs, pki_types::PrivateKeyDer,
+    server::WebPkiClientVerifier,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
 struct State {
@@ -378,6 +386,201 @@ fn deleted_items_can_be_restored_later() {
     harness.get_by_label("Nothing was deleted");
     click(&mut harness, "Close");
     assert_eq!(names(&harness, "api"), ["Login"]);
+}
+
+/// A server that only answers clients with a certificate. Returns its address, and the
+/// certificate and key of such a client.
+fn server_for_certificates() -> (tokio::runtime::Runtime, String, [String; 2]) {
+    let mut params = CertificateParams::new([]).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let authority = params.self_signed(&key).unwrap();
+    let issuer = Issuer::new(params, key);
+    let mut params = CertificateParams::new([]).unwrap();
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, "Anna");
+    let key = KeyPair::generate().unwrap();
+    let client = params.signed_by(&key, &issuer).unwrap();
+
+    let own = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let private = PrivateKeyDer::try_from(own.signing_key.serialize_der()).unwrap();
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(authority.der().clone()).unwrap();
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier.build().unwrap())
+        .with_single_cert(vec![own.cert.der().clone()], private)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0");
+    let listener = runtime.block_on(listener).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    runtime.spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                continue;
+            };
+            let mut buffer = [0; 4096];
+            if stream.read(&mut buffer).await.is_ok_and(|count| count > 0) {
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(answer).await;
+                let _ = stream.shutdown().await;
+            }
+        }
+    });
+    let address = format!("https://localhost:{port}");
+    (runtime, address, [client.pem(), key.serialize_pem()])
+}
+
+/// The response has a button with the same name behind the window.
+fn save_settings(harness: &mut TestHarness) {
+    harness.get_all_by_label("Save").last().unwrap().click();
+    harness.run_ok();
+}
+
+#[test]
+fn a_client_certificate_is_added_used_and_never_readable() {
+    let (runtime, address, [certificate, key]) = server_for_certificates();
+    let files = tempfile::tempdir().unwrap();
+    let path = |name: &str| files.path().join(name).display().to_string();
+    std::fs::write(path("anna.pem"), certificate).unwrap();
+    std::fs::write(path("anna.key"), &key).unwrap();
+    std::fs::write(
+        path("other.key"),
+        KeyPair::generate().unwrap().serialize_pem(),
+    )
+    .unwrap();
+
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "Secure");
+    let sent = request(&mut harness);
+    sent.url.clone_from(&address);
+    sent.options.verify_certificates = false;
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "localhost requires a client certificate");
+    harness.get_by_label_contains("Add or check yours in its settings");
+    click(&mut harness, "Save request");
+
+    choose(&mut harness, "api", "Settings…");
+    add_row(&mut harness, "host", &address);
+    click(&mut harness, "Certificates");
+    click(&mut harness, "Add certificate…");
+    fill(&mut harness, "Host", "{{host}}");
+    fill(&mut harness, "Certificate file", &path("anna.pem"));
+    fill(&mut harness, "Key file", &path("other.key"));
+    click(&mut harness, "Save");
+    harness.get_by_label("Use this certificate or go back first");
+    click(&mut harness, "Use this certificate");
+    wait_for(&mut harness, "The key does not belong to");
+    fill(&mut harness, "Key file", &path("anna.key"));
+    click(&mut harness, "Use this certificate");
+    wait_for(
+        &mut harness,
+        "does not need \"anna.pem\", \"anna.key\" any more",
+    );
+    harness.get_by_label("Anna");
+    click(&mut harness, "Save");
+
+    let mut harness = restart(harness);
+    let send_again = |harness: &mut TestHarness, expected: &str| {
+        click(harness, "Send");
+        wait_for(harness, expected);
+    };
+    send_again(&mut harness, "200 OK");
+    click(&mut harness, "Code");
+    harness.get_by_label_contains("--cert client.pem --key client.key");
+    click(&mut harness, "Close");
+    let encoded = key.lines().nth(1).unwrap();
+    for text in [encoded, "PRIVATE KEY", "BEGIN CERTIFICATE"] {
+        assert_eq!(files_with(&harness, text), [""; 0], "{text}");
+    }
+
+    choose(&mut harness, "api", "Settings…");
+    click(&mut harness, "Certificates");
+    click(&mut harness, "Use Anna");
+    save_settings(&mut harness);
+    send_again(&mut harness, "localhost requires a client certificate");
+
+    set_password(&mut harness);
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    click(&mut harness, "Secure");
+    send_again(&mut harness, "Unlock your secrets first, so askpad can use");
+    choose(&mut harness, "api", "Settings…");
+    click(&mut harness, "Certificates");
+    harness.get_by_label("Unlock your secrets to see and change the certificates.");
+    click(&mut harness, "Cancel");
+    click(&mut harness, "Unlock…");
+    fill(&mut harness, "Password", PASSWORD);
+    click(&mut harness, "Unlock");
+    let start = Instant::now();
+    while harness.query_by_label("Forgot password…").is_some() {
+        assert!(start.elapsed() < Duration::from_secs(15), "still locked");
+        std::thread::sleep(Duration::from_millis(10));
+        harness.step();
+    }
+    harness.run_ok();
+    choose(&mut harness, "api", "Settings…");
+    click(&mut harness, "Certificates");
+    click(&mut harness, "Use Anna");
+    save_settings(&mut harness);
+    send_again(&mut harness, "200 OK");
+
+    choose(&mut harness, "api", "Settings…");
+    click(&mut harness, "Certificates");
+    click(&mut harness, "Remove Anna");
+    save_settings(&mut harness);
+    send_again(&mut harness, "localhost requires a client certificate");
+    drop(runtime);
+}
+
+#[test]
+fn certificates_of_an_environment_are_deleted_with_it() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    let folder = harness.state().dir.path().join("collections/api");
+    let mut store = Store::load(&folder).unwrap();
+    store.create_environment(&Environment::new("Dev")).unwrap();
+    let own = rcgen::generate_simple_self_signed(["Anna".to_owned()]).unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let file = files.path().join("both.pem");
+    std::fs::write(&file, own.cert.pem() + &own.signing_key.serialize_pem()).unwrap();
+
+    let mut harness = restart(harness);
+    choose(&mut harness, "api", "Settings…");
+    click(&mut harness, "Certificates");
+    click(&mut harness, "Add certificate…");
+    fill(&mut harness, "Host", "a.io");
+    fill(
+        &mut harness,
+        "Certificate file",
+        &file.display().to_string(),
+    );
+    click(&mut harness, "Environment of the new certificate");
+    harness.get_all_by_label("Dev").last().unwrap().click();
+    harness.run();
+    click(&mut harness, "Use this certificate");
+    wait_for(&mut harness, "does not need \"both.pem\" any more");
+    click(&mut harness, "Save");
+
+    let local = harness.state().dir.path().join("local/certificates");
+    assert_eq!(std::fs::read_dir(local).unwrap().count(), 1);
+    choose(&mut harness, "api", "Settings…");
+    click(&mut harness, "Dev");
+    harness.get_by_label_contains("A certificate is only for this environment");
+    click(&mut harness, "Delete environment");
+    click(&mut harness, "Certificates");
+    assert!(harness.query_by_label_contains("Remove ").is_none());
+    click(&mut harness, "Save");
+    choose(&mut harness, "api", "Settings…");
+    click(&mut harness, "Certificates");
+    assert!(harness.query_by_label_contains("Remove ").is_none());
 }
 
 #[test]
@@ -1819,7 +2022,12 @@ fn click_when_shown(harness: &mut TestHarness, text: &str) {
 }
 
 fn push_everything(harness: &mut TestHarness) {
-    click_when_shown(harness, "Push (");
+    // The button moves when a check in the background ends, and the click can miss it.
+    let start = Instant::now();
+    while harness.query_by_label("Push your changes").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "nothing to push");
+        click_when_shown(harness, "Push (");
+    }
     click_when_shown(harness, "Push now");
     wait_for(harness, "Pushed your changes");
 }
