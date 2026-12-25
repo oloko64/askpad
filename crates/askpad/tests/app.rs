@@ -2410,6 +2410,14 @@ fn updates_are_looked_for_only_after_a_click() {
 }
 
 #[test]
+fn the_license_is_shown() {
+    let mut harness = harness();
+    click(&mut harness, "Preferences");
+    click(&mut harness, "About…");
+    harness.get_by_label("GPL-3.0-only");
+}
+
+#[test]
 fn the_installed_version_can_be_the_newest() {
     let (_runtime, server) = server(release(&format!("v{}", askpad_core::VERSION)));
     let mut harness = harness();
