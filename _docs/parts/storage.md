@@ -52,7 +52,7 @@ In the user data folder (`LocalStore::for_user`), never shared:
 | `cookies/<id>.json` | Cookies | Encrypted |
 | `tokens/<id>.json` | Access tokens and refresh tokens of OAuth 2, and the servers that may get a login (`Tokens`) | Encrypted |
 | `certificates/<id>.json` | Client certificates with their keys | Encrypted |
-| `history/<id>/` | Sent requests and their responses | Encrypted |
+| `history/<id>/` | Sent requests and their responses. `index.json` is the list, with the path of each request. Requests outside of a collection are in the folder with the ID `00000000-0000-0000-0000-000000000000` | Encrypted |
 | `trash/` | Deleted requests, folders and environments (`Packed`) | Encrypted |
 
 The code uses the names above. On the disk, encrypted files end in `.enc` instead of `.json`. Readable files of older versions are encrypted at the next start.

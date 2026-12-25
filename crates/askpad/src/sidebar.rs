@@ -2,16 +2,19 @@
 
 use std::{
     collections::HashSet,
+    f32::consts::FRAC_1_SQRT_2,
     path::{Path, PathBuf},
 };
 
 use askpad_core::storage::{Node, Store};
 use eframe::egui::{
-    self, Align, Align2, Button, CursorIcon, FontId, Id, Layout, Rect, Response, RichText,
-    ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo, accesskit::Role,
+    self, Align, Align2, Button, CursorIcon, FontId, Id, Key, KeyboardShortcut, Label, Layout,
+    Modifiers, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2,
+    WidgetInfo, accesskit::Role,
 };
 
 use crate::{
+    history_window::Scope,
     preferences, theme,
     workspace::{Entry, Workspace},
 };
@@ -31,6 +34,7 @@ pub enum Action {
         root: PathBuf,
         path: PathBuf,
     },
+    Search,
     Folder,
     Password,
     Deleted,
@@ -42,7 +46,7 @@ pub enum Action {
         path: PathBuf,
     },
     Cookies(PathBuf),
-    History(PathBuf),
+    History(Scope),
     Open {
         root: PathBuf,
         path: PathBuf,
@@ -98,7 +102,6 @@ pub fn ui(
     let is_locked = view.is_locked;
     let mut action = None;
     ui.horizontal(|ui| {
-        ui.strong("Collections");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.menu_button("+", |ui| {
                 if ui.button("New collection…").clicked() {
@@ -124,16 +127,31 @@ pub fn ui(
             .response
             .on_hover_text("Create, open or import")
             .accessible_name("Add");
-            let menu = ui.menu_button("⚙", preferences::menu);
+            let menu = ui.menu_button("⚙", |ui| preferences::menu(ui, is_locked));
             match menu.inner.flatten() {
                 Some(preferences::Item::Folder) => action = Some(Action::Folder),
                 Some(preferences::Item::Password) => action = Some(Action::Password),
                 Some(preferences::Item::Deleted) => action = Some(Action::Deleted),
+                Some(preferences::Item::History) => {
+                    action = Some(Action::History(Scope::Unsaved));
+                }
                 None => {}
             }
             menu.response
                 .on_hover_text("Theme, size, folder, password and shortcuts")
                 .accessible_name("Preferences");
+            let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
+            let shortcut = ui.ctx().format_shortcut(&shortcut);
+            if search_button(ui)
+                .on_hover_text(format!("Open a request ({shortcut})"))
+                .accessible_name("Search requests")
+                .clicked()
+            {
+                action = Some(Action::Search);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(RichText::new("Collections").strong()).truncate());
+            });
         });
     });
     ui.add_space(2.0);
@@ -166,7 +184,21 @@ pub fn ui(
     action
 }
 
-fn button_unless(ui: &mut Ui, is_locked: bool, label: &str) -> Response {
+/// The magnifying glass is drawn, because not every system has a font with it.
+fn search_button(ui: &mut Ui) -> Response {
+    let response = ui.add(Button::new("").min_size(Vec2::new(26.0, 26.0)));
+    let stroke = Stroke::new(1.5, ui.style().interact(&response).text_color());
+    let center = response.rect.center() - Vec2::splat(1.5);
+    let radius = 4.5;
+    let edge = center + Vec2::splat(radius * FRAC_1_SQRT_2);
+    ui.painter().circle_stroke(center, radius, stroke);
+    ui.painter()
+        .line_segment([edge, edge + Vec2::splat(4.0)], stroke);
+    response
+}
+
+/// A button for what cannot be read or changed while the secrets are locked.
+pub fn button_unless(ui: &mut Ui, is_locked: bool, label: &str) -> Response {
     ui.add_enabled(!is_locked, Button::new(label))
         .on_disabled_hover_text("Unlock your secrets first")
 }
@@ -213,7 +245,7 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>, view: View)
                 action = Some(Action::Settings(root.clone()));
             }
             if button_unless(ui, is_locked, "History…").clicked() {
-                action = Some(Action::History(root.clone()));
+                action = Some(Action::History(Scope::Collection(root.clone())));
             }
             if button_unless(ui, is_locked, "Cookies…").clicked() {
                 action = Some(Action::Cookies(root.clone()));
@@ -269,6 +301,7 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>, view: View)
             active,
             open_folders: &mut entry.open_folders,
             action: &mut action,
+            is_locked,
         };
         if store.nodes().is_empty() {
             ui.indent("empty", |ui| ui.weak("No requests yet"));
@@ -284,6 +317,7 @@ struct Tree<'a> {
     active: Option<&'a Path>,
     open_folders: &'a mut HashSet<PathBuf>,
     action: &'a mut Option<Action>,
+    is_locked: bool,
 }
 
 impl Tree<'_> {
@@ -331,6 +365,7 @@ impl Tree<'_> {
         }
 
         let is_folder = matches!(node, Node::Folder { .. });
+        let is_locked = self.is_locked;
         let (root, path) = (self.root.to_owned(), path.to_owned());
         if response.clicked() {
             if is_folder {
@@ -345,7 +380,7 @@ impl Tree<'_> {
             }
         }
         show_menus(&response, menu.as_ref(), self.action, |ui| {
-            node_menu(ui, &root, &path, is_folder, problem.is_some())
+            node_menu(ui, &root, &path, is_folder, problem.is_some(), is_locked)
         });
         self.drag_and_drop(ui, &response, node, index);
 
@@ -429,6 +464,7 @@ fn node_menu(
     path: &Path,
     is_folder: bool,
     is_broken: bool,
+    is_locked: bool,
 ) -> Option<Action> {
     let mut action = None;
     let (root, path) = (root.to_owned(), path.to_owned());
@@ -465,6 +501,12 @@ fn node_menu(
                 root: root.clone(),
                 path: path.clone(),
             });
+        }
+        if !is_folder && button_unless(ui, is_locked, "History…").clicked() {
+            action = Some(Action::History(Scope::Request {
+                root: root.clone(),
+                path: path.clone(),
+            }));
         }
         if ui.button("Export…").clicked() {
             action = Some(Action::Export {

@@ -10,7 +10,8 @@ use eframe::egui::{RichText, Ui};
 
 use crate::{
     message_list::{self, MessageList},
-    response_panel, theme,
+    response_panel::{self, Action},
+    theme,
 };
 
 pub struct SocketView {
@@ -30,16 +31,27 @@ impl SocketView {
     }
 }
 
-pub fn ui(ui: &mut Ui, view: &mut SocketView) {
+pub fn ui(ui: &mut Ui, view: &mut SocketView, is_saved: bool) -> Option<Action> {
     let SocketView {
         socket, messages, ..
     } = view;
     if let State::Failed(error) = &socket.log().state {
         response_panel::failure(ui, error);
-        return;
+        return response_panel::centered_history_button(ui, is_saved);
     }
-    messages.bar(ui, || socket.log(), |ui| status(ui, &socket.log()));
+    let mut action = None;
+    messages.bar(
+        ui,
+        || socket.log(),
+        |ui| {
+            status(ui, &socket.log());
+            if response_panel::history_button(ui, is_saved) {
+                action = Some(Action::History);
+            }
+        },
+    );
     messages.ui(ui, socket.log());
+    action
 }
 
 /// How long a connection is open.

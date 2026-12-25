@@ -12,9 +12,10 @@
 | The settings of OAuth 2 and the state of a token | [token_panel.rs](../../crates/askpad/src/token_panel.rs), handled by `App::token_action` |
 | Headers and auth of a folder | [folder_settings.rs](../../crates/askpad/src/folder_settings.rs), [app/folders.rs](../../crates/askpad/src/app/folders.rs) |
 | Deleted items | [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) |
+| The history | [history_window.rs](../../crates/askpad/src/history_window.rs), handled by `App::history_action`. See "History" in [requests.md](requests.md) |
 | The ⚙ menu, theme, size, whether built-in variables are suggested | [preferences.rs](../../crates/askpad/src/preferences.rs) (`Preferences` lives in the egui `Context`), colors in [theme.rs](../../crates/askpad/src/theme.rs) |
 | Keyboard shortcuts | `App::shortcuts` in [app.rs](../../crates/askpad/src/app.rs), the list in [preferences.rs](../../crates/askpad/src/preferences.rs), and the table in the README |
-| Open a request by name | [quick_open.rs](../../crates/askpad/src/quick_open.rs) |
+| Open a request by name | [quick_open.rs](../../crates/askpad/src/quick_open.rs), opened by `App::search_requests` for both the shortcut and the magnifying glass above the collections |
 | Messages in the corner | [toasts.rs](../../crates/askpad/src/toasts.rs) |
 | The dialogs of the system for choosing files | [dialogs.rs](../../crates/askpad/src/dialogs.rs), with `Purpose` in [app.rs](../../crates/askpad/src/app.rs) |
 
@@ -22,6 +23,7 @@
 - Every field and button needs a name for screen readers, with `accessible_name` if it has no text. The tests use the same names.
 - A menu of the right mouse button also needs a button, such as "Value" next to "Filter", for the keyboard and screen readers.
 - `reveal_button` remembers a value for as long as the app runs. Where a secret must be hidden again, keep the state with the data, as `SentView` does.
+- The bundled fonts have no icons. Symbols such as ⚙ come from the fonts of the system. If a symbol is not common, draw it, as `search_button` in `sidebar.rs` does.
 - A texture is created once and kept, as in `PictureView`. It must not be larger than `max_texture_side`.
 - The highlighted button is the safe choice. "Push anyway" and "Allow this server" are therefore never highlighted.
 

@@ -17,7 +17,7 @@
 | The log of a connection, and its limits | [log.rs](../../crates/askpad-core/src/log.rs), [message_list.rs](../../crates/askpad/src/message_list.rs) |
 | Decompressing and decoding a response | [decode.rs](../../crates/askpad-core/src/decode.rs), [json.rs](../../crates/askpad-core/src/json.rs), [document.rs](../../crates/askpad-core/src/document.rs) |
 | Images in a response | [picture.rs](../../crates/askpad-core/src/picture.rs) |
-| Cookies, history | [cookies.rs](../../crates/askpad-core/src/cookies.rs), [history.rs](../../crates/askpad-core/src/history.rs), [cookie_window.rs](../../crates/askpad/src/cookie_window.rs), [history_window.rs](../../crates/askpad/src/history_window.rs) |
+| Cookies, history | [cookies.rs](../../crates/askpad-core/src/cookies.rs), [history.rs](../../crates/askpad-core/src/history.rs), [cookie_window.rs](../../crates/askpad/src/cookie_window.rs), [history_window.rs](../../crates/askpad/src/history_window.rs), [app/history.rs](../../crates/askpad/src/app/history.rs) |
 
 **Sending.** `Tab::send` → `resolve` (settings of the collection and its folders from `App::context`, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
 
@@ -69,7 +69,13 @@
 
 **Images.** `picture::read` finds the format from the first bytes, because servers often send the wrong type. If it finds an image, the body has no text. The bytes can come from a hostile server, so the limits are set before anything is decoded. Pictures are kept with at most 4,096 pixels on a side, and `ResponseBody::bytes` stays as it was received.
 
-**History.** It keeps requests without the values of their secrets, and only text bodies of responses.
+**History.** It keeps requests without the values of their secrets, and only text bodies of responses. Each collection has one, and requests outside of a collection share one. The limit (`MAX_ENTRIES`) counts for all requests of a collection together.
+
+- `Scope` in `history_window.rs` says what the window shows: a collection ("History…" in its menu), one request ("History…" in its menu, or "History" next to the response), or requests outside of a collection ("History of unsaved requests…" in the ⚙ menu). While the secrets are locked, all of them are disabled.
+- `Summary::path` is the file that a request was sent from. The history of one request is the list of its collection, limited to this path. Entries of older versions have none. Do not guess it by name.
+- `Tab::origin` is set when a request is sent, because the tab can be saved, renamed or detached before the answer arrives. `App::record` uses only this.
+- Everything that renames or moves a request must call `App::move_history`, as `App::moved` does. Everything that deletes or creates one must call `App::forget_history`, or a new request gets the entries of an older one with the same path.
+- These functions change nothing while the store is locked or if the index cannot be read. An item that is renamed while locked therefore loses its entries. They are still in the history of the collection.
 
 ## Add a built-in variable
 

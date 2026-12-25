@@ -37,7 +37,12 @@ impl StreamView {
     }
 }
 
-pub fn ui(ui: &mut Ui, view: &mut StreamView, sent: Option<&mut SentView>) -> Option<Action> {
+pub fn ui(
+    ui: &mut Ui,
+    view: &mut StreamView,
+    sent: Option<&mut SentView>,
+    is_saved: bool,
+) -> Option<Action> {
     let StreamView {
         stream,
         captured,
@@ -63,6 +68,9 @@ pub fn ui(ui: &mut Ui, view: &mut StreamView, sent: Option<&mut SentView>) -> Op
                 .clicked()
             {
                 action = Some(Action::Save);
+            }
+            if response_panel::history_button(ui, is_saved) {
+                action = Some(Action::History);
             }
         });
     });

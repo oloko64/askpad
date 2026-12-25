@@ -97,6 +97,7 @@ impl App {
     ) -> Option<(PathBuf, Request)> {
         let public = request.without_secrets();
         let path = self.change(root, |store| store.create_request(folder, &public))?;
+        self.forget_history(root, &path);
         let is_kept = !self.local.is_locked()
             && self.change_state(root, |state| {
                 state.store_request(&path, request);

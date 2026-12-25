@@ -26,6 +26,7 @@ use askpad_core::{
 };
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     request_panel::Section, response_panel::Shown, sent_panel::SentView, socket_panel::SocketView,
@@ -123,6 +124,15 @@ impl Source {
     }
 }
 
+/// Which history a sent request belongs to. The tab can be saved, moved or closed before
+/// the answer arrives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub collection: Option<Uuid>,
+    /// The file of the request. It follows the file, and is `None` once that is gone.
+    pub path: Option<PathBuf>,
+}
+
 /// A tab as it is kept until the next start.
 impl fmt::Debug for SavedTab {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -191,6 +201,7 @@ pub struct Tab {
     pub sent_with: Option<String>,
     /// The request that the response belongs to.
     pub sent: Option<Request>,
+    pub origin: Origin,
     /// The same with its values, as it was sent. Only in memory, because it has secrets.
     pub sent_view: Option<Box<SentView>>,
     /// Whether the last request had a token of OAuth 2.
@@ -214,6 +225,7 @@ impl Tab {
             download: None,
             sent_with: None,
             sent: None,
+            origin: Origin::default(),
             sent_view: None,
             sent_token: false,
             json_problem: None,
