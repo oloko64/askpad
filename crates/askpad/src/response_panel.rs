@@ -9,6 +9,7 @@ use askpad_core::{
 use eframe::egui::{self, Align, Label, Layout, RichText, ScrollArea, Sense, TextStyle, Ui};
 
 use crate::{
+    socket_panel,
     tab::{ResponseState, Tab},
     theme,
     viewer::Viewer,
@@ -102,11 +103,15 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             });
             action
         }
+        ResponseState::Socket(view) => {
+            socket_panel::ui(ui, view);
+            None
+        }
         ResponseState::Done(shown) => done(ui, shown, tab.download.is_some()),
     }
 }
 
-fn message(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+pub fn message(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.35).max(0.0));
         add_contents(ui);

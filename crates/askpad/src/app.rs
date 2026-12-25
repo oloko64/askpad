@@ -14,6 +14,8 @@ use askpad_core::{
     import::curl,
     local::{LocalStore, default_collections_dir},
     model::{Body, Collection, PartValue, Request},
+    resolve::resolve_message,
+    socket::State,
     state,
     storage::{Error, Store},
     variables::Source,
@@ -234,7 +236,11 @@ impl App {
             ui.input_mut(|input: &mut egui::InputState| input.consume_key(Modifiers::COMMAND, key))
         };
         if pressed(Key::Enter) {
-            self.send(false);
+            if self.tab().open_socket().is_some() {
+                self.send_message(self.tab().message);
+            } else {
+                self.send(false);
+            }
         }
         if pressed(Key::S) {
             self.save(self.tab().id, false);
@@ -317,6 +323,7 @@ impl App {
             Some(request_panel::Action::Send) => self.send(false),
             Some(request_panel::Action::Cancel) => self.tabs[self.active].cancel(&mut self.engine),
             Some(request_panel::Action::Save) => self.save(tab, false),
+            Some(request_panel::Action::SendMessage(index)) => self.send_message(index),
             Some(request_panel::Action::ImportCurl(text)) => {
                 if let Some(imported) = self.read_curl(&text) {
                     let tab = &mut self.tabs[self.active];
@@ -356,6 +363,21 @@ impl App {
         let tab = &mut self.tabs[self.active];
         tab.sent_with = environment;
         tab.send(&mut self.engine, &context, force);
+    }
+
+    fn send_message(&mut self, index: usize) {
+        let context = self.context(self.active);
+        let tab = &self.tabs[self.active];
+        let Body::WebSocket { messages } = &tab.request.body else {
+            return;
+        };
+        let Some((message, socket)) = messages.get(index).zip(tab.open_socket()) else {
+            return;
+        };
+        match resolve_message(message, &context.scopes) {
+            Ok(resolved) => socket.send(resolved),
+            Err(error) => self.toasts.error(format!("Not sent: {error}")),
+        }
     }
 
     fn read_curl(&mut self, text: &str) -> Option<Request> {
@@ -482,6 +504,8 @@ impl App {
                 self.tabs[self.active] = Tab {
                     collection: window.root,
                     response: match result {
+                        // The messages of a connection are not kept.
+                        Ok(_) if request.is_websocket() => ResponseState::Empty,
                         Ok(response) => {
                             let mut shown = Shown::new(response);
                             shown.from_history = time;
@@ -1063,7 +1087,29 @@ impl App {
         self.active = self.active.min(self.tabs.len() - 1);
     }
 
+    /// Puts new connections into the history, without their messages.
+    fn record_connections(&mut self) {
+        for index in 0..self.tabs.len() {
+            let ResponseState::Socket(view) = &mut self.tabs[index].response else {
+                continue;
+            };
+            let result = {
+                let log = view.socket.log();
+                match (&log.state, &log.handshake) {
+                    (_, Some(handshake)) => Ok(handshake.clone()),
+                    (State::Failed(error), _) => Err(error.clone()),
+                    _ => continue,
+                }
+            };
+            if !std::mem::replace(&mut view.is_recorded, true) {
+                self.record(index, result.as_deref().map_err(String::as_str));
+                self.save_cookies();
+            }
+        }
+    }
+
     fn receive_responses(&mut self) {
+        self.record_connections();
         while let Some(event) = self.engine.poll() {
             self.save_cookies();
             match event {

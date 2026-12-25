@@ -11,6 +11,7 @@ use askpad_core::{
 };
 use eframe::egui::{Event, Key, Modifiers, accesskit::Role};
 use egui_kittest::{Harness, kittest::Queryable};
+use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
@@ -625,4 +626,61 @@ fn sent_requests_are_in_the_history() {
     choose(&mut harness, "Api", "History…");
     click(&mut harness, "Clear history");
     harness.get_by_label("Requests that you send appear here");
+}
+
+/// Sends every message back.
+fn echo_server() -> (tokio::runtime::Runtime, String) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("ws://{}/live", listener.local_addr().unwrap());
+    runtime.spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_text() {
+                    socket.send(message).await.unwrap();
+                }
+            }
+        }
+    });
+    (runtime, url)
+}
+
+#[test]
+fn messages_are_sent_over_a_websocket() {
+    let (_runtime, url) = echo_server();
+    let mut harness = harness();
+    // The address alone changes the kind of request.
+    fill(&mut harness, "URL", &url);
+    click(&mut harness, "Messages");
+    request(&mut harness).variables = vec![Variable::new("id", "7")];
+    fill(&mut harness, "Message", "{\"id\":{{id}}}");
+    click(&mut harness, "Connect");
+    wait_for(&mut harness, "Note: Connected");
+    click(&mut harness, "Send message");
+    wait_for(&mut harness, "Received: {\"id\":7}");
+    harness.get_by_label("Sent: {\"id\":7}");
+
+    click(&mut harness, "New message");
+    fill(&mut harness, "Message", "second");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    wait_for(&mut harness, "Received: second");
+    fill(&mut harness, "Filter messages", "SEC");
+    assert!(harness.query_by_label("Received: {\"id\":7}").is_none());
+    click(&mut harness, "Received: second");
+    harness.get_by_label("Hide");
+
+    click(&mut harness, "Disconnect");
+    let start = Instant::now();
+    while harness.query_by_label("Connect").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        harness.step();
+    }
+    let mut harness = restart(harness);
+    let Body::WebSocket { messages } = &request(&mut harness).body else {
+        panic!("not a WebSocket");
+    };
+    assert_eq!(messages.len(), 2);
 }

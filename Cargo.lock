@@ -222,6 +222,7 @@ dependencies = [
  "askpad-core",
  "eframe",
  "egui_kittest",
+ "futures-util",
  "jiff",
  "pollster 0.4.0",
  "rfd",
@@ -229,6 +230,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
  "wiremock",
 ]

@@ -241,7 +241,7 @@ impl Tree<'_> {
             Node::Request {
                 request: Ok(request),
                 ..
-            } => (Marker::Method(&request.value.method), None),
+            } => (Marker::Method(request.value.method_label()), None),
             Node::Request {
                 request: Err(error),
                 ..

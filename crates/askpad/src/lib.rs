@@ -9,6 +9,7 @@ mod request_panel;
 mod response_panel;
 mod settings;
 mod sidebar;
+mod socket_panel;
 mod tab;
 mod tab_bar;
 mod theme;

@@ -3,13 +3,15 @@
 use askpad_core::{
     import::curl,
     json,
-    model::{ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Part, PartValue, Request},
+    model::{
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Message, Part, PartValue, Request,
+    },
 };
 use eframe::egui::{self, Button, ComboBox, DragValue, RichText, ScrollArea, TextStyle, Ui};
 
 use crate::{
     fields::{code_field, remove_button, secret_field, table, text_field},
-    tab::{Context, ResponseState, Tab},
+    tab::{Context, Tab},
     theme,
 };
 
@@ -33,6 +35,8 @@ pub enum Action {
     Cancel,
     Save,
     ShowCode,
+    /// Sends the message with this number over the connection.
+    SendMessage(usize),
     /// A curl command was pasted as the URL.
     ImportCurl(String),
     ChooseBodyFile,
@@ -41,9 +45,10 @@ pub enum Action {
 
 pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> {
     let mut action = None;
-    let loading = matches!(tab.response, ResponseState::Loading { .. });
+    let loading = tab.is_running();
+    let is_websocket = tab.request.is_websocket();
     ui.horizontal(|ui| {
-        method_menu(ui, &mut tab.request.method);
+        method_menu(ui, tab);
         let button_width = 78.0;
         let save_width = 54.0;
         let gaps = ui.spacing().item_spacing.x * 3.0;
@@ -62,22 +67,22 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> 
             None if field.lost_focus() => tab.move_query_to_params(),
             None => {}
         }
+        if field.changed() && !is_websocket && is_websocket_url(&tab.request.url) {
+            set_websocket(tab, true);
+        }
         if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
             action = Some(Action::Send);
         }
-        let label = if loading { "Cancel" } else { "Send" };
+        let (label, hint) = match (is_websocket, loading) {
+            (false, false) => ("Send", "Ctrl+Enter"),
+            (false, true) => ("Cancel", "Stop this request"),
+            (true, false) => ("Connect", "Ctrl+Enter"),
+            (true, true) => ("Disconnect", "Close the connection"),
+        };
         let button = Button::new(RichText::new(label).strong())
             .fill(ui.visuals().selection.bg_fill)
             .min_size(egui::vec2(button_width, 28.0));
-        if ui
-            .add(button)
-            .on_hover_text(if loading {
-                "Stop this request"
-            } else {
-                "Ctrl+Enter"
-            })
-            .clicked()
-        {
+        if ui.add(button).on_hover_text(hint).clicked() {
             action = Some(if loading {
                 Action::Cancel
             } else {
@@ -95,7 +100,7 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> 
         }
         let code = Button::new("Code").min_size(egui::vec2(save_width, 28.0));
         if ui
-            .add(code)
+            .add_enabled(!is_websocket, code)
             .on_hover_text("Copy as curl, JavaScript, Python, Rust or Go")
             .clicked()
         {
@@ -106,7 +111,33 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> 
     action
 }
 
-fn method_menu(ui: &mut Ui, method: &mut String) {
+fn is_websocket_url(url: &str) -> bool {
+    let url = url.trim_start().to_ascii_lowercase();
+    url.starts_with("ws://") || url.starts_with("wss://")
+}
+
+/// Switches between a request and a connection.
+fn set_websocket(tab: &mut Tab, is_websocket: bool) {
+    if tab.request.is_websocket() == is_websocket {
+        return;
+    }
+    let new = if is_websocket {
+        Body::WebSocket {
+            messages: Vec::new(),
+        }
+    } else {
+        Body::None
+    };
+    tab.request.body = convert(&tab.request.body, new);
+    tab.section = Section::Body;
+    tab.check_json();
+}
+
+fn method_menu(ui: &mut Ui, tab: &mut Tab) {
+    let mut choice = None;
+    let is_websocket = tab.request.is_websocket();
+    let label = tab.request.method_label().to_owned();
+    let method = &mut tab.request.method;
     let dark = ui.visuals().dark_mode;
     let colored = |method: &str| {
         RichText::new(method)
@@ -116,12 +147,20 @@ fn method_menu(ui: &mut Ui, method: &mut String) {
     ComboBox::from_id_salt("method")
         .width(92.0)
         .height(400.0)
-        .selected_text(colored(method))
+        .selected_text(colored(&label))
         .show_ui(ui, |ui| {
             for name in METHODS {
-                if ui.selectable_label(method == name, colored(name)).clicked() {
+                if ui.selectable_label(label == name, colored(name)).clicked() {
                     name.clone_into(method);
+                    choice = Some(false);
                 }
+            }
+            if ui
+                .selectable_label(is_websocket, colored("WS"))
+                .on_hover_text("WebSocket")
+                .clicked()
+            {
+                choice = Some(true);
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -135,11 +174,15 @@ fn method_menu(ui: &mut Ui, method: &mut String) {
                     .accessible_name("Other method");
                 if field.changed() {
                     *method = method.to_ascii_uppercase();
+                    choice = Some(false);
                 }
             });
         })
         .response
         .accessible_name("Method");
+    if let Some(choice) = choice {
+        set_websocket(tab, choice);
+    }
 }
 
 /// Shows the URL that is sent when it differs from the typed one.
@@ -164,6 +207,10 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             .count()
     };
     let request = &tab.request;
+    let is_websocket = request.is_websocket();
+    if is_websocket && tab.section == Section::Extract {
+        tab.section = Section::Body;
+    }
     let labels = [
         (Section::Params, count("Params", active(&request.params))),
         (Section::Headers, count("Headers", active(&request.headers))),
@@ -173,7 +220,10 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         ),
         (
             Section::Body,
-            marked("Body", !matches!(request.body, Body::None)),
+            match &request.body {
+                Body::WebSocket { messages } => count("Messages", messages.len()),
+                body => marked("Body", !matches!(body, Body::None)),
+            },
         ),
         (
             Section::Variables,
@@ -190,6 +240,10 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     ];
     ui.horizontal_wrapped(|ui| {
         for (section, label) in labels {
+            // There is no single response to take values from.
+            if section == Section::Extract && is_websocket {
+                continue;
+            }
             ui.selectable_value(&mut tab.section, section, label);
         }
     });
@@ -205,6 +259,7 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         Section::Auth => scrolled(ui, "auth", |ui| {
             auth_editor(ui, &mut tab.request.auth, true);
         }),
+        Section::Body if is_websocket => action = message_editor(ui, tab),
         Section::Body => action = body_editor(ui, tab),
         Section::Variables => scrolled(ui, "variables", |ui| {
             ui.weak("Only for this request. They win over the environment and the collection.");
@@ -328,6 +383,9 @@ fn convert(old: &Body, new: Body) -> Body {
     let text = match old {
         Body::Json { text } | Body::Text { text, .. } => text.clone(),
         Body::GraphQl { query, .. } => query.clone(),
+        Body::WebSocket { messages } => messages
+            .first()
+            .map_or_else(String::new, |message| message.text.clone()),
         _ => String::new(),
     };
     match new {
@@ -337,8 +395,89 @@ fn convert(old: &Body, new: Body) -> Body {
             query: text,
             variables,
         },
+        Body::WebSocket { .. } => Body::WebSocket {
+            messages: if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![Message {
+                    text,
+                    ..Message::default()
+                }]
+            },
+        },
         other => other,
     }
+}
+
+fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
+    let mut action = None;
+    let is_open = tab.open_socket().is_some();
+    let Body::WebSocket { messages } = &mut tab.request.body else {
+        return None;
+    };
+    ui.horizontal_wrapped(|ui| {
+        for (index, message) in messages.iter().enumerate() {
+            let name = if message.name.is_empty() {
+                format!("Message {}", index + 1)
+            } else {
+                message.name.clone()
+            };
+            ui.selectable_value(&mut tab.message, index, name);
+        }
+        let add = Button::new("+").frame(false);
+        if !messages.is_empty()
+            && ui
+                .add(add)
+                .on_hover_text("New message")
+                .accessible_name("New message")
+                .clicked()
+        {
+            messages.push(Message::default());
+            tab.message = messages.len() - 1;
+        }
+    });
+    tab.message = tab.message.min(messages.len().saturating_sub(1));
+    let is_blank = messages.is_empty();
+    let mut blank = Message::default();
+    let message = messages.get_mut(tab.message).unwrap_or(&mut blank);
+    let mut remove = false;
+    ui.horizontal(|ui| {
+        let button_width = 116.0;
+        let name_width = (ui.available_width() - button_width - 150.0).clamp(60.0, 220.0);
+        text_field(ui, &mut message.name, "Name", name_width);
+        ui.checkbox(&mut message.binary, "Binary")
+            .on_hover_text("Write the data as Base64");
+        if !is_blank {
+            remove = remove_button(ui, "Remove message");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let send = Button::new(RichText::new("Send message").strong());
+            if ui
+                .add_enabled(is_open && !message.text.is_empty(), send)
+                .on_hover_text("Ctrl+Enter")
+                .on_disabled_hover_text("Connect first")
+                .clicked()
+            {
+                action = Some(Action::SendMessage(tab.message));
+            }
+        });
+    });
+    let is_json = !message.binary && json::check_template(&message.text).is_ok();
+    ui.push_id(tab.message, |ui| {
+        code_field(
+            ui,
+            "Message",
+            &mut message.text,
+            "{ \"type\": \"hello\" }",
+            is_json,
+        )
+    });
+    if remove {
+        messages.remove(tab.message);
+    } else if is_blank && blank != Message::default() {
+        messages.push(blank);
+    }
+    action
 }
 
 fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {

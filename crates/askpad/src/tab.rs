@@ -13,13 +13,14 @@ use askpad_core::{
     model::{Body, Collection, KeyValue, Request},
     prepare::{PreparedRequest, prepare},
     resolve::{preview, resolve},
+    socket::{Socket, State},
     url::split_query,
     variables::{Problem, Scopes},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{request_panel::Section, response_panel::Shown};
+use crate::{request_panel::Section, response_panel::Shown, socket_panel::SocketView};
 
 pub enum ResponseState {
     Empty,
@@ -31,6 +32,7 @@ pub enum ResponseState {
     /// Not sent, because of its variables.
     Blocked(Vec<Problem>),
     Done(Box<Shown>),
+    Socket(Box<SocketView>),
 }
 
 /// What surrounds a request: its collection and the variables it can use.
@@ -112,6 +114,8 @@ pub struct Tab {
     pub saved: Request,
     pub request: Request,
     pub section: Section,
+    /// The WebSocket message that is being edited.
+    pub message: usize,
     pub response: ResponseState,
     /// A body that is being written to a file.
     pub download: Option<SendId>,
@@ -132,6 +136,7 @@ impl Tab {
             saved: Request::default(),
             request,
             section: Section::Params,
+            message: 0,
             response: ResponseState::Empty,
             download: None,
             sent_with: None,
@@ -192,6 +197,10 @@ impl Tab {
         self.cancel(engine);
         self.sent = Some(self.request.clone());
         self.response = match self.prepare(context, force) {
+            Ok(request) if self.request.is_websocket() => {
+                let socket = engine.connect(request, context.cookies.as_ref());
+                ResponseState::Socket(Box::new(SocketView::new(socket)))
+            }
             Ok(request) => ResponseState::Loading {
                 id: engine.send(request, context.cookies.as_ref()),
                 since: Instant::now(),
@@ -216,6 +225,29 @@ impl Tab {
         if let ResponseState::Loading { id, .. } = self.response {
             engine.cancel(id);
             self.response = ResponseState::Empty;
+        }
+        if let ResponseState::Socket(view) = &self.response {
+            view.socket.close(1000, "");
+        }
+    }
+
+    /// Whether a request or a connection is running.
+    pub fn is_running(&self) -> bool {
+        match &self.response {
+            ResponseState::Loading { .. } => true,
+            ResponseState::Socket(view) => view.socket.log().is_running(),
+            _ => false,
+        }
+    }
+
+    /// The connection, if messages can be sent now.
+    pub fn open_socket(&self) -> Option<&Socket> {
+        match &self.response {
+            ResponseState::Socket(view) => {
+                let is_open = matches!(view.socket.log().state, State::Open { .. });
+                is_open.then_some(&view.socket)
+            }
+            _ => None,
         }
     }
 

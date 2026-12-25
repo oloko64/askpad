@@ -41,7 +41,7 @@ pub fn ui(ui: &mut Ui, tabs: &[Tab], active: u64) -> Option<Action> {
 fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
     let mut action = None;
     let dark = ui.visuals().dark_mode;
-    let method = &tab.request.method;
+    let method = tab.request.method_label();
     let mut name: String = tab.request.name.chars().take(28).collect();
     if name.len() < tab.request.name.len() {
         name.push('…');
