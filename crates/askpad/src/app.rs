@@ -1,6 +1,7 @@
 //! Ties the panels, the collections, the HTTP engine and the dialogs together.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -33,6 +34,7 @@ use crate::{
     cookie_window::{self, CookieWindow},
     dialogs::Dialogs,
     fields,
+    folder_window::FolderWindow,
     history_window::{self, HistoryWindow},
     modals::{self, ExportOptions, Modal, Outcome},
     password::PasswordWindow,
@@ -50,6 +52,7 @@ use crate::{
 
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
+mod folder;
 mod locking;
 mod transfer;
 
@@ -85,8 +88,10 @@ impl Default for Session {
 struct Basics {
     preferences: Preferences,
     collections: Vec<PathBuf>,
-    /// The folder that is suggested for a new collection.
+    /// The folder that holds all collections.
     collections_dir: PathBuf,
+    /// Collections in the folder that the user does not want to see.
+    closed: BTreeSet<PathBuf>,
 }
 
 impl Default for Basics {
@@ -95,6 +100,7 @@ impl Default for Basics {
             preferences: Preferences::default(),
             collections: Vec::new(),
             collections_dir: default_collections_dir(),
+            closed: BTreeSet::new(),
         }
     }
 }
@@ -114,7 +120,7 @@ enum Purpose {
         tab: u64,
     },
     OpenCollection,
-    NewCollectionParent,
+    CollectionsFolder,
     Import,
     Export {
         root: PathBuf,
@@ -142,6 +148,7 @@ pub struct App {
     history: Option<HistoryWindow>,
     quick_open: Option<QuickOpen>,
     password: Option<PasswordWindow>,
+    folder_window: Option<FolderWindow>,
     workspace: Workspace,
     /// Never empty.
     tabs: Vec<Tab>,
@@ -177,6 +184,7 @@ impl App {
             history: None,
             quick_open: None,
             password,
+            folder_window: None,
             workspace: Workspace::default(),
             active: 0,
             basics,
@@ -217,7 +225,11 @@ impl App {
         fields::set_scopes(ui.ctx(), context.scopes.clone());
 
         self.locked_bar(ui);
-        let is_locked = self.local.is_locked();
+        let folder = self.basics.collections_dir.clone();
+        let view = sidebar::View {
+            is_locked: self.local.is_locked(),
+            folder: &folder,
+        };
         let frame = Frame::side_top_panel(ui.style()).inner_margin(Margin::same(10));
         Panel::left("sidebar")
             .resizable(true)
@@ -227,7 +239,7 @@ impl App {
             .show(ui, |ui| {
                 let source = self.tabs[self.active].source.as_ref();
                 let active = source.map(|source| (source.root.as_path(), source.path.as_path()));
-                if let Some(action) = sidebar::ui(ui, &mut self.workspace, active, is_locked) {
+                if let Some(action) = sidebar::ui(ui, &mut self.workspace, active, view) {
                     self.sidebar_action(ui, action);
                 }
             });
@@ -278,6 +290,7 @@ impl App {
         }
         self.basics.preferences = Preferences::read(ui.ctx());
         self.show_password_window(ui);
+        self.show_folder_window(ui);
         if let Some(window) = &mut self.quick_open
             && let Some(outcome) = window.show(ui.ctx())
         {
@@ -303,6 +316,7 @@ impl App {
             || self.history.is_some()
             || self.quick_open.is_some()
             || self.password.is_some()
+            || self.folder_window.is_some()
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
@@ -674,7 +688,7 @@ impl App {
             Action::NewCollection => {
                 self.modal = Some(Modal::NewCollection {
                     name: "My collection".into(),
-                    parent: self.basics.collections_dir.display().to_string(),
+                    folder: self.basics.collections_dir.display().to_string(),
                 });
             }
             Action::OpenCollection => {
@@ -688,11 +702,8 @@ impl App {
                     text: String::new(),
                 });
             }
-            Action::CloseCollection(root) => {
-                self.workspace.entries.retain(|entry| entry.root != root);
-                self.detach(&root, Path::new(""));
-                self.save_session();
-            }
+            Action::CloseCollection(root) => self.close_collection(root),
+            Action::Folder => self.open_folder_window(),
             Action::RenameCollection(root) => {
                 let name = self
                     .workspace
@@ -769,10 +780,6 @@ impl App {
             }
             Outcome::Discarded(Modal::QuitLocked { .. }) => self.open_password_window(),
             Outcome::Discarded(_) => {}
-            Outcome::ChooseParent => {
-                self.dialogs
-                    .pick_folder(ui.ctx(), Purpose::NewCollectionParent);
-            }
         }
     }
 
@@ -802,13 +809,10 @@ impl App {
                     };
                 }
             }
-            Modal::NewCollection { name, parent } => {
-                let parent = PathBuf::from(parent.trim());
-                match Store::create(&parent, &Collection::new(name.trim())) {
-                    Ok(store) => {
-                        self.basics.collections_dir = parent;
-                        self.open_collection(store.root());
-                    }
+            Modal::NewCollection { name, .. } => {
+                let folder = &self.basics.collections_dir;
+                match Store::create(folder, &Collection::new(name.trim())) {
+                    Ok(store) => self.open_collection(store.root()),
                     Err(error) => self.toasts.error(error.to_string()),
                 }
             }
@@ -989,6 +993,7 @@ impl App {
         for root in roots.collect::<Vec<_>>() {
             self.reload(&root);
         }
+        self.scan_folder();
     }
 
     fn reload(&mut self, root: &Path) {
@@ -1118,7 +1123,10 @@ impl App {
 
     fn open_collection(&mut self, root: &Path) {
         match self.workspace.open(root, &self.local) {
-            Ok(()) => self.save_session(),
+            Ok(()) => {
+                self.basics.closed.remove(root);
+                self.save_session();
+            }
             Err(error) => self.toasts.error(error.to_string()),
         }
     }
@@ -1334,9 +1342,10 @@ impl App {
                     name,
                     options,
                 } => self.export(&root, &item, &name, options, &path),
-                Purpose::NewCollectionParent => {
-                    if let Some(Modal::NewCollection { parent, .. }) = &mut self.modal {
-                        *parent = path.display().to_string();
+                Purpose::CollectionsFolder => {
+                    if let Some(window) = &mut self.folder_window {
+                        window.folder = path.display().to_string();
+                        window.error = None;
                     }
                 }
                 Purpose::BodyFile { tab }

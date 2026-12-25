@@ -8,8 +8,8 @@ use askpad_core::{
     bundle::{Bundle, Item, Settings},
     local::{LocalStore, PREFERENCES_FILE},
     model::{
-        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, KeyValue, Part, PartValue, Request,
-        Variable,
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, KeyValue, Part, PartValue,
+        Request, Variable,
     },
     storage::Store,
 };
@@ -1206,4 +1206,83 @@ fn closing_with_locked_drafts_asks_first() {
     unlock(&mut harness, PASSWORD, "Collections");
     let harness = restart(harness);
     assert_eq!(local_files_with(&harness, "example.com"), [""; 0]);
+}
+
+#[test]
+fn the_folder_decides_which_collections_are_listed() {
+    let mut harness = harness();
+    let folder = harness.state().dir.path().join("collections");
+    for name in ["first", "second"] {
+        Store::create(&folder, &Collection::new(name)).unwrap();
+    }
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    harness.get_by_label("first");
+    choose(&mut harness, "second", "Close");
+    let mut harness = restart(harness);
+    harness.get_by_label("first");
+    assert!(harness.query_by_label("second").is_none());
+
+    let folder = harness.state().dir.path().join("collections");
+    let app = harness.state_mut().app.as_mut().unwrap();
+    app.import(&folder.join("second"));
+    harness.run();
+    let mut harness = restart(harness);
+    harness.get_by_label("second");
+
+    let folder = harness.state().dir.path().join("collections");
+    std::fs::remove_dir_all(folder.join("first")).unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    assert!(harness.query_by_label("first").is_none());
+}
+
+#[test]
+fn collections_move_to_a_new_folder() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness_with_secrets(&server);
+    let dir = harness.state().dir.path().to_owned();
+    std::fs::create_dir(dir.join("collections/api/.git")).unwrap();
+    create_second(&mut harness);
+
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Collections folder…");
+    fill(&mut harness, "Folder", &dir.display().to_string());
+    click(&mut harness, "Use this folder");
+    harness.get_by_label_contains("askpad keeps your secrets in this folder");
+    fill(
+        &mut harness,
+        "Folder",
+        &dir.join("new/place").display().to_string(),
+    );
+    harness
+        .get_by_role_and_label(Role::CheckBox, "second")
+        .click();
+    harness.run();
+    click(&mut harness, "Use this folder");
+    assert!(harness.query_by_label("Use this folder").is_none());
+
+    assert!(dir.join("new/place/api/.git").is_dir());
+    assert!(!dir.join("collections/api").exists());
+    assert!(dir.join("collections/second").exists());
+    assert!(request(&mut harness).url.ends_with("/hush-draft"));
+    shortcut(&mut harness, Key::S);
+    let store = Store::load(&dir.join("new/place/api")).unwrap();
+    let saved = store.request(Path::new("login.json")).unwrap();
+    assert!(saved.value.url.ends_with("/hush-draft"));
+
+    let mut harness = restart(harness);
+    harness.get_by_label("second");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200");
+    let requests = runtime.block_on(server.received_requests()).unwrap();
+    let last = &requests.last().unwrap().headers;
+    assert_eq!(last["authorization"], "Bearer hush-secret");
+}
+
+fn create_second(harness: &mut TestHarness) {
+    click(harness, "Add");
+    click(harness, "New collection…");
+    fill(harness, "Name", "second");
+    click(harness, "Create");
 }

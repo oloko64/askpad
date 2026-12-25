@@ -31,6 +31,7 @@ pub enum Action {
         root: PathBuf,
         path: PathBuf,
     },
+    Folder,
     Password,
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
@@ -69,6 +70,13 @@ pub enum Action {
     },
 }
 
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub is_locked: bool,
+    /// The folder that holds all collections.
+    pub folder: &'a Path,
+}
+
 /// The item that is being dragged.
 #[derive(Clone, PartialEq, Eq)]
 struct Dragged {
@@ -80,8 +88,9 @@ pub fn ui(
     ui: &mut Ui,
     workspace: &mut Workspace,
     active: Option<(&Path, &Path)>,
-    is_locked: bool,
+    view: View,
 ) -> Option<Action> {
+    let is_locked = view.is_locked;
     let mut action = None;
     ui.horizontal(|ui| {
         ui.strong("Collections");
@@ -111,11 +120,13 @@ pub fn ui(
             .on_hover_text("Create, open or import")
             .accessible_name("Add");
             let menu = ui.menu_button("⚙", preferences::menu);
-            if menu.inner == Some(true) {
-                action = Some(Action::Password);
+            match menu.inner.flatten() {
+                Some(preferences::Item::Folder) => action = Some(Action::Folder),
+                Some(preferences::Item::Password) => action = Some(Action::Password),
+                None => {}
             }
             menu.response
-                .on_hover_text("Theme, size and shortcuts")
+                .on_hover_text("Theme, size, folder, password and shortcuts")
                 .accessible_name("Preferences");
         });
     });
@@ -140,7 +151,7 @@ pub fn ui(
                 let active = active
                     .filter(|(root, _)| *root == entry.root)
                     .map(|(_, path)| path);
-                if let Some(chosen) = collection(ui, entry, active, is_locked) {
+                if let Some(chosen) = collection(ui, entry, active, view) {
                     action = Some(chosen);
                 }
                 ui.add_space(6.0);
@@ -154,18 +165,16 @@ fn button_unless(ui: &mut Ui, is_locked: bool, label: &str) -> Response {
         .on_disabled_hover_text("Unlock your secrets first")
 }
 
-fn collection(
-    ui: &mut Ui,
-    entry: &mut Entry,
-    active: Option<&Path>,
-    is_locked: bool,
-) -> Option<Action> {
+fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>, view: View) -> Option<Action> {
+    let is_locked = view.is_locked;
     let mut action = None;
     let root = entry.root.clone();
     let name = entry.name();
+    let is_outside = root.parent() != Some(view.folder);
     let row = Row {
         id: ui.scope_id().with(&root),
         name: &name,
+        note: if is_outside { "outside" } else { "" },
         depth: 0,
         marker: Marker::Arrow(entry.is_open),
         selected: false,
@@ -232,7 +241,11 @@ fn collection(
             return action;
         }
     };
-    let response = response.on_hover_text(root.display().to_string());
+    let mut place = root.display().to_string();
+    if is_outside {
+        place.push_str("\nOutside of the collections folder");
+    }
+    let response = response.on_hover_text(place);
     if let Some(dragged) = response.dnd_release_payload::<Dragged>()
         && dragged.root == root
     {
@@ -291,6 +304,7 @@ impl Tree<'_> {
         let row = Row {
             id: ui.scope_id().with((self.root, path)),
             name: node.name(),
+            note: "",
             depth,
             marker,
             selected: self.active == Some(path),
@@ -472,6 +486,8 @@ enum Marker<'a> {
 struct Row<'a> {
     id: Id,
     name: &'a str,
+    /// Shown at the end while the row is not in use.
+    note: &'a str,
     depth: usize,
     marker: Marker<'a>,
     selected: bool,
@@ -548,8 +564,17 @@ impl Row<'_> {
         };
         let right = if show_button {
             button_rect.left()
-        } else {
+        } else if self.note.is_empty() {
             rect.right() - 4.0
+        } else {
+            let note = ui.painter().text(
+                egui::pos2(rect.right() - 4.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                self.note,
+                TextStyle::Small.resolve(ui.style()),
+                visuals.weak_text_color(),
+            );
+            note.left() - 6.0
         };
         let mut job = egui::text::LayoutJob::simple_singleline(
             self.name.to_owned(),

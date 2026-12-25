@@ -89,8 +89,14 @@ impl Preferences {
     }
 }
 
-/// Returns whether the window for the password should open.
-pub fn menu(ui: &mut Ui) -> bool {
+/// Windows that the menu opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    Folder,
+    Password,
+}
+
+pub fn menu(ui: &mut Ui) -> Option<Item> {
     let ctx = ui.ctx().clone();
     let old = Preferences::read(&ctx);
     let mut new = old;
@@ -104,7 +110,15 @@ pub fn menu(ui: &mut Ui) -> bool {
             ui.radio_value(&mut new.size, size, format!("{size}%"));
         }
     });
-    let password = ui.button("Password for secrets…").clicked();
+    let mut item = None;
+    for (label, target) in [
+        ("Collections folder…", Item::Folder),
+        ("Password for secrets…", Item::Password),
+    ] {
+        if ui.button(label).clicked() {
+            item = Some(target);
+        }
+    }
     ui.menu_button("Shortcuts", |ui| {
         Grid::new("shortcuts").num_columns(2).show(ui, |ui| {
             let modifier = if cfg!(target_os = "macos") {
@@ -126,7 +140,7 @@ pub fn menu(ui: &mut Ui) -> bool {
     if new != old {
         new.apply(&ctx);
     }
-    password
+    item
 }
 
 #[cfg(test)]

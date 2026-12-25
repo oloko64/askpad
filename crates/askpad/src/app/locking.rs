@@ -16,8 +16,12 @@ impl App {
     /// Loads the collections, and the tabs unless they are locked.
     pub(super) fn start(&mut self) {
         self.is_started = true;
+        let folder = &self.basics.collections_dir;
+        let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.clone());
+        self.basics.collections_dir = folder.components().collect();
         let roots = self.basics.collections.iter().cloned();
         self.workspace.entries = roots.map(|root| Entry::load(root, &self.local)).collect();
+        self.scan_folder();
         self.restore_session();
     }
 
