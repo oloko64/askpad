@@ -181,6 +181,7 @@ mod tests {
                 follow_redirects: false,
                 verify_certificates: false,
                 timeout_seconds: 5,
+                ..Options::default()
             },
             ..Request::default()
         };

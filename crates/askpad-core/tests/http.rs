@@ -1,9 +1,11 @@
 use std::{
     io::Write,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use askpad_core::{
+    cookies::Jar,
     http::{Engine, Event, MAX_BODY_BYTES, Response, SendId},
     model::{Body, KeyValue, Options, Part, PartValue, Request},
     prepare::prepare,
@@ -67,7 +69,7 @@ fn wait(engine: &mut Engine) -> Event {
 
 fn send(request: &Request) -> Result<Response, String> {
     let mut engine = engine();
-    engine.send(prepare(request)?);
+    engine.send(prepare(request)?, None);
     match wait(&mut engine) {
         Event::Finished { result, .. } => result.map(|response| *response),
         Event::Downloaded { .. } => panic!("unexpected event"),
@@ -284,16 +286,16 @@ fn a_canceled_send_never_reports() {
     server.on("/fast", ResponseTemplate::new(200).set_body_string("fast"));
     let mut engine = engine();
 
-    let canceled = engine.send(prepare(&server.request("/slow")).unwrap());
+    let canceled = engine.send(prepare(&server.request("/slow")).unwrap(), None);
     engine.cancel(canceled);
     assert!(!engine.is_running(canceled));
 
     // This one has finished, but its event is still in the queue.
-    let late: SendId = engine.send(prepare(&server.request("/fast")).unwrap());
+    let late: SendId = engine.send(prepare(&server.request("/fast")).unwrap(), None);
     std::thread::sleep(Duration::from_millis(200));
     engine.cancel(late);
 
-    let current = engine.send(prepare(&server.request("/fast")).unwrap());
+    let current = engine.send(prepare(&server.request("/fast")).unwrap(), None);
     match wait(&mut engine) {
         Event::Finished { id, .. } => assert_eq!(id, current),
         Event::Downloaded { .. } => panic!("unexpected event"),
@@ -317,7 +319,7 @@ fn large_bodies_are_cut_and_can_be_downloaded() {
     let folder = tempfile::tempdir().unwrap();
     let target = folder.path().join("body.bin");
     let mut engine = engine();
-    engine.download(prepare(&server.request("/")).unwrap(), target.clone());
+    engine.download(prepare(&server.request("/")).unwrap(), None, target.clone());
     match wait(&mut engine) {
         Event::Downloaded { result, .. } => assert_eq!(result, Ok(size as u64)),
         Event::Finished { .. } => panic!("unexpected event"),
@@ -338,4 +340,38 @@ fn binary_bodies_have_no_text() {
     let response = send(&server.request("/")).unwrap();
     assert!(response.body.text.is_none());
     assert_eq!(response.body.bytes.len(), 5);
+}
+
+#[test]
+fn cookies_are_kept_and_sent_again() {
+    let server = Server::new();
+    let login = ResponseTemplate::new(302)
+        .insert_header("set-cookie", "sid=abc; Path=/; HttpOnly")
+        .insert_header("location", "/home");
+    server.on("/login", login);
+    server.on("/home", ResponseTemplate::new(200));
+    let jar = Arc::new(Jar::default());
+    let mut engine = engine();
+    let mut cookie_of = |request: &Request| {
+        engine.send(prepare(request).unwrap(), Some(&jar));
+        wait(&mut engine);
+        let received = server.received();
+        received
+            .headers
+            .get("cookie")
+            .map(|value| value.to_str().unwrap().to_owned())
+    };
+    // The page behind the redirect already gets the cookie.
+    assert_eq!(
+        cookie_of(&server.request("/login")).as_deref(),
+        Some("sid=abc")
+    );
+    let mut request = server.request("/home");
+    assert_eq!(cookie_of(&request).as_deref(), Some("sid=abc"));
+    request.headers = vec![KeyValue::new("Cookie", "own=1")];
+    assert_eq!(cookie_of(&request).as_deref(), Some("own=1"));
+    request.headers.clear();
+    request.options.use_cookies = false;
+    assert_eq!(cookie_of(&request), None);
+    assert_eq!(jar.list().len(), 1);
 }

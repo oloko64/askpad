@@ -576,6 +576,8 @@ fn capture_editor(ui: &mut Ui, captures: &mut Vec<Capture>) {
 fn options_editor(ui: &mut Ui, request: &mut Request) {
     let options = &mut request.options;
     ui.checkbox(&mut options.follow_redirects, "Follow redirects");
+    ui.checkbox(&mut options.use_cookies, "Send and keep cookies")
+        .on_hover_text("The cookies of the collection. A Cookie header replaces them.");
     ui.checkbox(&mut options.verify_certificates, "Check certificates");
     if !options.verify_certificates {
         ui.colored_label(

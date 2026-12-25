@@ -25,7 +25,9 @@ use reqwest::{
 use tokio::{io::AsyncWriteExt, runtime::Runtime, task::AbortHandle};
 
 use crate::{
-    VERSION, decode,
+    VERSION,
+    cookies::Jar,
+    decode,
     document::{Document, Syntax},
     prepare::{PreparedBody, PreparedPartValue, PreparedRequest},
 };
@@ -135,7 +137,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 pub struct Engine {
     /// `None` only while dropping.
     runtime: Option<Runtime>,
-    clients: HashMap<ClientOptions, Client>,
+    clients: HashMap<(ClientOptions, Option<usize>), Client>,
     running: HashMap<SendId, AbortHandle>,
     next_id: u64,
     sender: Sender<Event>,
@@ -163,8 +165,9 @@ impl Engine {
         })
     }
 
-    pub fn send(&mut self, request: PreparedRequest) -> SendId {
-        let client = self.client(&request);
+    /// Cookies are kept in the jar, if there is one.
+    pub fn send(&mut self, request: PreparedRequest, jar: Option<&Arc<Jar>>) -> SendId {
+        let client = self.client(&request, jar);
         self.spawn(move |id| async move {
             let result = match client {
                 Ok(client) => fetch(&client, request).await.map(Box::new),
@@ -175,8 +178,13 @@ impl Engine {
     }
 
     /// Sends the request and writes the body to a file, whatever its size.
-    pub fn download(&mut self, request: PreparedRequest, path: PathBuf) -> SendId {
-        let client = self.client(&request);
+    pub fn download(
+        &mut self,
+        request: PreparedRequest,
+        jar: Option<&Arc<Jar>>,
+        path: PathBuf,
+    ) -> SendId {
+        let client = self.client(&request, jar);
         self.spawn(move |id| async move {
             let result = match client {
                 Ok(client) => download(&client, request, &path).await,
@@ -229,15 +237,22 @@ impl Engine {
         id
     }
 
-    fn client(&mut self, request: &PreparedRequest) -> Result<Client, String> {
+    fn client(
+        &mut self,
+        request: &PreparedRequest,
+        jar: Option<&Arc<Jar>>,
+    ) -> Result<Client, String> {
+        let jar = jar.filter(|_| request.options.use_cookies);
         let options = ClientOptions {
             follow_redirects: request.options.follow_redirects,
             verify_certificates: request.options.verify_certificates,
         };
-        if let Some(client) = self.clients.get(&options) {
+        // The client keeps the jar alive, so the address stays its own.
+        let key = (options, jar.map(|jar| Arc::as_ptr(jar) as usize));
+        if let Some(client) = self.clients.get(&key) {
             return Ok(client.clone());
         }
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .redirect(if options.follow_redirects {
                 Policy::limited(MAX_REDIRECTS)
             } else {
@@ -245,10 +260,12 @@ impl Engine {
             })
             .referer(false)
             .connect_timeout(CONNECT_TIMEOUT)
-            .tls_danger_accept_invalid_certs(!options.verify_certificates)
-            .build()
-            .map_err(|error| describe(&error))?;
-        self.clients.insert(options, client.clone());
+            .tls_danger_accept_invalid_certs(!options.verify_certificates);
+        if let Some(jar) = jar {
+            builder = builder.cookie_provider(Arc::clone(jar));
+        }
+        let client = builder.build().map_err(|error| describe(&error))?;
+        self.clients.insert(key, client.clone());
         Ok(client)
     }
 }

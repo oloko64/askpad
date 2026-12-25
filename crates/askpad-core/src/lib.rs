@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod codegen;
+pub mod cookies;
 pub mod decode;
 pub mod document;
 pub mod http;

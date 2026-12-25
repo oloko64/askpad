@@ -10,9 +10,11 @@ repository.workspace = true
 [dependencies]
 askpad-core.workspace = true
 eframe.workspace = true
+jiff.workspace = true
 pollster.workspace = true
 rfd.workspace = true
 serde.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true

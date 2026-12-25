@@ -184,6 +184,8 @@ pub struct Options {
     pub verify_certificates: bool,
     /// 0 means no limit.
     pub timeout_seconds: u64,
+    /// Send the cookies of the collection and keep new ones.
+    pub use_cookies: bool,
 }
 
 impl Default for Options {
@@ -192,6 +194,7 @@ impl Default for Options {
             follow_redirects: true,
             verify_certificates: true,
             timeout_seconds: 0,
+            use_cookies: true,
         }
     }
 }

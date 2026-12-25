@@ -7,6 +7,7 @@ use std::{
 };
 
 use askpad_core::{
+    cookies::Jar,
     http::{Engine, SendId},
     json,
     model::{Body, Collection, KeyValue, Request},
@@ -37,6 +38,7 @@ pub enum ResponseState {
 pub struct Context {
     pub collection: Option<Collection>,
     pub scopes: Arc<Scopes>,
+    pub cookies: Option<Arc<Jar>>,
 }
 
 impl Context {
@@ -187,7 +189,7 @@ impl Tab {
         self.cancel(engine);
         self.response = match self.prepare(context, force) {
             Ok(request) => ResponseState::Loading {
-                id: engine.send(request),
+                id: engine.send(request, context.cookies.as_ref()),
                 since: Instant::now(),
             },
             Err(state) => state,

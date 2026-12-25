@@ -33,6 +33,7 @@ fn harness_in(dir: TempDir) -> TestHarness {
         local.save("session.json", &session).unwrap();
     }
     let mut harness = Harness::builder()
+        .with_max_steps(30)
         .with_size([1400.0, 800.0])
         .allow_missing_glyphs()
         .build_ui_state(
@@ -61,7 +62,8 @@ fn request(harness: &mut TestHarness) -> &mut Request {
 
 fn click(harness: &mut TestHarness, label: &str) {
     harness.get_by_label(label).click();
-    harness.run();
+    // A request that is still running keeps the screen moving.
+    harness.run_ok();
 }
 
 /// Replaces the text of a field.
@@ -571,4 +573,28 @@ fn a_token_from_a_response_is_used_by_the_next_request() {
     // The value is not in the files that are shared.
     let store = collection(&harness, "api");
     assert_eq!(store.collection().variables, []);
+}
+
+#[test]
+fn cookies_are_listed_and_deleted() {
+    let response = ResponseTemplate::new(200).insert_header("set-cookie", "sid=abc; Path=/");
+    let (runtime, server) = server(response);
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Login");
+    request(&mut harness).url = server.uri();
+    for _ in 0..2 {
+        click(&mut harness, "Send");
+        wait_for(&mut harness, "200 OK");
+    }
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert!(!received[0].headers.contains_key("cookie"));
+    assert_eq!(received[1].headers["cookie"], "sid=abc");
+
+    harness.get_by_label("Api").click_secondary();
+    harness.run();
+    click(&mut harness, "Cookies…");
+    harness.get_by_label("abc");
+    click(&mut harness, "Delete all");
+    harness.get_by_label("No cookies yet");
 }

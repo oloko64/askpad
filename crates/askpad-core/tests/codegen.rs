@@ -249,7 +249,7 @@ fn check(languages: &[Language]) {
             prepare(&request).unwrap()
         };
         let server = start_server();
-        engine.send(request_to(&server));
+        engine.send(request_to(&server), None);
         let start = Instant::now();
         let result = loop {
             if let Some(Event::Finished { result, .. }) = engine.poll() {

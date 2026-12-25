@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     code_window::{self, CodeWindow},
+    cookie_window::{self, CookieWindow},
     dialogs::Dialogs,
     fields,
     modals::{self, Modal, Outcome},
@@ -87,6 +88,7 @@ pub struct App {
     modal: Option<Modal>,
     settings: Option<Settings>,
     code: Option<CodeWindow>,
+    cookies: Option<CookieWindow>,
     workspace: Workspace,
     /// Never empty.
     tabs: Vec<Tab>,
@@ -123,6 +125,7 @@ impl App {
             modal: None,
             settings: None,
             code: None,
+            cookies: None,
             workspace,
             active: session.active.min(tabs.len() - 1),
             session,
@@ -139,7 +142,11 @@ impl App {
             self.reload_collections();
         }
         self.keep_session(ui);
-        if self.modal.is_none() && self.settings.is_none() && self.code.is_none() {
+        if self.modal.is_none()
+            && self.settings.is_none()
+            && self.code.is_none()
+            && self.cookies.is_none()
+        {
             self.shortcuts(ui);
         }
         let context = self.context(self.active);
@@ -189,6 +196,12 @@ impl App {
             if !is_open {
                 self.code = None;
             }
+        }
+        if let Some(window) = &self.cookies {
+            if !cookie_window::show(ui.ctx(), window) {
+                self.cookies = None;
+            }
+            self.save_cookies();
         }
         if let Some(outcome) = modals::show(ui.ctx(), &mut self.modal, &self.workspace) {
             self.answered(ui, outcome);
@@ -350,6 +363,7 @@ impl App {
         tab::Context {
             collection: store.map(|store| store.collection().clone()),
             scopes: Arc::new(state.scopes(&tab.request, store)),
+            cookies: entry.map(|entry| Arc::clone(&entry.cookies)),
         }
     }
 
@@ -409,6 +423,15 @@ impl App {
         }
     }
 
+    fn save_cookies(&mut self) {
+        for entry in &self.workspace.entries {
+            if let Err(error) = entry.save_cookies(&self.local) {
+                self.toasts
+                    .error(format!("Could not save the cookies: {error}"));
+            }
+        }
+    }
+
     fn save_settings(&mut self) {
         let Some(settings) = self.settings.take() else {
             return;
@@ -458,6 +481,12 @@ impl App {
             }
             Action::Settings(root) => {
                 self.settings = self.workspace.entry(&root).and_then(Settings::new);
+            }
+            Action::Cookies(root) => {
+                self.cookies = self.workspace.entry(&root).map(|entry| CookieWindow {
+                    jar: Arc::clone(&entry.cookies),
+                    collection: entry.name(),
+                });
             }
             Action::Open { root, path } => self.open(root, path),
             Action::NewRequest { root, folder } => {
@@ -947,6 +976,7 @@ impl App {
 
     fn receive_responses(&mut self) {
         while let Some(event) = self.engine.poll() {
+            self.save_cookies();
             match event {
                 http::Event::Finished { id, result } => {
                     let is_waiting = |tab: &Tab| matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id);
@@ -1057,7 +1087,10 @@ impl App {
             }
             (Purpose::SaveBody { .. }, _) => self.save_body(index, &path),
             (Purpose::Download { .. }, _) => match tab.prepare(&context, true) {
-                Ok(request) => tab.download = Some(self.engine.download(request, path)),
+                Ok(request) => {
+                    let jar = context.cookies.as_ref();
+                    tab.download = Some(self.engine.download(request, jar, path));
+                }
                 Err(state) => tab.response = state,
             },
             _ => {}

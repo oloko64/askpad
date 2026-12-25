@@ -1,5 +1,6 @@
 pub mod app;
 mod code_window;
+mod cookie_window;
 mod dialogs;
 mod fields;
 mod modals;

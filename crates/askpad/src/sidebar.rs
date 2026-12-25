@@ -27,6 +27,7 @@ pub enum Action {
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
+    Cookies(PathBuf),
     Open {
         root: PathBuf,
         path: PathBuf,
@@ -159,6 +160,9 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>) -> Option<A
             ui.separator();
             if ui.button("Settings…").clicked() {
                 action = Some(Action::Settings(root.clone()));
+            }
+            if ui.button("Cookies…").clicked() {
+                action = Some(Action::Cookies(root.clone()));
             }
             if ui.button("Rename…").clicked() {
                 action = Some(Action::RenameCollection(root.clone()));

@@ -2,34 +2,57 @@
 
 use std::{
     collections::HashSet,
+    io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use askpad_core::{
+    cookies::Jar,
     local::LocalStore,
     state::{self, State},
     storage::{Error, Store},
 };
 
+use uuid::Uuid;
+
 pub struct Entry {
     pub root: PathBuf,
     pub store: Result<Store, Error>,
     pub state: State,
+    pub cookies: Arc<Jar>,
     pub is_open: bool,
     /// Folders whose content is visible.
     pub open_folders: HashSet<PathBuf>,
 }
 
+fn cookie_file(collection: Uuid) -> String {
+    format!("cookies/{collection}.json")
+}
+
 impl Entry {
+    pub fn save_cookies(&self, local: &LocalStore) -> io::Result<()> {
+        match (&self.store, self.cookies.save()) {
+            (Ok(store), Some(content)) => local.save(&cookie_file(store.id()), &content),
+            _ => Ok(()),
+        }
+    }
+
     pub fn load(root: PathBuf, local: &LocalStore) -> Self {
         let store = Store::load(&root);
         let saved = store
             .as_ref()
             .ok()
             .and_then(|store| local.load(&state::file_name(store.id())));
+        let cookies = store
+            .as_ref()
+            .ok()
+            .and_then(|store| local.load(&cookie_file(store.id())))
+            .map_or_else(Jar::default, |saved| Jar::load(&saved));
         Self {
             store,
             state: saved.unwrap_or_default(),
+            cookies: Arc::new(cookies),
             root,
             is_open: true,
             open_folders: HashSet::new(),

@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 base64.workspace = true
 brotli.workspace = true
+cookie_store.workspace = true
 directories.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
