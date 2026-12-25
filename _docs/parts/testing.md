@@ -19,9 +19,9 @@ cargo test --workspace --locked
 | [askpad/tests/app.rs](../../crates/askpad/tests/app.rs) | Clicks through the whole app without a screen |
 | [askpad/tests/viewer.rs](../../crates/askpad/tests/viewer.rs) | The view for large texts |
 
-Four tests are ignored by default: three measure time and need `--release`, and one builds a Rust project.
+Five tests are ignored by default: four measure time and need `--release`, and one builds a Rust project.
 
-Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `harness_with_keys` (with a certain key store), `restart`, `open_protection`, `set_password`, `unlock`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`, `server_for_certificates`, `token_server` (gives tokens of OAuth 2), `press_secondary` (the right mouse button), `point_in_body` (a row of the response), `copied` (the clipboard), `save_settings`, `files_with` (files that contain a text), `local_state` (what is kept outside of the files).
+Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `harness_with_keys` (with a certain key store), `restart`, `open_protection`, `set_password`, `unlock`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`, `server_for_certificates`, `token_server` (gives tokens of OAuth 2), `redirecting_server` (leads to another server, or to none), `press_secondary` (the right mouse button), `point_in_body` (a row of the response), `copied` (the clipboard), `copy_with` (clicks and returns what was copied), `save_settings`, `files_with` (files that contain a text), `local_state` (what is kept outside of the files).
 
 Things that cost time before:
 

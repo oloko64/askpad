@@ -3,7 +3,7 @@
 | Task | Start here |
 |---|---|
 | The editor of a request | [request_panel.rs](../../crates/askpad/src/request_panel.rs), [fields.rs](../../crates/askpad/src/fields.rs) (text fields and tables that know variables) |
-| The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images, [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) for events |
+| The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images, [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) for events, [sent_panel.rs](../../crates/askpad/src/sent_panel.rs) for the request that was sent |
 | The filter of a JSON body, and the menu of a value | [json_filter.rs](../../crates/askpad/src/json_filter.rs). `Viewer::place` says which value was clicked or found |
 | Tabs, drafts, unsaved changes | [tab.rs](../../crates/askpad/src/tab.rs), [tab_bar.rs](../../crates/askpad/src/tab_bar.rs) |
 | The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
@@ -21,6 +21,7 @@
 - Colors come from `theme.rs` and exist for dark and light. Look at both after a change.
 - Every field and button needs a name for screen readers, with `accessible_name` if it has no text. The tests use the same names.
 - A menu of the right mouse button also needs a button, such as "Value" next to "Filter", for the keyboard and screen readers.
+- `reveal_button` remembers a value for as long as the app runs. Where a secret must be hidden again, keep the state with the data, as `SentView` does.
 - A texture is created once and kept, as in `PictureView`. It must not be larger than `max_texture_side`.
 - The highlighted button is the safe choice. "Push anyway" and "Allow this server" are therefore never highlighted.
 

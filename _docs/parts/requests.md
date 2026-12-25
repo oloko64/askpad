@@ -8,6 +8,7 @@
 | Filling a request with its collection and variables | [resolve.rs](../../crates/askpad-core/src/resolve.rs) |
 | Splitting a typed address and building the final one | [url.rs](../../crates/askpad-core/src/url.rs) |
 | Sending, downloads, canceling | [http.rs](../../crates/askpad-core/src/http.rs) (`Engine`), [prepare.rs](../../crates/askpad-core/src/prepare.rs) |
+| Showing the request that was sent | [sent.rs](../../crates/askpad-core/src/sent.rs) (`Sent`), `trace` in [resolve.rs](../../crates/askpad-core/src/resolve.rs), [sent_panel.rs](../../crates/askpad/src/sent_panel.rs) |
 | Values taken from responses | [capture.rs](../../crates/askpad-core/src/capture.rs), [app/captures.rs](../../crates/askpad/src/app/captures.rs) |
 | Filtering JSON, and the path of a value | [filter.rs](../../crates/askpad-core/src/filter.rs), [locate.rs](../../crates/askpad-core/src/locate.rs), [json_filter.rs](../../crates/askpad/src/json_filter.rs) |
 | Tokens of OAuth 2 | [oauth/](../../crates/askpad-core/src/oauth/mod.rs) (`Tokens`, `TokenSource`), [token_panel.rs](../../crates/askpad/src/token_panel.rs), [app/tokens.rs](../../crates/askpad/src/app/tokens.rs) |
@@ -19,6 +20,23 @@
 | Cookies, history | [cookies.rs](../../crates/askpad-core/src/cookies.rs), [history.rs](../../crates/askpad-core/src/history.rs), [cookie_window.rs](../../crates/askpad/src/cookie_window.rs), [history_window.rs](../../crates/askpad/src/history_window.rs) |
 
 **Sending.** `Tab::send` → `resolve` (settings of the collection and its folders from `App::context`, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
+
+**The sent request.** `Tab::send` keeps a `Sent` in `Tab::sent_view`, for the tab "Request".
+
+- It has every text twice: as it was sent, and with dots. `trace` fills in the request two times. The second time, `Resolver::repeat_hidden` puts `HIDDEN` in the place of secrets and uses the same values for built-in variables as the first time, so both must go through the texts in the same order. Typed secrets become variables in a copy first.
+- Do not look for secrets in the finished request instead. They change their form in an address, in Base64 and in JSON.
+- If the hidden version cannot be prepared, for example because a port is secret, everything is hidden.
+- `Event::Sending` has the request as it is really sent, with cookies and the token. `Trip::final_request` adds what the HTTP library would add later. It comes again for every redirect, and `Event::Answered` has the status of each answer. Downloads and WebSocket do not report them. Without `Event::Sending`, nothing was sent.
+- Each `Event::Sending` after the first adds a `Step`. `Sent::header_changes` compares a step with the one before. The addresses of redirects come from the server, so their query is always hidden, and so is every part of the path that is a secret of the request.
+- It is only in memory. The history and `SavedTab` must not get it. A new send replaces it, which also hides the secrets again.
+
+**Redirects.** `Trip::follow` follows them, never the HTTP library, for every way to send. Its rules are those of browsers: what becomes a `GET`, and which headers another server does not get. The test `redirects_change_the_request_like_browsers_do` has all cases.
+
+- Another server gets no secrets: no `Authorization`, no typed `Cookie`, no login in the address, no header in `PreparedRequest::secret_headers`, and no WebSocket protocol if that header has a secret. If the body has a secret and would be sent again, the send ends with an error. `Options::redirect_secrets` allows all of it for one request and is off by default.
+- `PreparedRequest::find_secrets` finds these parts by comparing the request with the hidden version from `trace`. `Tab::prepare_resolved` calls it for every way to send. Without it, only the headers that `is_secret_header` recognizes and the API key are known, and `has_secret_body` looks for known keys and names. If there is no hidden version, everything counts as secret.
+- A file is sent again, because askpad does not look into it. Cookies of the collection come from the `Jar`, which only gives them to their own server.
+- Copied code follows redirects by the rules of its own library, so it does not have this protection.
+- The import never turns the option on.
 
 **Auth and headers from outside.** The innermost folder wins, then the collection. `tab::Context::collection` has them merged, `inherited_auth` says where the auth comes from, and `problem` blocks sending and copying code if a folder cannot be read. `App::move_item` tells the user when a move changes them.
 

@@ -383,8 +383,12 @@ pub struct Message {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Options {
     pub follow_redirects: bool,
+    /// Also give the secrets of the request to other servers that a redirect leads to.
+    #[serde(skip_serializing_if = "is_false")]
+    pub redirect_secrets: bool,
     pub verify_certificates: bool,
     /// 0 means no limit.
     pub timeout_seconds: u64,
@@ -396,6 +400,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             follow_redirects: true,
+            redirect_secrets: false,
             verify_certificates: true,
             timeout_seconds: 0,
             use_cookies: true,
@@ -780,6 +785,7 @@ mod tests {
         .unwrap();
         assert!(request.headers[0].enabled);
         assert!(request.options.follow_redirects);
+        assert!(!request.options.redirect_secrets);
         assert_eq!(request.options.timeout_seconds, 5);
         assert_eq!(request.auth, Auth::Inherit);
     }

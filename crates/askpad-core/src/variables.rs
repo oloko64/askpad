@@ -1,6 +1,12 @@
 //! Finds `{{variables}}` in text and replaces them with their values.
 
-use std::{collections::BTreeMap, fmt, ops::Range};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+    ops::Range,
+};
+
+use zeroize::Zeroizing;
 
 use crate::{
     built_ins::{self, BUILT_INS},
@@ -186,6 +192,45 @@ impl Scopes {
     }
 }
 
+/// A secret variable that was put into a request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UsedSecret {
+    pub name: String,
+    pub source: Source,
+    /// `None` if it has no value, so that `{{name}}` stays in the text.
+    pub value: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for UsedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UsedSecret")
+            .field("name", &self.name)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a [`Resolver`] put into the texts.
+#[derive(Default)]
+pub struct Trace {
+    /// Names and values in the order in which they were used.
+    built_ins: VecDeque<(String, String)>,
+    pub secrets: Vec<UsedSecret>,
+}
+
+impl Trace {
+    fn add(&mut self, name: &str, source: &Source, value: Option<&str>) {
+        let is_known = |used: &UsedSecret| used.name == name && used.source == *source;
+        if !self.secrets.iter().any(is_known) {
+            self.secrets.push(UsedSecret {
+                name: name.to_owned(),
+                source: source.clone(),
+                value: value.map(|value| Zeroizing::new(value.to_owned())),
+            });
+        }
+    }
+}
+
 /// Replaces variables and collects what went wrong. Text with a problem stays as it is.
 pub struct Resolver<'a> {
     scopes: &'a Scopes,
@@ -195,6 +240,9 @@ pub struct Resolver<'a> {
     hides_secrets: bool,
     /// What was put into the text for each variable in [`Mode::Placeholders`].
     placeholders: Vec<(String, String)>,
+    trace: Option<Trace>,
+    /// Values of built-in variables that are used again instead of new ones.
+    replay: Option<VecDeque<(String, String)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -215,6 +263,30 @@ impl<'a> Resolver<'a> {
             mode: Mode::Values,
             hides_secrets: false,
             placeholders: Vec::new(),
+            trace: None,
+            replay: None,
+        }
+    }
+
+    /// Remembers what it puts in. [`Self::take_trace`] returns it.
+    pub fn traced(scopes: &'a Scopes) -> Self {
+        Self {
+            trace: Some(Trace::default()),
+            ..Self::new(scopes)
+        }
+    }
+
+    pub fn take_trace(&mut self) -> Trace {
+        self.trace.take().unwrap_or_default()
+    }
+
+    /// Gives the same text as the resolver that `trace` is from, with [`HIDDEN`] in the
+    /// place of secrets. The texts must come in the same order.
+    pub fn repeat_hidden(scopes: &'a Scopes, trace: &Trace) -> Self {
+        Self {
+            hides_secrets: true,
+            replay: Some(trace.built_ins.clone()),
+            ..Self::new(scopes)
         }
     }
 
@@ -323,6 +395,22 @@ impl<'a> Resolver<'a> {
         out.push_str(&text[copied..]);
     }
 
+    fn built_in(&mut self, name: &str) -> Option<String> {
+        if let Some(replay) = &mut self.replay {
+            if replay.front().is_some_and(|(used, _)| used == name) {
+                return replay.pop_front().map(|(_, value)| value);
+            }
+            // A new value would not be the one that was sent.
+            return built_ins::value(name, true).map(|_| HIDDEN.to_owned());
+        }
+        let value = built_ins::value(name, self.mode == Mode::Preview)?;
+        if let Some(trace) = &mut self.trace {
+            let entry = (name.to_owned(), value.clone());
+            trace.built_ins.push_back(entry);
+        }
+        Some(value)
+    }
+
     fn append_value(
         &mut self,
         name: &str,
@@ -335,7 +423,7 @@ impl<'a> Resolver<'a> {
         }
         // An own variable wins, but its value can still use the built-in one.
         let is_own = self.scopes.find(name).is_some() && !open.iter().any(|other| other == name);
-        if !is_own && let Some(value) = built_ins::value(name, self.mode == Mode::Preview) {
+        if !is_own && let Some(value) = self.built_in(name) {
             out.push_str(&value);
             return None;
         }
@@ -345,10 +433,13 @@ impl<'a> Resolver<'a> {
             return Some(Problem::Cycle(names));
         }
         let scopes = self.scopes;
-        let Some((_, value)) = scopes.find(name) else {
+        let Some((source, value)) = scopes.find(name) else {
             return Some(Problem::Missing(name.to_owned()));
         };
         let Some(text) = &value.text else {
+            if let Some(trace) = &mut self.trace {
+                trace.add(name, source, None);
+            }
             let name = name.to_owned();
             return Some(if scopes.is_locked {
                 Problem::Locked(name)
@@ -370,7 +461,11 @@ impl<'a> Resolver<'a> {
             }
             out.push_str(HIDDEN);
         } else {
+            let start = out.len();
             self.append(text, open, out);
+            if let Some(trace) = self.trace.as_mut().filter(|_| value.secret) {
+                trace.add(name, source, Some(&out[start..]));
+            }
         }
         open.pop();
         None

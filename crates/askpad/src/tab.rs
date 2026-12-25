@@ -18,7 +18,8 @@ use askpad_core::{
     model::{Auth, Body, Collection, KeyValue, Request},
     oauth::{TokenSource, Tokens},
     prepare::{PreparedRequest, prepare},
-    resolve::{oauth2, preview, resolve},
+    resolve::{Resolved, Traced, oauth2, preview, resolve, trace},
+    sent::Sent,
     socket::Socket,
     url::split_query,
     variables::{HIDDEN, Problem, Scopes, references, with_dots},
@@ -27,7 +28,7 @@ use askpad_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    request_panel::Section, response_panel::Shown, socket_panel::SocketView,
+    request_panel::Section, response_panel::Shown, sent_panel::SentView, socket_panel::SocketView,
     stream_panel::StreamView, token_panel::Pending,
 };
 
@@ -190,6 +191,8 @@ pub struct Tab {
     pub sent_with: Option<String>,
     /// The request that the response belongs to.
     pub sent: Option<Request>,
+    /// The same with its values, as it was sent. Only in memory, because it has secrets.
+    pub sent_view: Option<Box<SentView>>,
     /// Whether the last request had a token of OAuth 2.
     pub sent_token: bool,
     /// Why the JSON body is not valid. Updated when the body changes.
@@ -211,6 +214,7 @@ impl Tab {
             download: None,
             sent_with: None,
             sent: None,
+            sent_view: None,
             sent_token: false,
             json_problem: None,
         };
@@ -292,7 +296,19 @@ impl Tab {
         self.move_query_to_params();
         self.cancel(engine);
         self.sent = Some(self.request.clone());
-        let prepared = self.prepare(context, force);
+        self.sent_view = None;
+        let Traced {
+            resolved,
+            hidden,
+            secrets,
+        } = trace(&self.request, context.collection.as_ref(), &context.scopes);
+        let prepared = self.prepare_resolved(resolved, &hidden, context, force);
+        if let Ok(prepared) = &prepared
+            && !self.request.is_websocket()
+        {
+            let sent = Sent::new(prepared, &hidden, secrets);
+            self.sent_view = Some(Box::new(SentView::new(sent)));
+        }
         self.sent_token = prepared.as_ref().is_ok_and(|sent| sent.token.is_some());
         self.response = match prepared {
             Ok(request) if self.request.is_websocket() => {
@@ -312,10 +328,20 @@ impl Tab {
         context: &Context,
         force: bool,
     ) -> Result<PreparedRequest, ResponseState> {
+        let traced = trace(&self.request, context.collection.as_ref(), &context.scopes);
+        self.prepare_resolved(traced.resolved, &traced.hidden, context, force)
+    }
+
+    fn prepare_resolved(
+        &self,
+        mut resolved: Resolved,
+        hidden: &Request,
+        context: &Context,
+        force: bool,
+    ) -> Result<PreparedRequest, ResponseState> {
         if let Some(problem) = &context.problem {
             return Err(ResponseState::Failed(problem.clone()));
         }
-        let mut resolved = resolve(&self.request, context.collection.as_ref(), &context.scopes);
         let files = files_of(&self.request).into_iter();
         let unconfirmed = files.filter(|file| context.unconfirmed_files.contains(*file));
         resolved
@@ -326,6 +352,7 @@ impl Tab {
         }
         let mut prepared = prepare(&resolved.request).map_err(ResponseState::Failed)?;
         prepared.certificates = context.certificates.clone();
+        prepared.find_secrets(hidden);
         if prepared.token.is_some() {
             if context.scopes.is_locked {
                 let problem = "This request needs an access token. Unlock your secrets first";

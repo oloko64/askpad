@@ -15,7 +15,10 @@ use askpad_core::{
     socket::Socket,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivateKeyDer},
@@ -292,4 +295,73 @@ fn encrypted_connections_avoid_http2() {
     let socket = connect(&mut engine, &request);
     wait(&socket, "message", |log| log.entries.len() == 2);
     assert_eq!(entries(&socket)[1].1, "safe");
+}
+
+#[test]
+fn a_redirect_of_the_handshake_is_followed() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = listener.local_addr().unwrap();
+    runtime.spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let _ = first.read(&mut [0; 4096]).await.unwrap();
+        let answer = "HTTP/1.1 302 Found\r\nLocation: /live\r\nContent-Length: 0\r\n\
+                      Connection: close\r\n\r\n";
+        first.write_all(answer.as_bytes()).await.unwrap();
+        drop(first);
+        let (second, _) = listener.accept().await.unwrap();
+        let mut socket = accept_hdr_async(second, check).await.unwrap();
+        socket.send(Message::text("moved")).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut engine = Engine::new(|| {}).unwrap();
+    let socket = connect(&mut engine, &request(&format!("ws://{address}/old")));
+    wait(&socket, "the message", |log| {
+        log.entries
+            .iter()
+            .any(|entry| entry.kind == Kind::Received && entry.content == Content::text("moved"))
+    });
+}
+
+#[test]
+fn another_server_gets_no_secrets_of_the_handshake() {
+    for is_allowed in [false, true] {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listen = || runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let (first, last) = (listen(), listen());
+        let address = first.local_addr().unwrap();
+        let target = last.local_addr().unwrap();
+        let (sender, seen) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let (mut stream, _) = first.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await.unwrap();
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nLocation: ws://{target}/live\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            drop(stream);
+            let (mut stream, _) = last.accept().await.unwrap();
+            let mut head = vec![0; 4096];
+            let length = stream.read(&mut head).await.unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_lowercase();
+            sender.send(head).unwrap();
+        });
+        let mut request = request(&format!("ws://{address}/old"));
+        request.options.redirect_secrets = is_allowed;
+        request.headers = vec![
+            KeyValue::new("X-Plain", "1"),
+            KeyValue::new("Sec-WebSocket-Protocol", "live, hush-token"),
+        ];
+        let mut prepared = prepare(&request).unwrap();
+        prepared
+            .secret_headers
+            .push("Sec-WebSocket-Protocol".into());
+        let mut engine = Engine::new(|| {}).unwrap();
+        let _socket = engine.connect(prepared, None);
+        let head = seen.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(head.contains("x-plain: 1"), "{head}");
+        assert_eq!(head.contains("hush-token"), is_allowed, "{head}");
+        assert_eq!(head.contains("authorization"), is_allowed, "{head}");
+    }
 }

@@ -8,9 +8,15 @@ use askpad_core::{
     cookies::Jar,
     http::{Engine, Event, MAX_BODY_BYTES, Response, SendId},
     log::{Content, Kind, State},
-    model::{Body, Capture, CaptureSource, KeyValue, Options, Part, PartValue, Request},
-    prepare::prepare,
+    model::{
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, KeyValue, Options, Part, PartValue,
+        Request, Variable,
+    },
+    prepare::{PreparedRequest, prepare},
+    resolve::trace,
+    sent::FinalRequest,
     stream::Stream,
+    variables::{Scopes, Source},
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -58,11 +64,21 @@ fn engine() -> Engine {
     Engine::new(|| {}).unwrap()
 }
 
+/// Leaves out what is reported about the requests.
 fn wait(engine: &mut Engine) -> Event {
+    wait_with_steps(engine).0
+}
+
+/// Also returns the requests that were sent, with the status of their answers.
+fn wait_with_steps(engine: &mut Engine) -> (Event, Vec<(FinalRequest, Option<u16>)>) {
     let start = Instant::now();
+    let mut steps = Vec::new();
     loop {
-        if let Some(event) = engine.poll() {
-            return event;
+        match engine.poll() {
+            Some(Event::Sending { request, .. }) => steps.push((request, None)),
+            Some(Event::Answered { status, .. }) => steps.last_mut().unwrap().1 = Some(status),
+            Some(event) => return (event, steps),
+            None => {}
         }
         assert!(start.elapsed() < Duration::from_secs(20), "no event");
         std::thread::sleep(Duration::from_millis(5));
@@ -605,4 +621,354 @@ fn cookies_are_kept_and_sent_again() {
     request.options.use_cookies = false;
     assert_eq!(cookie_of(&request), None);
     assert_eq!(jar.list().len(), 1);
+}
+
+/// Compares what was reported with what the server got.
+fn check_reported(server: &Server, steps: &[(FinalRequest, Option<u16>)]) {
+    let received = server.runtime.block_on(server.mock.received_requests());
+    let received = received.unwrap();
+    assert!(!steps.is_empty() && received.len() >= steps.len());
+    for (received, (step, _)) in received[received.len() - steps.len()..].iter().zip(steps) {
+        let sort = |mut rows: Vec<(String, String)>| {
+            rows.retain(|(name, _)| name != "host" && name != "content-length");
+            rows.sort();
+            rows
+        };
+        let headers = received.headers.iter();
+        let headers = headers.map(|(name, value)| {
+            let value = value.to_str().unwrap().to_owned();
+            (name.to_string(), value)
+        });
+        assert_eq!(sort(step.headers.clone()), sort(headers.collect()));
+        assert_eq!(step.method, received.method.as_str());
+        assert_eq!(step.url.path(), received.url.path());
+        assert_eq!(step.url.query(), received.url.query());
+        assert_eq!(step.has_body, !received.body.is_empty());
+    }
+}
+
+#[test]
+fn the_reported_requests_are_those_that_arrive() {
+    let server = Server::new();
+    let login = ResponseTemplate::new(200).insert_header("set-cookie", "sid=abc; Path=/");
+    server.on("/", login);
+    let jar = Arc::new(Jar::default());
+    let mut engine = engine();
+    let mut check = |request: &Request| {
+        engine.send(prepare(request).unwrap(), Some(&jar));
+        let steps = wait_with_steps(&mut engine).1;
+        check_reported(&server, &steps);
+        let [(step, Some(200))] = &steps[..] else {
+            panic!("unexpected {steps:?}")
+        };
+        step.clone()
+    };
+    let has = |step: &FinalRequest, name: &str| step.headers.iter().any(|(n, _)| n == name);
+    let mut request = server.request("/");
+    let step = check(&request);
+    assert!(has(&step, "user-agent") && has(&step, "accept") && !has(&step, "cookie"));
+    assert!(has(&check(&request), "cookie"));
+
+    request.headers = vec![
+        KeyValue::new("Cookie", "own=1"),
+        KeyValue::new("X-Test", "1"),
+        KeyValue::new("X-Test", "2"),
+        KeyValue::new("Accept", "text/plain"),
+    ];
+    request.method = "POST".into();
+    request.body = Body::Multipart {
+        parts: vec![Part {
+            name: "a".into(),
+            value: PartValue::Text("1".into()),
+            ..Part::default()
+        }],
+    };
+    let step = check(&request);
+    let content_type = step.headers.iter().find(|(name, _)| name == "content-type");
+    assert!(content_type.unwrap().1.contains("boundary="));
+    assert!(!format!("{step:?}").contains("own=1"));
+}
+
+#[test]
+fn every_redirect_is_reported() {
+    let server = Server::new();
+    let to =
+        |status, address: &str| ResponseTemplate::new(status).insert_header("location", address);
+    server.on(
+        "/start",
+        to(307, "/middle").insert_header("set-cookie", "sid=abc; Path=/"),
+    );
+    server.on("/middle", to(302, "/end?x=1#part"));
+    server.on("/end", ResponseTemplate::new(200));
+    server.on("/loop", to(302, "/loop"));
+    server.on("/away", to(302, "ftp://a.io/x"));
+    let jar = Arc::new(Jar::default());
+    let mut engine = engine();
+    let request = Request {
+        method: "POST".into(),
+        body: Body::Json { text: "{}".into() },
+        ..server.request("/start")
+    };
+    engine.send(prepare(&request).unwrap(), Some(&jar));
+    let steps = wait_with_steps(&mut engine).1;
+    check_reported(&server, &steps);
+    let short: Vec<_> = steps
+        .iter()
+        .map(|(step, status)| {
+            (
+                step.method.as_str(),
+                step.url.path(),
+                step.has_body,
+                *status,
+            )
+        })
+        .collect();
+    let expected = [
+        ("POST", "/start", true, Some(307)),
+        ("POST", "/middle", true, Some(302)),
+        ("GET", "/end", false, Some(200)),
+    ];
+    assert_eq!(short, expected);
+    assert!(steps[2].0.url.fragment().is_none());
+
+    engine.send(prepare(&server.request("/loop")).unwrap(), None);
+    let steps = wait_with_steps(&mut engine).1;
+    assert_eq!(steps.len(), 11);
+    assert!(steps.iter().all(|(_, status)| *status == Some(302)));
+
+    engine.send(prepare(&server.request("/away")).unwrap(), None);
+    let (event, steps) = wait_with_steps(&mut engine);
+    assert_eq!(steps.len(), 1);
+    let Event::Finished { result, .. } = event else {
+        panic!("unexpected {event:?}")
+    };
+    assert!(result.unwrap_err().contains("ftp:"));
+}
+
+/// The request as the app prepares it, with what is known about its secrets.
+fn prepared_with_secrets(request: &Request) -> PreparedRequest {
+    let secrets = [
+        ("id", "tiny"),
+        ("key", "hush-key"),
+        ("text", "say \"hush\""),
+        ("number", "42"),
+    ];
+    let secrets = secrets.map(|(name, value)| Variable {
+        secret: true,
+        ..Variable::new(name, value)
+    });
+    let mut scopes = Scopes::default();
+    scopes.add(Source::Collection, &secrets);
+    let traced = trace(request, None, &scopes);
+    let mut prepared = prepare(&traced.resolved.request).unwrap();
+    prepared.find_secrets(&traced.hidden);
+    prepared
+}
+
+fn text_field(name: &str, value: &str) -> Part {
+    Part {
+        name: name.into(),
+        value: PartValue::Text(value.into()),
+        ..Part::default()
+    }
+}
+
+#[test]
+fn another_server_gets_no_secrets_unless_the_request_allows_it() {
+    let first = Server::new();
+    let last = Server::new();
+    last.on("/end", ResponseTemplate::new(200));
+    let end = format!("{}/end", last.mock.uri());
+    let away = ResponseTemplate::new(307).insert_header("location", end.as_str());
+    first.on("/away", away);
+    let near = ResponseTemplate::new(307).insert_header("location", "/end");
+    first.on("/near", near);
+    first.on("/end", ResponseTemplate::new(200));
+    let auth = Auth::ApiKey {
+        name: "X-Mine".into(),
+        value: "hush-typed".into(),
+        placement: ApiKeyPlacement::Header,
+    };
+    let request = |route: &str, is_allowed: bool| {
+        let mut request = Request {
+            method: "POST".into(),
+            headers: vec![
+                KeyValue::new("X-Id", "{{id}}"),
+                KeyValue::new("X-Session-Token", "hush-session"),
+                KeyValue::new("Authorization", "Custom hush"),
+                KeyValue::new("Cookie", "sid=hush"),
+                KeyValue::new("X-Plain", "{{$uuid}}"),
+            ],
+            auth: auth.clone(),
+            body: Body::Json { text: "{}".into() },
+            ..first.request(route)
+        };
+        request.options.redirect_secrets = is_allowed;
+        prepared_with_secrets(&request)
+    };
+    let secret = [
+        "x-id",
+        "x-session-token",
+        "authorization",
+        "cookie",
+        "x-mine",
+    ];
+    let run = |request: PreparedRequest| {
+        let mut engine = engine();
+        engine.send(request, None);
+        match wait(&mut engine) {
+            Event::Finished { result, .. } => result.map(|response| response.status),
+            event => panic!("unexpected {event:?}"),
+        }
+    };
+    for (server, route, is_allowed) in [
+        (&last, "/away", false),
+        (&last, "/away", true),
+        (&first, "/near", false),
+    ] {
+        run(request(route, is_allowed)).unwrap();
+        let received = server.received();
+        assert_eq!(received.url.path(), "/end");
+        assert_eq!(received.body, b"{}");
+        assert!(received.headers.contains_key("x-plain"));
+        for name in secret {
+            let is_sent = is_allowed || route == "/near";
+            let has = received.headers.contains_key(name);
+            assert_eq!(has, is_sent, "{name} {route} {is_allowed}");
+        }
+    }
+
+    // Without the hidden version, a login and an API key are still recognized.
+    let plain = Request {
+        auth: auth.clone(),
+        headers: vec![KeyValue::new("X-Session-Token", "hush-session")],
+        ..first.request("/away")
+    };
+    run(prepare(&plain).unwrap()).unwrap();
+    let received = last.received();
+    assert!(
+        secret
+            .iter()
+            .all(|name| !received.headers.contains_key(*name))
+    );
+
+    let count = |server: &Server| {
+        let received = server.mock.received_requests();
+        server.runtime.block_on(received).unwrap().len()
+    };
+    let form = |name: &str, value: &str| Body::Form {
+        fields: vec![KeyValue::new(name, value)],
+    };
+    let json = |text: &str| Body::Json { text: text.into() };
+    let bodies = [
+        json("{\"id\":\"{{id}}\"}"),
+        json("{\"password\":\"typed\"}"),
+        Body::GraphQl {
+            query: "{ a }".into(),
+            variables: "{\"n\": {{number}}}".into(),
+        },
+        form("a", "{{text}}"),
+        form("password", "typed"),
+        Body::Text {
+            text: "a=1&password=typed".into(),
+            content_type: "application/x-www-form-urlencoded".into(),
+        },
+        Body::Multipart {
+            parts: vec![text_field("a", "{{key}}")],
+        },
+        Body::Multipart {
+            parts: vec![text_field("password", "typed")],
+        },
+    ];
+    for (index, body) in bodies.into_iter().enumerate() {
+        let mut request = Request {
+            method: "POST".into(),
+            body,
+            ..first.request("/away")
+        };
+        let before = count(&last);
+        let error = run(prepared_with_secrets(&request)).unwrap_err();
+        assert!(error.contains("another server: 127.0.0.1"), "{index}");
+        assert!(!error.contains("hush") && !error.contains("typed"));
+        assert_eq!(count(&last), before, "{index}");
+        request.options.redirect_secrets = true;
+        run(prepared_with_secrets(&request)).unwrap();
+        assert_eq!(count(&last), before + 1, "{index}");
+    }
+}
+
+#[test]
+fn a_download_gives_no_secrets_to_another_server() {
+    let first = Server::new();
+    let last = Server::new();
+    last.on("/end", ResponseTemplate::new(200).set_body_string("file"));
+    let end = format!("{}/end", last.mock.uri());
+    let away = ResponseTemplate::new(302).insert_header("location", end.as_str());
+    first.on("/away", away);
+    let request = Request {
+        headers: vec![KeyValue::new("X-Id", "{{id}}")],
+        ..first.request("/away")
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let mut engine = engine();
+    let target = folder.path().join("file");
+    engine.download(prepared_with_secrets(&request), None, target.clone());
+    wait(&mut engine);
+    assert_eq!(std::fs::read(target).unwrap(), b"file");
+    assert!(first.received().headers.contains_key("x-id"));
+    assert!(!last.received().headers.contains_key("x-id"));
+}
+
+#[test]
+fn a_request_is_reported_only_if_it_is_sent() {
+    let mut engine = engine();
+    let missing = Request {
+        url: "http://127.0.0.1:1/".into(),
+        body: Body::File {
+            path: "/does/not/exist".into(),
+            content_type: String::new(),
+        },
+        ..Request::default()
+    };
+    engine.send(prepare(&missing).unwrap(), None);
+    let steps = wait_with_steps(&mut engine).1;
+    assert_eq!(steps.len(), 0);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let refused = Request {
+        url,
+        ..Request::default()
+    };
+    engine.send(prepare(&refused).unwrap(), None);
+    let steps = wait_with_steps(&mut engine).1;
+    assert!(matches!(&steps[..], [(_, None)]), "{steps:?}");
+}
+
+#[test]
+fn a_login_in_the_address_is_kept_only_on_the_same_server() {
+    let (server, other) = (Server::new(), Server::new());
+    let to =
+        |address: String| ResponseTemplate::new(302).insert_header("location", address.as_str());
+    server.on("/near", to(format!("{}/end#part", server.mock.uri())));
+    server.on("/far", to(format!("{}/end", other.mock.uri())));
+    for server in [&server, &other] {
+        server.on("/end", ResponseTemplate::new(200));
+    }
+    let address = server.mock.uri().replace("://", "://me:a%20b@");
+    let get = |route: &str| {
+        let request = Request {
+            url: format!("{address}{route}"),
+            ..Request::default()
+        };
+        send(&request).unwrap()
+    };
+    let near = get("/near");
+    assert_eq!(near.url, format!("{}/end", server.mock.uri()));
+    let received = server.received();
+    assert_eq!(received.url.path(), "/end");
+    assert_eq!(received.headers["authorization"], "Basic bWU6YSBi");
+    get("/far");
+    assert!(!other.received().headers.contains_key("authorization"));
 }

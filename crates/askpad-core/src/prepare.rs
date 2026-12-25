@@ -10,6 +10,8 @@ use crate::{
     certificates::Candidates,
     model::{ApiKeyPlacement, Auth, Body, KeyValue, OAuth2, Options, PartValue, Request},
     oauth::{PLACEHOLDER, TokenSource},
+    sent::hide_pairs,
+    sync::leaks::{hide_keys, is_secret_header, is_secret_name},
     url::{encode_pairs, parse},
 };
 
@@ -28,6 +30,10 @@ pub struct PreparedRequest {
     /// Where the `Authorization` header gets its token from, which is not known until the
     /// request is sent.
     pub token: Option<TokenSource>,
+    /// Names of headers with a secret. Without [`find_secrets`](Self::find_secrets), these
+    /// are only the ones that can be recognized.
+    pub secret_headers: Vec<String>,
+    has_secret_body: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +75,54 @@ impl PreparedRequest {
             .iter()
             .find(|(header, _)| header.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    /// Finds the parts with secrets by comparing it with the hidden version from
+    /// [`trace`](crate::resolve::trace).
+    pub fn find_secrets(&mut self, hidden: &Request) {
+        let hidden = prepare(hidden).ok();
+        let hidden = hidden.filter(|hidden| hidden.headers.len() == self.headers.len());
+        let Some(hidden) = hidden else {
+            // Nothing is known, so everything counts as secret.
+            let names = self.headers.iter().map(|(name, _)| name.clone());
+            self.secret_headers = names.collect();
+            self.has_secret_body = self.body != PreparedBody::Empty;
+            return;
+        };
+        for (header, hidden) in self.headers.iter().zip(&hidden.headers) {
+            if header != hidden {
+                self.secret_headers.push(header.0.clone());
+            }
+        }
+        // The path of a file is not sent.
+        self.has_secret_body =
+            !matches!(self.body, PreparedBody::File(_)) && self.body != hidden.body;
+    }
+
+    pub(crate) fn is_secret_header(&self, name: &str) -> bool {
+        let mut names = self.secret_headers.iter();
+        names.any(|secret| secret.eq_ignore_ascii_case(name))
+    }
+
+    /// Takes time for a large body.
+    pub(crate) fn has_secret_body(&self) -> bool {
+        let is_secret = |text: &str| hide_keys(text) != text;
+        self.has_secret_body
+            || match &self.body {
+                PreparedBody::Empty | PreparedBody::File(_) => false,
+                PreparedBody::Text(text) => {
+                    let is_form = self.header("content-type").is_some_and(|value| {
+                        value.starts_with("application/x-www-form-urlencoded")
+                    });
+                    is_secret(text) || (is_form && hide_pairs(text) != *text)
+                }
+                PreparedBody::Multipart(parts) => parts.iter().any(|part| match &part.value {
+                    PreparedPartValue::Text(text) => {
+                        is_secret(text) || (!text.is_empty() && is_secret_name(&part.name))
+                    }
+                    PreparedPartValue::File(_) => false,
+                }),
+            }
     }
 
     /// Replaces [`PLACEHOLDER`].
@@ -122,6 +176,19 @@ pub fn prepare(request: &Request) -> Result<PreparedRequest, String> {
         // The value must name the boundary, which is chosen while sending.
         headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
     }
+    let mut secret_headers: Vec<_> = headers
+        .iter()
+        .filter(|(name, value)| is_secret_header(name, value))
+        .map(|(name, _)| name.clone())
+        .collect();
+    if let Auth::ApiKey {
+        name,
+        placement: ApiKeyPlacement::Header,
+        ..
+    } = &request.auth
+    {
+        secret_headers.push(name.trim().to_owned());
+    }
     let mut prepared = PreparedRequest {
         method,
         url,
@@ -138,6 +205,8 @@ pub fn prepare(request: &Request) -> Result<PreparedRequest, String> {
             }
             _ => None,
         },
+        secret_headers,
+        has_secret_body: false,
     };
     if let Some(content_type) = content_type
         && prepared.header("content-type").is_none()

@@ -248,8 +248,13 @@ fn a_running_request_can_be_canceled() {
     harness.step();
     harness.get_by_label("Send").click();
     wait_for(&mut harness, "Cancel");
+    harness.get_by_label("Request").click();
+    wait_for(&mut harness, "user-agent");
+    harness.get_by_label("Waiting").click();
     harness.get_by_label("Cancel").click();
-    wait_for(&mut harness, "Send the request to see the response");
+    wait_for(&mut harness, "The request was canceled");
+    click(&mut harness, "Request");
+    harness.get_by_label(&format!("{}/", server.uri()));
 }
 
 /// `Harness::run` fails if a widget cannot be reached by name.
@@ -1403,6 +1408,312 @@ fn secrets_are_hidden_until_a_click() {
     assert_eq!(shown(&harness, "hush-captured"), 1);
 }
 
+/// The clipboard is only known in the frame of the click.
+fn copy_with(harness: &mut TestHarness, label: &str) -> String {
+    harness.get_by_label(label).click();
+    let mut frames = (0..5).map(|_| {
+        harness.step();
+        copied(harness)
+    });
+    let text = frames.find_map(|text| text).expect("nothing was copied");
+    harness.run();
+    text
+}
+
+fn is_shown(harness: &TestHarness, text: &str) -> bool {
+    harness.query_all_by_label_contains(text).count() > 0
+}
+
+#[test]
+fn the_sent_request_is_shown_and_hides_its_secrets_with_every_send() {
+    let response = ResponseTemplate::new(200).insert_header("set-cookie", "sid=hush-cookie");
+    let (runtime, server) = server(response);
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Orders");
+    let sent = request(&mut harness);
+    sent.url = format!("{}/{{{{token}}}}", server.uri());
+    sent.method = "POST".into();
+    sent.variables = vec![Variable {
+        secret: true,
+        ..Variable::new("token", "hush-token")
+    }];
+    sent.auth = Auth::Bearer {
+        token: "hush-bearer".into(),
+    };
+    sent.headers = vec![KeyValue::new("X-Id", "{{$uuid}}")];
+    harness.run();
+    let mut count = 0;
+    let mut send_and_open = |harness: &mut TestHarness| {
+        click(harness, "Send");
+        wait_for(harness, "200 OK");
+        count += 1;
+        let start = Instant::now();
+        while runtime.block_on(server.received_requests()).unwrap().len() < count {
+            assert!(start.elapsed() < Duration::from_secs(15));
+        }
+        click_when_shown(harness, "Request");
+    };
+    let secrets = ["hush-token", "hush-bearer"];
+
+    send_and_open(&mut harness);
+    // One is the preview of the address in the editor.
+    let address = format!("{}/•••", server.uri());
+    assert_eq!(harness.query_all_by_label(&address).count(), 2);
+    harness.get_by_label("Bearer •••");
+    harness.get_by_label("token · request");
+    harness.get_by_label("user-agent");
+    assert!(secrets.iter().all(|secret| !is_shown(&harness, secret)));
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    let id = received[0].headers["x-id"].to_str().unwrap().to_owned();
+    harness.get_by_label(&id);
+    assert_eq!(copy_with(&mut harness, "Bearer •••"), "Bearer •••");
+
+    click(&mut harness, "Show secrets");
+    harness.get_by_label("Secrets are visible");
+    assert!(secrets.iter().all(|secret| is_shown(&harness, secret)));
+    click(&mut harness, "Hide secrets");
+    assert!(secrets.iter().all(|secret| !is_shown(&harness, secret)));
+    click(&mut harness, "Show secrets");
+
+    send_and_open(&mut harness);
+    harness.get_by_label("cookie");
+    assert!(!is_shown(&harness, "hush"));
+    click(&mut harness, "Show secrets");
+    assert!(is_shown(&harness, "sid=hush-cookie"));
+
+    let harness = restart(harness);
+    assert!(!is_shown(&harness, "Show secrets"));
+    assert_eq!(files_with(&harness, "hush"), Vec::<String>::new());
+}
+
+/// `/login` leads to `/home` on another host name, `/lost` to a server that is not there.
+fn redirecting_server() -> (tokio::runtime::Runtime, MockServer) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = format!("http://{}/gone", listener.local_addr().unwrap());
+    drop(listener);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(async {
+        let server = MockServer::start().await;
+        let home = format!(
+            "http://localhost:{}/home?code=hush-code",
+            server.address().port()
+        );
+        let answer = move |request: &wiremock::Request| {
+            let to = |address: &str| ResponseTemplate::new(302).insert_header("location", address);
+            match request.url.path() {
+                "/login" => to(&home),
+                "/lost" => to(&nowhere),
+                _ => ResponseTemplate::new(200),
+            }
+        };
+        let mock = Mock::given(any()).respond_with(answer);
+        mock.mount(&server).await;
+        server
+    });
+    (runtime, server)
+}
+
+#[test]
+fn every_redirect_is_a_step_that_shows_what_changed() {
+    let (_runtime, server) = redirecting_server();
+    let mut harness = harness();
+    let sent = request(&mut harness);
+    sent.url = format!("{}/login", server.uri());
+    sent.method = "POST".into();
+    sent.auth = Auth::Bearer {
+        token: "hush-token".into(),
+    };
+    sent.body = Body::Json { text: "{}".into() };
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    click(&mut harness, "Request");
+
+    // The last step is open, because the response belongs to it.
+    harness.get_by_label("1 POST /login · 302");
+    harness.get_by_label("2 GET /home · 200");
+    harness.get_by_label("Not sent to another server");
+    harness.get_by_label("Belongs to the body");
+    harness.get_by_label("Not sent again");
+    let home = format!("http://localhost:{}/home?", server.address().port());
+    harness.get_by_label(&format!("{home}•••"));
+    assert!(!is_shown(&harness, "hush"));
+    // The address, two headers and the body.
+    assert_eq!(harness.query_all_by_label("−").count(), 4);
+    assert_eq!(harness.query_all_by_label("+").count(), 1);
+    click(&mut harness, "Show secrets");
+    harness.get_by_label(&format!("{home}code=hush-code"));
+    harness.get_by_label("Bearer hush-token");
+
+    click(&mut harness, "1 POST /login · 302");
+    harness.get_by_label("Bearer hush-token");
+    harness.get_by_label("Copy the sent body");
+    assert!(!is_shown(&harness, "Not sent"));
+    assert_eq!(harness.query_all_by_label("−").count(), 0);
+
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    click(&mut harness, "Request");
+    harness.get_by_label("Not sent again");
+    assert!(!is_shown(&harness, "hush"));
+
+    request(&mut harness).url = format!("{}/lost", server.uri());
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Could not connect");
+    click(&mut harness, "Request");
+    harness.get_by_label("2 GET /gone");
+    harness.get_by_label("The server may not have received this");
+    click(&mut harness, "1 POST /lost · 302");
+    assert!(!is_shown(&harness, "The server may not"));
+
+    // Without a redirect, there are no steps.
+    request(&mut harness).url = format!("{}/home", server.uri());
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    click(&mut harness, "Request");
+    assert!(harness.query_by_label("Steps").is_none());
+}
+
+#[test]
+fn secrets_go_to_another_server_only_if_the_request_allows_it() {
+    let (runtime, server) = redirecting_server();
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Orders");
+    let sent = request(&mut harness);
+    sent.url = format!("{}/login", server.uri());
+    sent.variables = vec![Variable {
+        secret: true,
+        ..Variable::new("id", "hush-id")
+    }];
+    sent.headers = vec![
+        KeyValue::new("X-Id", "{{id}}"),
+        KeyValue::new("X-Plain", "1"),
+    ];
+    harness.run();
+    let sends_id = |harness: &mut TestHarness| {
+        click(harness, "Send");
+        wait_for(harness, "200 OK");
+        click_when_shown(harness, "Request");
+        let received = runtime.block_on(server.received_requests()).unwrap();
+        let last = received.last().unwrap();
+        assert_eq!(last.url.path(), "/home");
+        assert!(last.headers.contains_key("x-plain"));
+        last.headers.contains_key("x-id")
+    };
+    assert!(!sends_id(&mut harness));
+    harness.get_by_label("Not sent to another server");
+
+    let warning = "Every server that a redirect leads to can read the secrets of this request.";
+    click(&mut harness, "Options");
+    assert!(!is_shown(&harness, warning));
+    click(&mut harness, "Send secrets to other servers");
+    harness.get_by_label(warning);
+    assert!(sends_id(&mut harness));
+    assert!(!is_shown(&harness, "Not sent to another server"));
+    assert!(!is_shown(&harness, "hush"));
+
+    click(&mut harness, "Follow redirects");
+    assert!(!is_shown(&harness, "Send secrets to other servers"));
+}
+
+#[test]
+fn a_failed_request_can_be_checked() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let mut harness = harness();
+    let sent = request(&mut harness);
+    sent.url.clone_from(&url);
+    sent.auth = Auth::Basic {
+        username: "me".into(),
+        password: "hush ".into(),
+    };
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Could not connect");
+    click(&mut harness, "Request");
+    harness.get_by_label("The server may not have received this");
+    harness.get_by_label("Basic •••");
+    harness.get_by_label("User name: me");
+    harness.get_by_label_contains("The password starts or ends with a space");
+    click(&mut harness, "Error");
+    harness.get_by_label_contains("Could not connect");
+
+    request(&mut harness).body = Body::File {
+        path: "/does/not/exist".into(),
+        content_type: String::new(),
+    };
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Could not read");
+    click(&mut harness, "Request");
+    harness.get_by_label("Not sent");
+    harness.get_by_label("/does/not/exist");
+
+    // Nothing is known about a request that could not be prepared.
+    request(&mut harness).url.clear();
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "The URL is empty");
+    assert!(harness.query_by_label("Request").is_none());
+}
+
+#[test]
+fn a_request_without_a_token_is_not_called_sent() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+    drop(listener);
+    let mut harness = harness();
+    let request = request(&mut harness);
+    request.url = "http://127.0.0.1:1/".into();
+    request.auth = Auth::OAuth2(Box::new(OAuth2 {
+        grant: Grant::ClientCredentials,
+        token_url,
+        client_id: "me".into(),
+        client_secret: "hush-client".into(),
+        ..OAuth2::default()
+    }));
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Error");
+    click_when_shown(&mut harness, "Error");
+    harness.get_by_label("Request").click();
+    harness.run();
+    harness.get_by_label("Not sent");
+    assert!(!is_shown(&harness, "hush-client"));
+}
+
+#[test]
+fn the_sent_body_is_shown_in_every_window_size() {
+    let (_runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let sent = request(&mut harness);
+    sent.url = server.uri();
+    sent.method = "POST".into();
+    sent.body = Body::Json {
+        text: format!("{{\"password\":\"hush\",\"a\":\"{}\"}}", "x\n".repeat(200)),
+    };
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    click(&mut harness, "Request");
+    let text = copy_with(&mut harness, "Copy the sent body");
+    assert!(
+        text.starts_with("{\"password\":\"•••\",\"a\":\"x"),
+        "{text}"
+    );
+    click(&mut harness, "Show secrets");
+    assert!(copy_with(&mut harness, "Copy the sent body").contains("hush"));
+    for size in [[900.0, 700.0], [700.0, 420.0], [1600.0, 1000.0]] {
+        harness.set_size(size.into());
+        harness.run();
+    }
+}
+
 #[test]
 fn sent_requests_are_in_the_history() {
     let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("first"));
@@ -1425,6 +1736,8 @@ fn sent_requests_are_in_the_history() {
     assert_eq!(request(&mut harness).url, "{{host}}/users");
     harness.get_by_label_contains("From ");
     harness.get_by_label("200 OK");
+    // The values of its secrets are not kept, so it cannot be shown as it was sent.
+    assert!(harness.query_by_label("Request").is_none());
 
     choose(&mut harness, "Api", "History…");
     click(&mut harness, "Clear history");
@@ -1460,6 +1773,8 @@ fn events_are_shown_while_they_arrive_and_stay_after_cancel() {
     harness.get_by_label("ID 9");
     click(&mut harness, "Headers 1");
     harness.get_by_label("text/event-stream");
+    click(&mut harness, "Request");
+    harness.get_by_label("user-agent");
     click(&mut harness, "Events");
 
     click(&mut harness, "Cancel");
@@ -2036,6 +2351,11 @@ fn a_token_is_fetched_with_a_send_and_stays_hidden() {
     harness.run();
     click(&mut harness, "Send");
     wait_for(&mut harness, "The token was refused");
+    click(&mut harness, "Request");
+    harness.get_by_label("Bearer •••");
+    assert!(harness.query_by_label("Bearer hush-access").is_none());
+    click(&mut harness, "Show secrets");
+    harness.get_by_label("Bearer hush-access");
     assert_eq!(count_received(&runtime, &server, "/token"), 1);
     harness
         .get_all_by_label("Get a new token")

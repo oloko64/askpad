@@ -16,6 +16,7 @@ use std::{
 
 use reqwest::{
     Client, RequestBuilder, StatusCode,
+    cookie::CookieStore as _,
     header::{
         ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
         COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION,
@@ -39,6 +40,7 @@ use crate::{
     oauth::TokenSource,
     picture::{self, Picture},
     prepare::{PreparedBody, PreparedPartValue, PreparedRequest},
+    sent::FinalRequest,
     socket::Socket,
     stream::Stream,
 };
@@ -74,6 +76,11 @@ pub struct SendId(u64);
 
 #[derive(Debug)]
 pub enum Event {
+    /// Comes right before a request is given to the connection, and again for each redirect.
+    /// Not for downloads and connections of a WebSocket.
+    Sending { id: SendId, request: FinalRequest },
+    /// The headers of the answer to the last [`Event::Sending`] arrived.
+    Answered { id: SendId, status: u16 },
     Finished {
         id: SendId,
         result: Result<Box<Response>, String>,
@@ -214,7 +221,6 @@ pub struct BodyText {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ClientOptions {
-    follow_redirects: bool,
     verify_certificates: bool,
     /// WebSocket connections do not work over HTTP/2.
     http1_only: bool,
@@ -242,11 +248,8 @@ impl Clients {
             return Ok(client.clone());
         }
         let mut builder = Client::builder()
-            .redirect(if options.follow_redirects {
-                Policy::limited(MAX_REDIRECTS)
-            } else {
-                Policy::none()
-            })
+            // `Trip::follow` does it.
+            .redirect(Policy::none())
             .referer(false)
             .connect_timeout(CONNECT_TIMEOUT)
             .tls_danger_accept_invalid_certs(!options.verify_certificates);
@@ -303,8 +306,9 @@ impl Engine {
     pub fn send(&mut self, request: PreparedRequest, jar: Option<&Arc<Jar>>) -> SendId {
         let accepted = HeaderValue::from_static(decode::ACCEPT_ENCODING);
         let limit = Limit::new(&request);
-        let trip = self.trip(request, jar, accepted, false);
+        let mut trip = self.trip(request, jar, accepted, false);
         self.spawn(move |id, reporter| async move {
+            trip.announced = Some(id);
             match limit.wait(fetch(trip)).await {
                 Ok(Answer::Whole(response)) => reporter.send(Event::Finished {
                     id,
@@ -346,6 +350,7 @@ impl Engine {
         let mut request = request;
         let timeout = Limit::new(&request).time;
         let is_protocol = |name: &str| name.eq_ignore_ascii_case(SEC_WEBSOCKET_PROTOCOL.as_str());
+        let has_secret_protocol = request.is_secret_header(SEC_WEBSOCKET_PROTOCOL.as_str());
         let protocols = request
             .headers
             .extract_if(.., |(name, _)| is_protocol(name))
@@ -354,8 +359,10 @@ impl Engine {
                 protocols.collect::<Vec<_>>()
             })
             .collect();
-        let trip = self.trip(request, jar, HeaderValue::from_static("identity"), true);
-        let (socket, task) = Socket::new(trip, protocols, timeout, Arc::clone(&self.wake));
+        let mut trip = self.trip(request, jar, HeaderValue::from_static("identity"), true);
+        trip.protocols = protocols;
+        trip.has_secret_protocol = has_secret_protocol;
+        let (socket, task) = Socket::new(trip, timeout, Arc::clone(&self.wake));
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         runtime.spawn(task);
         socket
@@ -399,6 +406,9 @@ impl Engine {
             accept_encoding,
             http1_only,
             redirects: 0,
+            protocols: Vec::new(),
+            has_secret_protocol: false,
+            announced: None,
             request,
             reporter: self.reporter(),
         }
@@ -422,7 +432,9 @@ impl Engine {
             // A canceled send may already have put its event in the queue.
             let is_wanted = match &event {
                 Event::TokensChanged => true,
-                Event::LoginStarted { id, .. } => self.is_running(*id),
+                Event::Sending { id, .. }
+                | Event::Answered { id, .. }
+                | Event::LoginStarted { id, .. } => self.is_running(*id),
                 // A stream is stopped with its handle from now on.
                 Event::Finished { id, .. }
                 | Event::Streaming { id, .. }
@@ -506,8 +518,8 @@ impl Drop for Engine {
 
 /// A request on its way through redirects.
 ///
-/// Without client certificates, the HTTP library follows them. It would show a
-/// certificate to every host on the way, so with certificates this does it.
+/// The HTTP library could follow them too, but it would show a client certificate to every
+/// host on the way, and not say what it changed.
 pub(crate) struct Trip {
     clients: Clients,
     jar: Option<Arc<Jar>>,
@@ -516,6 +528,11 @@ pub(crate) struct Trip {
     accept_encoding: HeaderValue,
     http1_only: bool,
     redirects: usize,
+    /// Those of a WebSocket. Some servers take a token there.
+    pub protocols: Vec<String>,
+    has_secret_protocol: bool,
+    /// The send whose requests are reported.
+    announced: Option<SendId>,
     reporter: Reporter,
 }
 
@@ -538,16 +555,11 @@ impl Trip {
         Ok(())
     }
 
-    fn is_guided(&self) -> bool {
-        !self.request.certificates.is_empty()
-    }
-
     /// The request for the current address.
     pub async fn request(&self) -> Result<RequestBuilder, String> {
         let options = &self.request.options;
         let certificate = self.request.certificates.choose(&self.request.url);
         let options = ClientOptions {
-            follow_redirects: options.follow_redirects && !self.is_guided(),
             verify_certificates: options.verify_certificates,
             http1_only: self.http1_only,
             jar: self.jar.as_ref().map(|jar| Arc::as_ptr(jar) as usize),
@@ -558,17 +570,20 @@ impl Trip {
     }
 
     /// Goes to the next address, if the answer is a redirect that must be followed here.
-    /// The rest is what the HTTP library does.
+    /// The rules are those of browsers.
     pub fn follow(&mut self, status: StatusCode, headers: &HeaderMap) -> Result<bool, String> {
         let is_redirect = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
-        if !is_redirect || !self.is_guided() || !self.request.options.follow_redirects {
+        if !is_redirect || !self.request.options.follow_redirects {
             return Ok(false);
         }
         let next = headers.get(LOCATION).and_then(|location| {
             let location = str::from_utf8(location.as_bytes()).ok()?;
             self.request.url.join(location).ok()
         });
-        let Some(next) = next else { return Ok(false) };
+        let Some(mut next) = next else {
+            return Ok(false);
+        };
+        next.set_fragment(None);
         if !matches!(next.scheme(), "http" | "https" | "ws" | "wss") {
             return Err(format!(
                 "askpad cannot follow a redirect to {}:",
@@ -596,23 +611,68 @@ impl Trip {
             let host = url.host_str().map(str::to_owned);
             (is_encrypted, host, url.port_or_known_default())
         };
-        if origin(&next) != origin(&request.url) {
+        let is_same_server = origin(&next) == origin(&request.url);
+        let keeps_secrets = is_same_server || request.options.redirect_secrets;
+        if !keeps_secrets {
+            if request.has_secret_body() {
+                let host = next.host_str().unwrap_or_default();
+                return Err(format!(
+                    "The body has a secret, and a redirect leads to another server: {host}\n\n\
+                     askpad did not send it there. You can allow this in the options of the request"
+                ));
+            }
             dropped.extend([AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION]);
+            if self.has_secret_protocol {
+                self.protocols.clear();
+            }
+        } else if next.username().is_empty() && next.password().is_none() {
+            // A login in the address is sent as a header, so it belongs to the same rule.
+            let _ = next.set_username(request.url.username());
+            let _ = next.set_password(request.url.password());
         }
-        let is_dropped = |name: &str| {
-            dropped
-                .iter()
-                .any(|d| name.eq_ignore_ascii_case(d.as_str()))
-        };
-        request.headers.retain(|(name, _)| !is_dropped(name));
+        let mut headers = std::mem::take(&mut request.headers);
+        headers.retain(|(name, _)| {
+            let mut dropped = dropped.iter();
+            let is_dropped = dropped.any(|dropped| name.eq_ignore_ascii_case(dropped.as_str()));
+            !is_dropped && (keeps_secrets || !request.is_secret_header(name))
+        });
+        request.headers = headers;
         request.url = next;
         Ok(true)
     }
 
+    /// Adds what the HTTP library adds while sending.
+    fn final_request(&self, request: &reqwest::Request) -> FinalRequest {
+        let mut headers = request.headers().clone();
+        let any = HeaderValue::from_static("*/*");
+        headers.entry(ACCEPT).or_insert(any);
+        if !headers.contains_key(COOKIE)
+            && let Some(cookies) = self.jar.as_ref().and_then(|jar| jar.cookies(request.url()))
+        {
+            headers.insert(COOKIE, cookies);
+        }
+        FinalRequest {
+            method: request.method().to_string(),
+            url: request.url().clone(),
+            headers: header_list(&headers),
+            has_body: request.body().is_some(),
+        }
+    }
+
     async fn send(&mut self) -> Result<reqwest::Response, String> {
         loop {
-            let response = self.request().await?.send().await;
+            let (client, request) = self.request().await?.build_split();
+            let request = request.map_err(|error| describe(&error))?;
+            if let Some(id) = self.announced {
+                let request = self.final_request(&request);
+                self.reporter.send(Event::Sending { id, request });
+            }
+            let response = client.execute(request).await;
             let response = response.map_err(|error| describe(&error))?;
+            if let Some(id) = self.announced {
+                let status = response.status().as_u16();
+                self.reporter.send(Event::Answered { id, status });
+            }
             if !self.follow(response.status(), response.headers())? {
                 return Ok(response);
             }
@@ -642,7 +702,6 @@ impl Connection {
     ) -> Result<FormAnswer, String> {
         let certificate = self.certificates.choose(&url);
         let options = ClientOptions {
-            follow_redirects: false,
             verify_certificates: self.verify_certificates,
             http1_only: false,
             jar: None,
@@ -946,8 +1005,6 @@ pub(crate) fn describe(error: &reqwest::Error) -> String {
             "CertificateRequired" => format!("{host} {NEEDS_CERTIFICATE}"),
             alert => format!("{host} {REFUSES_CERTIFICATE}: {alert}"),
         };
-    } else if error.is_redirect() {
-        format!("Stopped after {MAX_REDIRECTS} redirects")
     } else if error.is_connect() {
         format!("Could not connect to {host}")
     } else if error.is_body() || error.is_decode() {

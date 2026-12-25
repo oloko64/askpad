@@ -157,8 +157,9 @@ impl<'a> Client<'a> {
     fn wait(&mut self) -> Event {
         let start = Instant::now();
         loop {
-            if let Some(event) = self.engine.poll() {
-                return event;
+            match self.engine.poll() {
+                None | Some(Event::Sending { .. } | Event::Answered { .. }) => {}
+                Some(event) => return event,
             }
             assert!(start.elapsed() < Duration::from_secs(20), "no event");
             std::thread::sleep(Duration::from_millis(5));

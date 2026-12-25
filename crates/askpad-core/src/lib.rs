@@ -25,6 +25,7 @@ pub mod oauth;
 pub mod picture;
 pub mod prepare;
 pub mod resolve;
+pub mod sent;
 pub mod socket;
 mod sse;
 pub mod state;

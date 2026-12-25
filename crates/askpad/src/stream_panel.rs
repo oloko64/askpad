@@ -6,14 +6,23 @@ use eframe::egui::{Align, Layout, Ui};
 use crate::{
     message_list::{self, MessageList},
     response_panel::{self, Action},
+    sent_panel::{self, SentView},
     socket_panel::running_time,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Events,
+    Headers,
+    /// The request that was sent.
+    Request,
+}
 
 pub struct StreamView {
     pub stream: Stream,
     /// What happened to the variables that are taken from the headers.
     captured: Vec<(String, Result<Source, String>)>,
-    shows_headers: bool,
+    section: Section,
     events: MessageList,
 }
 
@@ -22,17 +31,17 @@ impl StreamView {
         Self {
             stream,
             captured,
-            shows_headers: false,
+            section: Section::Events,
             events: MessageList::default(),
         }
     }
 }
 
-pub fn ui(ui: &mut Ui, view: &mut StreamView) -> Option<Action> {
+pub fn ui(ui: &mut Ui, view: &mut StreamView, sent: Option<&mut SentView>) -> Option<Action> {
     let StreamView {
         stream,
         captured,
-        shows_headers,
+        section,
         events,
     } = view;
     let response = &stream.response;
@@ -58,18 +67,30 @@ pub fn ui(ui: &mut Ui, view: &mut StreamView) -> Option<Action> {
         });
     });
     response_panel::captures(ui, captured);
-    let is_headers = *shows_headers;
+    let shown = *section;
+    let has_request = sent.is_some();
     let tabs = |ui: &mut Ui| {
-        ui.selectable_value(shows_headers, false, "Events");
+        ui.selectable_value(section, Section::Events, "Events");
         let headers = format!("Headers {}", response.headers.len());
-        ui.selectable_value(shows_headers, true, headers);
+        ui.selectable_value(section, Section::Headers, headers);
+        if has_request {
+            ui.selectable_value(section, Section::Request, "Request")
+                .on_hover_text("What was sent");
+        }
     };
-    if is_headers {
-        ui.horizontal(tabs);
-        response_panel::headers(ui, response);
-    } else {
-        events.bar(ui, || stream.log(), tabs);
-        events.ui(ui, stream.log());
+    match (shown, sent) {
+        (Section::Headers, _) => {
+            ui.horizontal(tabs);
+            response_panel::headers(ui, response);
+        }
+        (Section::Request, Some(view)) => {
+            ui.horizontal(tabs);
+            sent_panel::ui(ui, view, false);
+        }
+        _ => {
+            events.bar(ui, || stream.log(), tabs);
+            events.ui(ui, stream.log());
+        }
     }
     action
 }
