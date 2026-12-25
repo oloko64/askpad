@@ -35,7 +35,7 @@
 | **Certificates** | Client certificates (mutual TLS) per host, from PEM, PFX and P12 files |
 | **Flow** | Filter a JSON response with a JSONPath. Right-click a value to put it into a variable, for example a token after a login |
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
-| **Import and export** | Postman, Insomnia, Bruno and curl in, Postman out |
+| **Import and export** | OpenAPI, Swagger, Postman, Insomnia, Bruno and curl in, Postman out |
 | **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |
 | **Privacy** | Secrets, cookies, the history and open tabs are encrypted from the first start. A password on top is optional |
 | **Comfort** | Dark and light theme, tabs that survive a restart, cookies per collection, and a history for each collection, each request, and requests outside of a collection |
@@ -175,12 +175,16 @@ Use the "+" menu of the sidebar, or drop a file onto the window.
 | From | What |
 |---|---|
 | askpad | Exported collections, folders and requests |
+| OpenAPI | Version 3 (JSON or YAML) |
+| Swagger | Version 2.0 (JSON or YAML) |
 | Postman | Collections v2.0 and v2.1, environments |
 | Insomnia | Exports in v5 (YAML) and v4 (JSON) |
 | Bruno | A folder with `opencollection.yml` |
 | curl | Paste a command into the URL field |
 
 After an import, askpad lists what it could not take over, such as scripts. The settings of OAuth 2 are taken over, but you get your own token. A request that sends a file from your computer asks before the first time.
+
+From an OpenAPI or Swagger file, askpad makes a folder for each tag and a request for each operation, with the examples of the file or made-up values. Optional parameters and form fields are there, but off. The first server becomes `{{baseUrl}}`, and each other server becomes an environment. An id in the address without an example, such as `{{id}}`, stays empty, so you fill it in before you send. askpad does not load other files or addresses that the file refers to.
 
 Collections, folders and requests can be exported for askpad or for Postman (v2.1), which most other API clients can read too. The values of secrets are left out. For askpad, you can include them: the file is then encrypted with a password that you choose, and askpad asks for it during the import. This is also the way to move your secrets to another computer.
 
