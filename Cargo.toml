@@ -69,6 +69,7 @@ tokio-tungstenite = "0.28"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 wiremock = "0.6"
+winresource = { version = "0.1.34", default-features = false }
 zeroize = "1.8"
 
 [workspace.lints.rust]

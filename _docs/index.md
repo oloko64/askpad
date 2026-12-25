@@ -5,7 +5,7 @@ A map of the code for starting a task quickly. It names files and functions, not
 - What the app does: [README](../README.md)
 - Why it is built this way: [PLAN](../PLAN.md) (section "Technical decisions")
 - What is protected and what is not: [SECURITY](../SECURITY.md)
-- The icon is `assets/icon.svg`. After a change, run `rsvg-convert -w 256 -h 256 assets/icon.svg -o assets/icon.png`, since the app and the packages use the PNG.
+- The icon is `assets/icon.svg`. After a change, run `rsvg-convert -w 256 -h 256 assets/icon.svg -o assets/icon.png`, since the app and the packages use the PNG. `assets/icon.ico` has the same picture in 16, 24, 32, 48, 64 and 256 pixels, and `crates/askpad/build.rs` puts it into the program for Windows.
 - Screenshots for the README are in `docs/`. This folder, `_docs/`, is for people who work on the code.
 
 ## The two crates
