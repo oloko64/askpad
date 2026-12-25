@@ -25,7 +25,7 @@ impl CodeWindow {
             request,
             context,
             language,
-            with_values: true,
+            with_values: false,
             code: Err(String::new()),
         };
         window.update();

@@ -10,4 +10,4 @@
 - `read_path` finds out which program a file comes from.
 - A request that names a file of this computer is not trusted after an import. The file is in `State::unconfirmed_files` until the user confirms it.
 - Secrets are left out of an export unless the user asks for them.
-- Code generation starts from `PreparedRequest`, so the code sends what the app sends. The snapshots in `codegen/snapshots` show the expected text.
+- Code generation starts from `PreparedRequest`, so the code sends what the app sends. The window shows the names of variables until "Fill in variables" is on, since the values can be secret. The snapshots in `codegen/snapshots` show the expected text.

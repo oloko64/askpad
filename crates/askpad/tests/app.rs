@@ -528,31 +528,36 @@ fn a_request_is_shown_as_code() {
     request(&mut harness).url = "https://a.io/{{id}}".into();
     request(&mut harness).variables = vec![Variable::new("id", "7")];
     harness.run();
+    let copy = |harness: &mut TestHarness| {
+        harness.get_by_label("Copy code").click();
+        let mut code = None;
+        for _ in 0..4 {
+            harness.step();
+            let commands = &harness.output().platform_output.commands;
+            let copied = commands.iter().find_map(|command| match command {
+                eframe::egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+            code = code.or(copied);
+        }
+        code.unwrap()
+    };
     click(&mut harness, "Code");
     click(&mut harness, "Go");
-    click(&mut harness, "Copy code");
-    let copied = |harness: &TestHarness| {
-        let commands = &harness.output().platform_output.commands;
-        commands.iter().find_map(|command| match command {
-            eframe::egui::OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        })
-    };
-    // The language is remembered.
+    let code = copy(&mut harness);
+    assert!(code.contains("https://a.io/{{id}}"), "{code}");
+
+    // The language is remembered, but not that values were filled in.
     click(&mut harness, "Code");
-    harness.get_by_label("Fill in variables").click();
-    harness.run();
-    harness.get_by_label("Copy code").click();
-    let mut code = None;
-    for _ in 0..4 {
-        harness.step();
-        code = code.or_else(|| copied(&harness));
-    }
-    let code = code.unwrap();
+    click(&mut harness, "Fill in variables");
+    let code = copy(&mut harness);
     assert!(
-        code.contains("package main") && code.contains("https://a.io/{{id}}"),
+        code.contains("package main") && code.contains("https://a.io/7"),
         "{code}"
     );
+    click(&mut harness, "Code");
+    let code = copy(&mut harness);
+    assert!(code.contains("https://a.io/{{id}}"), "{code}");
 }
 
 #[test]

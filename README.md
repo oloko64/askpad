@@ -29,7 +29,7 @@
 | **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth |
 | **Variables** | `{{name}}` in the address, parameters, headers, auth and body, with environments |
 | **Flow** | Values from a response can go into a variable, for example a token after a login |
-| **Code** | Copy a request as curl, JavaScript, Python, Rust or Go |
+| **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
 | **Import and export** | Postman, Insomnia, Bruno and curl in, Postman out |
 | **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |
 | **Privacy** | An optional password that encrypts secrets, cookies, the history and open tabs |
