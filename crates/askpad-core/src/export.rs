@@ -1,6 +1,11 @@
 //! Writes a collection in the format of Postman (v2.1).
 
-use std::fmt::Write as _;
+use std::{
+    fmt::Write as _,
+    fs,
+    io::{self, ErrorKind, Write as _},
+    path::Path,
+};
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -59,8 +64,66 @@ pub fn postman_environment(environment: &Environment) -> String {
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Askpad,
+    Postman,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exported {
+    /// The number of environments with a file of their own.
+    pub environments: usize,
+    /// What was left out.
+    pub notes: Vec<String>,
+}
+
+/// Writes one file. Postman keeps environments in files of their own, which are
+/// written next to it.
+pub fn write(
+    converted: Converted,
+    name: &str,
+    format: Format,
+    target: &Path,
+) -> io::Result<Exported> {
+    if format == Format::Askpad {
+        fs::write(target, converted.bundle.to_json())?;
+        return Ok(Exported {
+            environments: 0,
+            notes: converted.notes,
+        });
+    }
+    let environments = postman_environments(&converted.bundle);
+    let (text, notes) = postman_collection(converted, name);
+    fs::write(target, text)?;
+    for (name, text) in &environments {
+        write_beside(target, name, text)?;
+    }
+    Ok(Exported {
+        environments: environments.len(),
+        notes,
+    })
+}
+
+/// Writes a file next to another one and never replaces an existing file, since
+/// the user was not asked about it.
+fn write_beside(target: &Path, name: &str, text: &str) -> io::Result<()> {
+    let mut number = 1;
+    loop {
+        let name = match number {
+            1 => name.to_owned(),
+            _ => name.replacen('.', &format!("-{number}."), 1),
+        };
+        match fs::File::create_new(target.with_file_name(name)) {
+            Ok(mut file) => return file.write_all(text.as_bytes()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// The environments of a bundle with a name for each file.
-pub fn postman_environments(bundle: &Bundle) -> Vec<(String, String)> {
+fn postman_environments(bundle: &Bundle) -> Vec<(String, String)> {
     let environments = bundle.environments.iter();
     environments
         .map(|environment| {
@@ -503,5 +566,30 @@ mod tests {
             import::read(&files[0].1).unwrap().bundle.environments,
             [dev]
         );
+    }
+
+    #[test]
+    fn environment_files_never_replace_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("api.json");
+        for value in ["one", "two"] {
+            let mut dev = Environment::new("Dev");
+            dev.variables = vec![Variable::new("x", value)];
+            let mut converted = converted(vec![request("a", Body::None)], Settings::default());
+            converted.bundle.environments = vec![dev];
+            let exported = write(converted, "Api", Format::Postman, &target).unwrap();
+            assert_eq!(exported.environments, 1);
+        }
+        let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+        assert!(read("dev.postman_environment.json").contains("one"));
+        assert!(read("dev-2.postman_environment.json").contains("two"));
+        assert_eq!(
+            import::read_path(&target).unwrap().bundle.count_requests(),
+            1
+        );
+
+        let bundle = converted(Vec::new(), Settings::default());
+        write(bundle.clone(), "", Format::Askpad, &target).unwrap();
+        assert_eq!(import::read_path(&target).unwrap(), bundle);
     }
 }

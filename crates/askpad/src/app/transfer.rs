@@ -1,14 +1,10 @@
 //! Import and export.
 
-use std::{
-    fs::File,
-    io::{ErrorKind, Write},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use askpad_core::{
     bundle::{Bundle, Converted, EXTENSION, Item},
-    export::{postman_collection, postman_environments},
+    export::{Format, write},
     import,
     storage::{COLLECTION_FILE, slug},
 };
@@ -16,7 +12,7 @@ use eframe::egui::Ui;
 
 use super::{App, Purpose};
 use crate::{
-    modals::{ExportOptions, Format, Modal, Summary},
+    modals::{ExportOptions, Modal, Summary},
     tab::Tab,
     workspace::Entry,
 };
@@ -85,30 +81,22 @@ impl App {
         };
         let Ok(store) = &entry.store else { return };
         let converted = Bundle::collect(store, &entry.state, path, options.with_secrets);
-        let (text, environments, notes) = match options.format {
-            Format::Askpad => (converted.bundle.to_json(), Vec::new(), converted.notes),
-            Format::Postman => {
-                let environments = postman_environments(&converted.bundle);
-                let (text, notes) = postman_collection(converted, name);
-                (text, environments, notes)
+        let exported = match write(converted, name, options.format, target) {
+            Ok(exported) => exported,
+            Err(error) => {
+                let target = target.display();
+                self.toasts
+                    .error(format!("Could not write {target}: {error}"));
+                return;
             }
         };
-        let written = std::fs::write(target, text).and_then(|()| {
-            environments
-                .iter()
-                .try_for_each(|(name, text)| write_beside(target, name, text))
+        let target = target.display();
+        self.toasts.info(match exported.environments {
+            0 => format!("Exported to {target}"),
+            1 => format!("Exported to {target} and an environment file"),
+            n => format!("Exported to {target} and {n} environment files"),
         });
-        match written {
-            Ok(()) => self.toasts.info(match environments.len() {
-                0 => format!("Exported to {}", target.display()),
-                1 => format!("Exported to {} and an environment file", target.display()),
-                n => format!("Exported to {} and {n} environment files", target.display()),
-            }),
-            Err(error) => self
-                .toasts
-                .error(format!("Could not write {}: {error}", target.display())),
-        }
-        for note in notes {
+        for note in exported.notes {
             self.toasts.error(format!("Left out: {note}"));
         }
     }
@@ -219,39 +207,5 @@ impl App {
         if entry.state.unconfirmed_files.len() != before {
             self.save_state(&root);
         }
-    }
-}
-
-/// Writes a file next to another one and never replaces an existing file, since
-/// the user was not asked about it.
-fn write_beside(target: &Path, name: &str, text: &str) -> std::io::Result<()> {
-    let mut number = 1;
-    loop {
-        let name = match number {
-            1 => name.to_owned(),
-            _ => name.replacen('.', &format!("-{number}."), 1),
-        };
-        match File::create_new(target.with_file_name(name)) {
-            Ok(mut file) => return file.write_all(text.as_bytes()),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn files_beside_the_export_are_never_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("api.json");
-        for text in ["one", "two"] {
-            write_beside(&target, "dev.postman_environment.json", text).unwrap();
-        }
-        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
-        assert_eq!(read("dev.postman_environment.json"), "one");
-        assert_eq!(read("dev-2.postman_environment.json"), "two");
     }
 }

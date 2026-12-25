@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use askpad_core::{import::curl, storage::Node};
+use askpad_core::{export::Format, import::curl, storage::Node};
 use eframe::egui::{
     self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
 };
@@ -62,12 +62,6 @@ pub enum Modal {
         name: String,
         close: bool,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Format {
-    Askpad,
-    Postman,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
