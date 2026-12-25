@@ -109,6 +109,23 @@ impl State {
         source
     }
 
+    /// Takes the value of a variable out of `variables`, which go to a file, and keeps
+    /// it here. Changes nothing and returns false if the name is not unique.
+    pub fn keep_secret(&mut self, scope: &str, variables: &mut [Variable], name: &str) -> bool {
+        let name = name.trim();
+        let mut same = variables.iter_mut().filter(|v| v.name.trim() == name);
+        let (Some(variable), None) = (same.next(), same.next()) else {
+            return false;
+        };
+        variable.secret = true;
+        let value = std::mem::take(&mut variable.value);
+        if !value.is_empty() {
+            let values = self.values.entry(scope.to_owned()).or_default();
+            values.insert(name.to_owned(), value);
+        }
+        true
+    }
+
     /// Splits edited variables into what goes to the file and what stays here.
     /// `captured` are the values that replace others only on this computer.
     pub fn store(
@@ -187,6 +204,21 @@ mod tests {
             shared
         );
         assert_eq!(state, State::default());
+    }
+
+    #[test]
+    fn a_value_moves_out_of_the_file() {
+        let mut state = State::default();
+        let mut variables = [Variable::new("a", "1"), Variable::new("key", "hush")];
+        assert!(state.keep_secret("collection", &mut variables, " key "));
+        assert_eq!(variables[1], secret("key", ""));
+        assert_eq!(variables[0], Variable::new("a", "1"));
+        assert_eq!(state.apply("collection", &variables)[1].value, "hush");
+
+        let mut twice = [Variable::new("a", "1"), Variable::new("a", "2")];
+        assert!(!state.keep_secret("collection", &mut twice, "a"));
+        assert_eq!(twice[0].value, "1");
+        assert!(!state.keep_secret("collection", &mut [], "a"));
     }
 
     #[test]

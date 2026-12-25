@@ -147,7 +147,9 @@ impl Git {
 
     pub fn try_run(&self, args: &[&str], input: &[u8]) -> Result<Output> {
         let timeout = match args.first() {
-            Some(&("commit" | "fetch" | "ls-remote" | "merge" | "push")) => LONG_TIMEOUT,
+            Some(&("commit" | "fetch" | "ls-remote" | "merge" | "push")) if !self.is_quiet => {
+                LONG_TIMEOUT
+            }
             _ => TIMEOUT,
         };
         let mut command = self.command();

@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -8,10 +8,11 @@ use askpad_core::{
     bundle::{Bundle, Item, Settings},
     local::{LocalStore, PREFERENCES_FILE},
     model::{
-        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, KeyValue, Part, PartValue,
-        Request, Variable,
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, Environment, KeyValue,
+        Part, PartValue, Request, Variable,
     },
     storage::Store,
+    sync::repository,
 };
 use eframe::egui::{Event, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role};
 use egui_kittest::{
@@ -76,7 +77,9 @@ fn click(harness: &mut TestHarness, label: &str) {
 
 /// Replaces the text of a field.
 fn fill(harness: &mut TestHarness, label: &str, text: &str) {
-    harness.get_by_label(label).focus();
+    harness
+        .get_by(|node| node.label().as_deref() == Some(label) && node.role() != Role::Label)
+        .focus();
     harness.run();
     harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
     harness.event(Event::Paste(text.into()));
@@ -1285,4 +1288,200 @@ fn create_second(harness: &mut TestHarness) {
     click(harness, "New collection…");
     fill(harness, "Name", "second");
     click(harness, "Create");
+}
+
+fn git(folder: &Path, args: &[&str]) -> String {
+    let mut command = std::process::Command::new("git");
+    let output = command.current_dir(folder).args(args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The settings of the person who runs the tests must not matter.
+fn set_up_repository(folder: &Path) {
+    repository::set_identity(folder, "Test", "test@example.com").unwrap();
+    git(folder, &["config", "commit.gpgsign", "false"]);
+    git(folder, &["config", "core.hooksPath", "no-hooks"]);
+}
+
+/// An app whose folder is connected to an empty remote.
+fn connected_harness() -> (TestHarness, PathBuf, PathBuf) {
+    let mut harness = harness();
+    let dir = harness.state().dir.path().to_owned();
+    let (folder, remote) = (dir.join("collections"), dir.join("remote"));
+    std::fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--bare", "-b", "main"]);
+    create_collection(&mut harness, "api");
+    click_when_shown(&mut harness, "Start Git…");
+    let address = remote.display().to_string();
+    fill(&mut harness, "Address of the remote (optional)", &address);
+    click(&mut harness, "Start");
+    wait_for(&mut harness, "Push (2)");
+    set_up_repository(&folder);
+    (harness, folder, remote)
+}
+
+/// Another person with their own copy.
+fn other_person(harness: &TestHarness, remote: &Path) -> PathBuf {
+    let folder = harness.state().dir.path().join("other");
+    repository::start(&folder, Some(&remote.display().to_string())).unwrap();
+    set_up_repository(&folder);
+    repository::pull(&folder).unwrap();
+    folder
+}
+
+fn focus_window(harness: &mut TestHarness) {
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+}
+
+fn is_enabled(harness: &TestHarness, label: &str) -> bool {
+    !harness.get_by_label(label).accesskit_node().is_disabled()
+}
+
+/// Clicks once the button can be used and no longer moves.
+fn click_when_shown(harness: &mut TestHarness, text: &str) {
+    let start = Instant::now();
+    loop {
+        wait_for(harness, text);
+        harness.run();
+        let button = harness.query_by_label_contains(text);
+        if button.is_some_and(|button| !button.accesskit_node().is_disabled()) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "{text} is off");
+    }
+    harness.get_by_label_contains(text).click();
+    harness.run();
+}
+
+fn push_everything(harness: &mut TestHarness) {
+    click_when_shown(harness, "Push (");
+    click_when_shown(harness, "Push now");
+    wait_for(harness, "Pushed your changes");
+}
+
+#[test]
+fn collections_are_shared_only_on_a_click() {
+    let (mut harness, _, remote) = connected_harness();
+    create_request(&mut harness, "api", "Login");
+    request(&mut harness).auth = Auth::Bearer {
+        token: "hush-hush-hush".into(),
+    };
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    focus_window(&mut harness);
+    wait_for(&mut harness, "Push (3)");
+    assert_eq!(git(&remote, &["branch"]), "");
+
+    click(&mut harness, "Push (3)");
+    wait_for(&mut harness, "These values look like secrets");
+    harness.get_by_label("Login: Bearer token");
+    harness.get_by_label("Push anyway");
+    assert!(harness.query_by_label("Push now").is_none());
+    click_when_shown(&mut harness, "Open");
+    assert_eq!(request(&mut harness).name, "Login");
+    request(&mut harness).auth = Auth::Bearer {
+        token: "{{token}}".into(),
+    };
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    push_everything(&mut harness);
+    wait_for(&mut harness, "main");
+    assert!(!is_enabled(&harness, "Push"));
+    assert!(!is_enabled(&harness, "Pull"));
+    let pushed = git(&remote, &["log", "-p", "main"]);
+    assert!(pushed.contains("{{token}}") && !pushed.contains("hush"));
+
+    let other = other_person(&harness, &remote);
+    let mut store = Store::load(&other.join("api")).unwrap();
+    let path = Path::new("login.json");
+    let mut changed = store.request(path).unwrap().value.clone();
+    changed.url = "https://changed.example".into();
+    store.save_request(path, &changed, false).unwrap();
+    repository::push(&other, "Change", &[]).unwrap();
+    focus_window(&mut harness);
+    assert!(harness.query_by_label("Pull (1)").is_none());
+    click(&mut harness, "Check for changes");
+    wait_for(&mut harness, "Pull (1)");
+    focus_window(&mut harness);
+    assert_ne!(request(&mut harness).url, changed.url);
+    click(&mut harness, "Pull (1)");
+    wait_for(&mut harness, "Pulled the new changes");
+    assert_eq!(request(&mut harness).url, changed.url);
+}
+
+#[test]
+fn a_conflict_turns_off_both_buttons() {
+    let (mut harness, folder, remote) = connected_harness();
+    push_everything(&mut harness);
+    let other = other_person(&harness, &remote);
+    let mut store = Store::load(&other.join("api")).unwrap();
+    let new = Request {
+        name: "From others".into(),
+        ..Request::default()
+    };
+    store.create_request(Path::new(""), &new).unwrap();
+    repository::push(&other, "Add", &[]).unwrap();
+
+    create_request(&mut harness, "api", "Own");
+    let file = folder.join("api/collection.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    wait_for(&mut harness, "Push (2)");
+    click(&mut harness, "Check for changes");
+    wait_for(&mut harness, "Solve this with a Git tool");
+    harness.get_by_label("api/collection.json");
+    assert!(!is_enabled(&harness, "Pull (1)"));
+    assert!(!is_enabled(&harness, "Push (2)"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    git(&folder, &["add", "api"]);
+    git(&folder, &["commit", "--quiet", "-m", "Own"]);
+    git(&folder, &["merge", "--quiet", "-X", "ours", "origin/main"]);
+    focus_window(&mut harness);
+    push_everything(&mut harness);
+    assert!(
+        harness
+            .query_by_label_contains("Solve this with a Git tool")
+            .is_none()
+    );
+    harness.get_by_label("From others");
+    harness.get_by_label("Own");
+}
+
+#[test]
+fn a_variable_is_made_secret_before_a_push() {
+    let (mut harness, folder, remote) = connected_harness();
+    let mut environment = Environment::new("Dev");
+    environment.variables = vec![Variable::new("api_key", "hush-hush-hush")];
+    let mut store = Store::load(&folder.join("api")).unwrap();
+    store.create_environment(&environment).unwrap();
+    set_password(&mut harness);
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    click_when_shown(&mut harness, "Push (3)");
+    wait_for(&mut harness, "Dev: Variable \"api_key\"");
+    assert!(!is_enabled(&harness, "Mark as secret"));
+    click(&mut harness, "Cancel");
+    click(&mut harness, "Unlock…");
+    unlock(&mut harness, PASSWORD, "Collections");
+
+    click_when_shown(&mut harness, "Push (3)");
+    click_when_shown(&mut harness, "Mark as secret");
+    wait_for(&mut harness, "Push now");
+    let file = folder.join("api/environments/dev.json");
+    assert!(!std::fs::read_to_string(file).unwrap().contains("hush"));
+    click(&mut harness, "Push now");
+    wait_for(&mut harness, "Pushed your changes");
+    assert!(!git(&remote, &["log", "-p", "main"]).contains("hush"));
+
+    // The value is still here, and encrypted.
+    assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Password for secrets…");
+    click(&mut harness, "Remove password…");
+    fill(&mut harness, "Current password", PASSWORD);
+    click(&mut harness, "Remove password");
+    wait_for(&mut harness, "no longer encrypted");
+    assert_ne!(local_files_with(&harness, "hush-hush-hush"), [""; 0]);
 }

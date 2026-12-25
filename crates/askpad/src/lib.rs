@@ -14,6 +14,8 @@ mod response_panel;
 mod settings;
 mod sidebar;
 mod socket_panel;
+mod sync_panel;
+mod sync_window;
 mod tab;
 mod tab_bar;
 mod theme;

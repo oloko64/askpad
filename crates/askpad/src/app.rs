@@ -44,6 +44,7 @@ use crate::{
     response_panel::Shown,
     settings::{self, Settings},
     sidebar,
+    sync_panel::SyncPanel,
     tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
     toasts::{Toasts, Undo},
@@ -54,6 +55,7 @@ use crate::{
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
 mod folder;
 mod locking;
+mod syncing;
 mod transfer;
 
 const SESSION_FILE: &str = "session.json";
@@ -149,6 +151,7 @@ pub struct App {
     quick_open: Option<QuickOpen>,
     password: Option<PasswordWindow>,
     folder_window: Option<FolderWindow>,
+    sync: SyncPanel,
     workspace: Workspace,
     /// Never empty.
     tabs: Vec<Tab>,
@@ -185,6 +188,7 @@ impl App {
             quick_open: None,
             password,
             folder_window: None,
+            sync: SyncPanel::new(basics.collections_dir.clone()),
             workspace: Workspace::default(),
             active: 0,
             basics,
@@ -216,7 +220,9 @@ impl App {
         }
         if ui.input(|input| input.events.contains(&Event::WindowFocused(true))) {
             self.reload_collections();
+            self.sync.focused();
         }
+        self.poll_sync(ui.ctx());
         self.keep_session(ui);
         if !self.has_window() {
             self.shortcuts(ui);
@@ -237,6 +243,10 @@ impl App {
             .size_range(150.0..=480.0)
             .frame(frame)
             .show(ui, |ui| {
+                Panel::bottom("sync")
+                    .resizable(false)
+                    .frame(Frame::new().inner_margin(Margin::symmetric(0, 8)))
+                    .show(ui, |ui| self.show_sync_bar(ui));
                 let source = self.tabs[self.active].source.as_ref();
                 let active = source.map(|source| (source.root.as_path(), source.path.as_path()));
                 if let Some(action) = sidebar::ui(ui, &mut self.workspace, active, view) {
@@ -291,6 +301,7 @@ impl App {
         self.basics.preferences = Preferences::read(ui.ctx());
         self.show_password_window(ui);
         self.show_folder_window(ui);
+        self.show_sync_window(ui.ctx());
         if let Some(window) = &mut self.quick_open
             && let Some(outcome) = window.show(ui.ctx())
         {
@@ -317,6 +328,7 @@ impl App {
             || self.quick_open.is_some()
             || self.password.is_some()
             || self.folder_window.is_some()
+            || self.sync.has_window()
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
@@ -674,7 +686,10 @@ impl App {
         };
         let Ok(store) = &mut entry.store else { return };
         match settings.save(store, &mut entry.state, &trash) {
-            Ok(()) => self.save_state(&settings.root),
+            Ok(()) => {
+                self.save_state(&settings.root);
+                self.sync.check();
+            }
             Err(error) => {
                 self.toasts.error(error.to_string());
                 self.settings = Some(settings);
@@ -889,6 +904,7 @@ impl App {
         root: &Path,
         change: impl FnOnce(&mut Store) -> Result<T, Error>,
     ) -> Option<T> {
+        self.sync.check();
         match self.workspace.store_mut(root).and_then(change) {
             Ok(value) => Some(value),
             Err(error) => {
@@ -1122,6 +1138,7 @@ impl App {
     }
 
     fn open_collection(&mut self, root: &Path) {
+        self.sync.check();
         match self.workspace.open(root, &self.local) {
             Ok(()) => {
                 self.basics.closed.remove(root);
