@@ -1,8 +1,13 @@
 //! What all importers need.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
-use crate::model::{Auth, Body, KeyValue, PartValue, Request};
+use crate::{
+    bundle::Item,
+    model::{Auth, Body, KeyValue, PartValue, Request, Variable},
+};
 
 /// Names after this one are only counted.
 const MAX_NAMES: usize = 5;
@@ -68,6 +73,110 @@ pub fn decoded(row: &KeyValue) -> KeyValue {
         value: crate::url::decode(&row.value),
         enabled: row.enabled,
     }
+}
+
+/// Like [`decoded`], for programs in which "+" is not a space.
+pub fn percent_decoded(row: &KeyValue) -> KeyValue {
+    let decode = |text: &str| {
+        percent_encoding::percent_decode_str(text)
+            .decode_utf8()
+            .map_or_else(|_| text.to_owned(), Into::into)
+    };
+    KeyValue {
+        name: decode(&row.name),
+        value: decode(&row.value),
+        enabled: row.enabled,
+    }
+}
+
+/// What requests get from the folders around them. Folders of askpad have no
+/// settings, so these are copied into each request.
+#[derive(Debug, Clone, Default)]
+pub struct Parent {
+    pub auth: Option<Auth>,
+    pub headers: Vec<KeyValue>,
+    pub variables: Vec<Variable>,
+}
+
+impl Parent {
+    /// The settings inside a folder, which win over the ones from outside.
+    pub fn child(
+        &self,
+        auth: Option<Auth>,
+        headers: Vec<KeyValue>,
+        variables: Vec<Variable>,
+    ) -> Self {
+        let mut child = Self {
+            auth: auth.or_else(|| self.auth.clone()),
+            headers,
+            variables,
+        };
+        add_headers(&mut child.headers, &self.headers);
+        for outer in &self.variables {
+            if !child.variables.iter().any(|own| own.name == outer.name) {
+                child.variables.push(outer.clone());
+            }
+        }
+        child
+    }
+
+    /// Adds the settings that the request does not have. `convert` changes the
+    /// texts, including the added ones, before variables are looked for.
+    pub fn apply(&self, request: &mut Request, convert: impl FnOnce(&mut Request)) {
+        if request.auth == Auth::Inherit
+            && let Some(auth) = &self.auth
+        {
+            request.auth = auth.clone();
+        }
+        add_headers(&mut request.headers, &self.headers);
+        convert(request);
+        self.add_variables(request);
+    }
+
+    pub fn apply_to_items(&self, items: &mut [Item]) {
+        for item in items {
+            match item {
+                Item::Folder { items, .. } => self.apply_to_items(items),
+                Item::Request(request) => self.apply(request, |_| {}),
+            }
+        }
+    }
+
+    /// Copies only variables that the request uses, also through other variables.
+    fn add_variables(&self, request: &mut Request) {
+        loop {
+            let mut used = HashSet::new();
+            map_request(request, &mut |text| {
+                map_variables(text, |name| {
+                    used.insert(name.to_owned());
+                    None
+                })
+            });
+            let is_new = |variable: &&Variable| {
+                used.contains(&variable.name)
+                    && !request
+                        .variables
+                        .iter()
+                        .any(|own| own.name == variable.name)
+            };
+            let missing: Vec<_> = self.variables.iter().filter(is_new).cloned().collect();
+            if missing.is_empty() {
+                return;
+            }
+            request.variables.splice(0..0, missing);
+        }
+    }
+}
+
+fn add_headers(headers: &mut Vec<KeyValue>, outer: &[KeyValue]) {
+    let is_missing = |outer: &&KeyValue| {
+        let name = outer.name.trim();
+        !headers
+            .iter()
+            .any(|own| own.name.trim().eq_ignore_ascii_case(name))
+    };
+    let missing: Vec<_> = outer.iter().filter(is_missing).cloned().collect();
+    headers.splice(0..0, missing);
 }
 
 /// Changes every text of a request in which variables can be used.
@@ -182,7 +291,7 @@ pub fn path_params(request: &mut Request, values: &[(String, String)]) {
         // The parameter only passes on a variable with the same name.
         let is_same = map_variables(value, |inner| (inner == name).then(String::new)) != value;
         if !is_same && !request.variables.iter().any(|v| v.name == name) {
-            let variable = crate::model::Variable::new(name, value);
+            let variable = Variable::new(name, value);
             request.variables.push(variable);
         }
     }
