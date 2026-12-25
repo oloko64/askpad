@@ -84,7 +84,7 @@ impl<'a> History<'a> {
             id: Uuid::new_v4(),
             time,
             name: request.name.clone(),
-            method: request.method.clone(),
+            method: request.method_label().to_owned(),
             url: request.url.clone(),
             status: result.ok().map(|response| response.status),
             milliseconds: result.map_or(0, |response| milliseconds(response.total)),

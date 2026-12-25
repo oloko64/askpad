@@ -14,10 +14,12 @@ cookie_store.workspace = true
 directories.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 jiff.workspace = true
 mime_guess.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
+reqwest-websocket.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_json_path.workspace = true
@@ -27,6 +29,9 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 flate2.workspace = true
 insta.workspace = true
 tokio.workspace = true

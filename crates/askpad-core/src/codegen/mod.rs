@@ -67,6 +67,9 @@ pub fn export(
     scopes: &Scopes,
     with_values: bool,
 ) -> Result<String, String> {
+    if request.is_websocket() {
+        return Err("There is no code for WebSocket requests yet".into());
+    }
     if with_values {
         let resolved = resolve(request, collection, scopes);
         return Ok(generate(language, &prepare(&resolved.request)?));

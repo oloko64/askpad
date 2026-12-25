@@ -175,6 +175,24 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         content_type: String,
     },
+    /// Makes the request open a connection instead of sending a body.
+    #[serde(rename = "websocket")]
+    WebSocket {
+        #[serde(default)]
+        messages: Vec<Message>,
+    },
+}
+
+/// A message that is kept for sending it over a WebSocket.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(with = "text_lines")]
+    pub text: String,
+    /// The text is Base64 and is sent as binary data.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub binary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +266,21 @@ pub struct Request {
     pub captures: Vec<Capture>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub options: Options,
+}
+
+impl Request {
+    pub fn is_websocket(&self) -> bool {
+        matches!(self.body, Body::WebSocket { .. })
+    }
+
+    /// The method as it is shown in lists.
+    pub fn method_label(&self) -> &str {
+        if self.is_websocket() {
+            "WS"
+        } else {
+            &self.method
+        }
+    }
 }
 
 impl Default for Request {

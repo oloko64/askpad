@@ -1,8 +1,11 @@
 //! Fills a request with the settings of its collection and the values of its variables.
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+
 use crate::{
     json,
-    model::{Auth, Body, Collection, KeyValue, Part, PartValue, Request},
+    model::{Auth, Body, Collection, KeyValue, Message, Part, PartValue, Request},
+    socket::Content,
     variables::{Problem, Resolver, Scopes},
 };
 
@@ -81,6 +84,23 @@ fn run(request: &Request, collection: Option<&Collection>, values: &mut Resolver
     }
 }
 
+/// Fills in the variables of a WebSocket message.
+pub fn resolve_message(message: &Message, scopes: &Scopes) -> Result<Content, String> {
+    let mut values = Resolver::new(scopes);
+    let text = values.resolve(&message.text);
+    if let Some(problem) = values.problems.first() {
+        return Err(problem.to_string());
+    }
+    if !message.binary {
+        return Ok(Content::text(text));
+    }
+    let compact: String = text.split_whitespace().collect();
+    BASE64_STANDARD
+        .decode(compact)
+        .map(|bytes| Content::Binary(bytes.into()))
+        .map_err(|error| format!("The message is not valid Base64: {error}"))
+}
+
 /// Leaves out disabled rows, so that their variables do not matter.
 fn pairs(values: &mut Resolver, rows: &[KeyValue]) -> Vec<KeyValue> {
     rows.iter()
@@ -114,6 +134,10 @@ fn resolve_auth(values: &mut Resolver, auth: &Auth) -> Auth {
 fn resolve_body(values: &mut Resolver, body: &Body) -> Body {
     match body {
         Body::None => Body::None,
+        // Messages are resolved when they are sent.
+        Body::WebSocket { .. } => Body::WebSocket {
+            messages: Vec::new(),
+        },
         Body::Json { text } => Body::Json {
             text: values.resolve(text),
         },
@@ -263,5 +287,26 @@ mod tests {
         let problems = |value| resolve(&request, None, &scopes(&[("a", value)])).problems;
         assert_eq!(problems("fine"), []);
         assert_eq!(problems(r#"say "hi""#), [Problem::BrokenJson]);
+    }
+
+    #[test]
+    fn fills_messages() {
+        let scopes = scopes(&[("id", "7"), ("data", "AQI=")]);
+        let message = |text: &str, binary| Message {
+            text: text.into(),
+            binary,
+            ..Message::default()
+        };
+        let resolve = |text, binary| resolve_message(&message(text, binary), &scopes);
+        assert_eq!(
+            resolve("{\"id\":{{id}}}", false),
+            Ok(Content::text("{\"id\":7}"))
+        );
+        assert_eq!(
+            resolve("{{data}}", true),
+            Ok(Content::Binary(vec![1, 2].into()))
+        );
+        assert!(resolve("{{nope}}", false).is_err());
+        assert!(resolve("?", true).is_err());
     }
 }

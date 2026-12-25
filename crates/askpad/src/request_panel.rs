@@ -188,7 +188,7 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             ),
         ),
     ];
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (section, label) in labels {
             ui.selectable_value(&mut tab.section, section, label);
         }
@@ -319,6 +319,7 @@ fn body_label(body: &Body) -> &'static str {
         Body::Form { .. } => "Form",
         Body::Multipart { .. } => "Multipart",
         Body::File { .. } => "File",
+        Body::WebSocket { .. } => "WebSocket",
     }
 }
 
@@ -405,7 +406,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     });
 
     match &mut tab.request.body {
-        Body::None => {}
+        Body::None | Body::WebSocket { .. } => {}
         Body::Json { text } => {
             changed |= code_field(ui, "JSON body", text, "{ \"name\": \"value\" }", true).changed();
         }

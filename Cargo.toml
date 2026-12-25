@@ -28,11 +28,13 @@ base64 = "0.22"
 brotli = "8"
 encoding_rs = "0.8"
 flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 insta = "1"
 jiff = "0.2"
 mime_guess = "2"
 percent-encoding = "2"
 pollster = "0.4"
+rcgen = "0.14"
 reqwest = { version = "0.13.5", default-features = false, features = [
     "cookies",
     "http2",
@@ -42,13 +44,24 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "stream",
     "system-proxy",
 ] }
+reqwest-websocket = "0.6"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 cookie_store = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json_path = "0.7"
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tokio-rustls = "0.26"
+tokio-tungstenite = "0.28"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 wiremock = "0.6"

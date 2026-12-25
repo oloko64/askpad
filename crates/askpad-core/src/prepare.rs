@@ -54,7 +54,11 @@ impl PreparedRequest {
 }
 
 pub fn prepare(request: &Request) -> Result<PreparedRequest, String> {
-    let method = request.method.trim().to_owned();
+    let method = if request.is_websocket() {
+        "GET".to_owned()
+    } else {
+        request.method.trim().to_owned()
+    };
     if method.is_empty() || !method.bytes().all(is_token) {
         return Err(format!("\"{method}\" is not a valid HTTP method"));
     }
@@ -82,6 +86,9 @@ pub fn prepare(request: &Request) -> Result<PreparedRequest, String> {
         &request.url,
         params.iter().map(|(n, v)| (n.as_str(), v.as_str())),
     )?;
+    if matches!(url.scheme(), "ws" | "wss") && !request.is_websocket() {
+        return Err("Choose the method WS to open a WebSocket".into());
+    }
     let (body, content_type) = prepare_body(&request.body)?;
     if matches!(body, PreparedBody::Multipart(_)) {
         // The value must name the boundary, which is chosen while sending.
@@ -149,7 +156,7 @@ fn apply_auth(
 fn prepare_body(body: &Body) -> Result<(PreparedBody, Option<String>), String> {
     let non_empty = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
     Ok(match body {
-        Body::None => (PreparedBody::Empty, None),
+        Body::None | Body::WebSocket { .. } => (PreparedBody::Empty, None),
         Body::Json { text } => (
             PreparedBody::Text(text.clone()),
             Some("application/json".into()),

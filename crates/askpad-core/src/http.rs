@@ -17,7 +17,7 @@ use reqwest::{
     Client, RequestBuilder,
     header::{
         ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName,
-        HeaderValue, TRANSFER_ENCODING, USER_AGENT,
+        HeaderValue, SEC_WEBSOCKET_PROTOCOL, TRANSFER_ENCODING, USER_AGENT,
     },
     multipart::{Form, Part},
     redirect::Policy,
@@ -30,6 +30,7 @@ use crate::{
     decode,
     document::{Document, Syntax},
     prepare::{PreparedBody, PreparedPartValue, PreparedRequest},
+    socket::Socket,
 };
 
 /// Larger bodies are cut here and can be downloaded to a file instead.
@@ -119,6 +120,18 @@ pub struct ResponseBody {
     pub problem: Option<String>,
 }
 
+impl ResponseBody {
+    pub(crate) fn empty() -> Self {
+        Self {
+            bytes: Arc::default(),
+            received: 0,
+            truncated: false,
+            text: None,
+            problem: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BodyText {
     pub raw: Arc<Document>,
@@ -130,6 +143,8 @@ pub struct BodyText {
 struct ClientOptions {
     follow_redirects: bool,
     verify_certificates: bool,
+    /// WebSocket connections do not work over HTTP/2.
+    http1_only: bool,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -167,7 +182,7 @@ impl Engine {
 
     /// Cookies are kept in the jar, if there is one.
     pub fn send(&mut self, request: PreparedRequest, jar: Option<&Arc<Jar>>) -> SendId {
-        let client = self.client(&request, jar);
+        let client = self.client(&request, jar, false);
         self.spawn(move |id| async move {
             let result = match client {
                 Ok(client) => fetch(&client, request).await.map(Box::new),
@@ -184,7 +199,7 @@ impl Engine {
         jar: Option<&Arc<Jar>>,
         path: PathBuf,
     ) -> SendId {
-        let client = self.client(&request, jar);
+        let client = self.client(&request, jar, false);
         self.spawn(move |id| async move {
             let result = match client {
                 Ok(client) => download(&client, request, &path).await,
@@ -192,6 +207,30 @@ impl Engine {
             };
             Event::Downloaded { id, result }
         })
+    }
+
+    /// Opens a WebSocket. The timeout of the request counts until it is open.
+    pub fn connect(&mut self, mut request: PreparedRequest, jar: Option<&Arc<Jar>>) -> Socket {
+        let client = self.client(&request, jar, true);
+        let seconds = std::mem::take(&mut request.options.timeout_seconds);
+        let timeout = (seconds > 0).then(|| Duration::from_secs(seconds));
+        let is_protocol = |name: &str| name.eq_ignore_ascii_case(SEC_WEBSOCKET_PROTOCOL.as_str());
+        let protocols = request
+            .headers
+            .extract_if(.., |(name, _)| is_protocol(name))
+            .flat_map(|(_, value)| {
+                let protocols = value.split(',').map(|protocol| protocol.trim().to_owned());
+                protocols.collect::<Vec<_>>()
+            })
+            .collect();
+        let request = async move {
+            let accepted = HeaderValue::from_static("identity");
+            build(&client?, request, accepted).await
+        };
+        let (socket, task) = Socket::new(request, protocols, timeout, Arc::clone(&self.wake));
+        let runtime = self.runtime.as_ref().expect("runtime lives until drop");
+        runtime.spawn(task);
+        socket
     }
 
     /// Stops a send. Its event will not arrive.
@@ -241,11 +280,13 @@ impl Engine {
         &mut self,
         request: &PreparedRequest,
         jar: Option<&Arc<Jar>>,
+        http1_only: bool,
     ) -> Result<Client, String> {
         let jar = jar.filter(|_| request.options.use_cookies);
         let options = ClientOptions {
             follow_redirects: request.options.follow_redirects,
             verify_certificates: request.options.verify_certificates,
+            http1_only,
         };
         // The client keeps the jar alive, so the address stays its own.
         let key = (options, jar.map(|jar| Arc::as_ptr(jar) as usize));
@@ -261,6 +302,9 @@ impl Engine {
             .referer(false)
             .connect_timeout(CONNECT_TIMEOUT)
             .tls_danger_accept_invalid_certs(!options.verify_certificates);
+        if http1_only {
+            builder = builder.http1_only();
+        }
         if let Some(jar) = jar {
             builder = builder.cookie_provider(Arc::clone(jar));
         }
@@ -351,13 +395,6 @@ fn read_body(
     } else {
         decode::text(&bytes, content_type, truncated).map(body_text)
     };
-    let headers = headers
-        .iter()
-        .map(|(name, value)| {
-            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            (name.to_string(), value)
-        })
-        .collect();
     let body = ResponseBody {
         bytes: Arc::new(bytes),
         received,
@@ -365,7 +402,17 @@ fn read_body(
         text,
         problem,
     };
-    (body, headers)
+    (body, header_list(headers))
+}
+
+pub(crate) fn header_list(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.to_string(), value)
+        })
+        .collect()
 }
 
 pub fn body_text(text: String) -> BodyText {
@@ -483,7 +530,7 @@ fn read_error(path: &Path, error: &std::io::Error) -> String {
 }
 
 /// Explains an error in one line, with the original cause at the end.
-fn describe(error: &reqwest::Error) -> String {
+pub(crate) fn describe(error: &reqwest::Error) -> String {
     let mut cause = error.to_string();
     let mut source = error.source();
     while let Some(error) = source {
