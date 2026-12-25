@@ -20,6 +20,7 @@ use askpad_core::{
     socket::State,
     state,
     storage::{Error, Store},
+    trash::Trash,
     variables::Source,
 };
 use eframe::egui::{
@@ -32,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     code_window::{self, CodeWindow},
     cookie_window::{self, CookieWindow},
+    deleted_window::DeletedWindow,
     dialogs::Dialogs,
     fields,
     folder_window::FolderWindow,
@@ -47,12 +49,13 @@ use crate::{
     sync_panel::SyncPanel,
     tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
-    toasts::{Toasts, Undo},
+    toasts::Toasts,
     workspace::{Entry, Workspace},
 };
 
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
+mod deleted;
 mod folder;
 mod locking;
 mod secrets;
@@ -143,6 +146,7 @@ pub struct App {
     /// `None` if they are not on disk yet.
     saved_basics: Option<Basics>,
     dialogs: Dialogs<Purpose>,
+    transfers: Vec<transfer::Transfer>,
     toasts: Toasts,
     modal: Option<Modal>,
     settings: Option<Settings>,
@@ -152,6 +156,7 @@ pub struct App {
     quick_open: Option<QuickOpen>,
     password: Option<PasswordWindow>,
     folder_window: Option<FolderWindow>,
+    deleted: Option<DeletedWindow>,
     sync: SyncPanel,
     workspace: Workspace,
     /// Never empty.
@@ -159,7 +164,7 @@ pub struct App {
     active: usize,
     next_tab: u64,
     session_checked: Instant,
-    /// False until there is an answer to the question for the password.
+    /// False until the secrets are open, or the user continues without them.
     is_started: bool,
     /// The user agreed to lose changes.
     may_quit: bool,
@@ -175,11 +180,12 @@ impl App {
             .or_else(|| local.load_plain(SESSION_FILE))
             .unwrap_or_default();
         basics.preferences.apply(ctx);
-        let password = local.is_locked().then(|| PasswordWindow::new(&local, true));
-        let mut app = Self {
+        let password = Some(PasswordWindow::new(&local, true));
+        Ok(Self {
             engine: Engine::new(move || wake.request_repaint())?,
             local,
             dialogs: Dialogs::default(),
+            transfers: Vec::new(),
             toasts: Toasts::default(),
             modal: None,
             settings: None,
@@ -189,6 +195,7 @@ impl App {
             quick_open: None,
             password,
             folder_window: None,
+            deleted: None,
             sync: SyncPanel::new(basics.collections_dir.clone()),
             workspace: Workspace::default(),
             active: 0,
@@ -201,11 +208,7 @@ impl App {
             session_checked: Instant::now(),
             is_started: false,
             may_quit: false,
-        };
-        if app.password.is_none() {
-            app.start();
-        }
-        Ok(app)
+        })
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -215,6 +218,7 @@ impl App {
         self.guard_drafts(ui);
         self.receive_responses();
         self.receive_paths(ui);
+        self.receive_transfers();
         let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
         for file in dropped {
             self.import(file.path());
@@ -302,6 +306,7 @@ impl App {
         self.basics.preferences = Preferences::read(ui.ctx());
         self.show_password_window(ui);
         self.show_folder_window(ui);
+        self.show_deleted_window(ui.ctx());
         self.show_sync_window(ui.ctx());
         if let Some(window) = &mut self.quick_open
             && let Some(outcome) = window.show(ui.ctx())
@@ -329,6 +334,7 @@ impl App {
             || self.quick_open.is_some()
             || self.password.is_some()
             || self.folder_window.is_some()
+            || self.deleted.is_some()
             || self.sync.has_window()
     }
 
@@ -520,7 +526,16 @@ impl App {
         let entry = tab.root().and_then(|root| self.workspace.entry(root));
         let store = entry.and_then(|entry| entry.store.as_ref().ok());
         let mut state = entry.map(|entry| entry.state.clone()).unwrap_or_default();
-        let mut scopes = state.scopes(&tab.request, store);
+        let mut request = Request {
+            variables: tab.request.variables.clone(),
+            ..Request::default()
+        };
+        for variable in &mut request.variables {
+            // Values from responses are often tokens.
+            let captured = tab.captured.get(variable.name.trim());
+            variable.secret |= !variable.value.is_empty() && captured == Some(&variable.value);
+        }
+        let mut scopes = state.scopes(&request, store);
         scopes.is_locked = self.local.is_locked();
         if self.local.is_locked() {
             // Which files need a confirmation is not known now.
@@ -681,10 +696,15 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        let Some(settings) = self.settings.take() else {
+        let Some(mut settings) = self.settings.take() else {
             return;
         };
-        let trash = self.local.trash();
+        let trash = Trash::new(&self.local);
+        let hidden = settings.hide_typed_secrets(&self.workspace);
+        if (settings.deletes() || !hidden.is_empty()) && self.needs_password() {
+            self.settings = Some(settings);
+            return;
+        }
         let Some(entry) = self.workspace.entry_mut(&settings.root) else {
             return;
         };
@@ -692,6 +712,7 @@ impl App {
         match settings.save(store, &mut entry.state, &trash) {
             Ok(()) => {
                 self.save_state(&settings.root);
+                self.show_hidden(&hidden);
                 self.sync.check();
             }
             Err(error) => {
@@ -736,6 +757,7 @@ impl App {
                 self.settings = entry.and_then(|entry| Settings::new(entry, is_locked));
             }
             Action::Password => self.open_password_window(),
+            Action::Deleted => self.open_deleted_window(),
             Action::History(_) | Action::Cookies(_) if self.needs_password() => {}
             Action::History(root) => self.show_history(Some(root)),
             Action::Cookies(root) => {
@@ -890,6 +912,9 @@ impl App {
                 let Some(index) = self.index_of(tab) else {
                     return;
                 };
+                if !self.hide_typed_secrets(index, &root) {
+                    return;
+                }
                 let mut request = self.tabs[index].without_captured();
                 name.trim().clone_into(&mut request.name);
                 if let Some((path, saved)) = self.create_with_secrets(&root, &folder, &request) {
@@ -904,6 +929,7 @@ impl App {
                     }
                 }
             }
+            modal @ Modal::ImportPassword { .. } => self.open_import(ui.ctx(), modal),
             Modal::CloseChanged { tab, .. } => self.save(tab, true),
             Modal::Conflict { tab, close, .. } => self.write(tab, close, true),
         }
@@ -982,6 +1008,9 @@ impl App {
         let Some(source) = self.tabs[index].source.clone() else {
             return;
         };
+        if !self.hide_typed_secrets(index, &source.root) {
+            return;
+        }
         let request = self.tabs[index].without_captured();
         if let Some(saved) = self.save_with_secrets(&source, &request, force) {
             let tab = &mut self.tabs[index];
@@ -1049,31 +1078,6 @@ impl App {
         }
         if self.session_checked.elapsed() >= SESSION_INTERVAL {
             self.save_session();
-        }
-    }
-
-    fn delete(&mut self, root: PathBuf, path: &Path) {
-        let trash = self.local.trash();
-        let store = self.workspace.store(&root);
-        let name = store
-            .and_then(|store| store.node(path))
-            .map_or_else(String::new, |node| node.name().to_owned());
-        if let Some(deleted) = self.change(&root, |store| store.delete(path, &trash)) {
-            self.detach(&root, path);
-            let undo = Undo {
-                secrets: self.take_secrets(&root, path),
-                root,
-                deleted,
-            };
-            self.toasts.undoable(format!("Deleted \"{name}\""), undo);
-        }
-    }
-
-    fn undo_delete(&mut self, undo: &Undo) {
-        let restored = self.change(&undo.root, |store| store.restore(&undo.deleted));
-        if let Some(path) = restored {
-            self.put_secrets(&undo.root, &path, undo.secrets.clone());
-            self.workspace.reveal(&undo.root, &path);
         }
     }
 
@@ -1370,7 +1374,7 @@ impl App {
                     path: item,
                     name,
                     options,
-                } => self.export(&root, &item, &name, options, &path),
+                } => self.export(ui.ctx(), &root, &item, &name, options, &path),
                 Purpose::CollectionsFolder => {
                     if let Some(window) = &mut self.folder_window {
                         window.folder = path.display().to_string();

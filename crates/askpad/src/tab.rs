@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -12,12 +13,12 @@ use askpad_core::{
     cookies::Jar,
     http::{Engine, SendId},
     json,
-    model::{Body, Collection, KeyValue, Request},
+    model::{Auth, Body, Collection, KeyValue, Request},
     prepare::{PreparedRequest, prepare},
     resolve::{preview, resolve},
     socket::{Socket, State},
     url::split_query,
-    variables::{Problem, Scopes},
+    variables::{HIDDEN, Problem, Scopes, references, with_dots},
 };
 
 use serde::{Deserialize, Serialize};
@@ -48,16 +49,27 @@ pub struct Context {
 }
 
 impl Context {
-    /// The address that is sent, for showing it while it is typed.
+    /// The address that is sent, for showing it while it is typed. It has no secrets.
     pub fn preview_url(&self, request: &Request) -> Option<String> {
+        let mut auth = match (&request.auth, &self.collection) {
+            (Auth::Inherit, Some(collection)) => collection.auth.clone(),
+            (auth, _) => auth.clone(),
+        };
+        if let Auth::ApiKey { value, .. } = &mut auth
+            && references(value).is_empty()
+            && !value.is_empty()
+        {
+            HIDDEN.clone_into(value);
+        }
         let only_url = Request {
             url: request.url.clone(),
             params: request.params.clone(),
-            auth: request.auth.clone(),
+            auth,
             ..Request::default()
         };
         let resolved = preview(&only_url, self.collection.as_ref(), &self.scopes);
-        Some(prepare(&resolved.request).ok()?.url.to_string())
+        let url = prepare(&resolved.request).ok()?.url;
+        Some(with_dots(url.as_str()))
     }
 }
 
@@ -75,7 +87,15 @@ impl Source {
 }
 
 /// A tab as it is kept until the next start.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for SavedTab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SavedTab")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedTab {
     source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

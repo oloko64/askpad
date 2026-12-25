@@ -1,11 +1,13 @@
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use askpad::app::App;
 use askpad_core::{
-    bundle::{Bundle, Item, Settings},
+    bundle::{Bundle, Encrypted, Item, Settings},
+    key_store::{Failure, MemoryKeyStore},
     local::{LocalStore, PREFERENCES_FILE},
     model::{
         ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, Environment, KeyValue,
@@ -17,7 +19,7 @@ use askpad_core::{
 use eframe::egui::{Event, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role};
 use egui_kittest::{
     Harness,
-    kittest::{NodeT, Queryable},
+    kittest::{AccessKitNode, By, NodeT, Queryable},
 };
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
@@ -26,6 +28,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 struct State {
     app: Option<App>,
     dir: TempDir,
+    /// Tests must not touch the key store of the person who runs them.
+    keys: Arc<MemoryKeyStore>,
 }
 
 type TestHarness = Harness<'static, State>;
@@ -36,7 +40,11 @@ fn harness() -> TestHarness {
 }
 
 fn harness_in(dir: TempDir) -> TestHarness {
-    let local = LocalStore::new(&dir.path().join("local")).unwrap();
+    harness_with_keys(dir, Arc::default())
+}
+
+fn harness_with_keys(dir: TempDir, keys: Arc<MemoryKeyStore>) -> TestHarness {
+    let local = LocalStore::new(&dir.path().join("local"), keys.clone()).unwrap();
     if !local.path(PREFERENCES_FILE).exists() {
         let basics = serde_json::json!({ "collections_dir": dir.path().join("collections") });
         local.save_plain(PREFERENCES_FILE, &basics).unwrap();
@@ -52,8 +60,20 @@ fn harness_in(dir: TempDir) -> TestHarness {
                     .get_or_insert_with(|| App::new(ui.ctx(), local.clone()).unwrap())
                     .ui(ui);
             },
-            State { app: None, dir },
+            State {
+                app: None,
+                dir,
+                keys,
+            },
         );
+    // Until the key store answered, nothing is shown.
+    let start = Instant::now();
+    let is_there = |harness: &TestHarness, label| harness.query_by_label(label).is_some();
+    while !is_there(&harness, "Preferences") && !is_there(&harness, "Quit") {
+        assert!(start.elapsed() < Duration::from_secs(15), "no start");
+        harness.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
     harness.run_steps(3);
     harness
 }
@@ -62,7 +82,8 @@ fn restart(mut harness: TestHarness) -> TestHarness {
     let state = harness.state_mut();
     eframe::App::on_exit(state.app.as_mut().unwrap(), None);
     let dir = std::mem::replace(&mut state.dir, tempfile::tempdir().unwrap());
-    harness_in(dir)
+    let keys = Arc::clone(&state.keys);
+    harness_with_keys(dir, keys)
 }
 
 fn request(harness: &mut TestHarness) -> &mut Request {
@@ -344,6 +365,22 @@ fn items_are_renamed_duplicated_deleted_and_restored() {
 }
 
 #[test]
+fn deleted_items_can_be_restored_later() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Login");
+    choose(&mut harness, "Login", "Delete");
+    assert_eq!(names(&harness, "api"), [""; 0]);
+    let mut harness = restart(harness);
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Deleted items…");
+    click(&mut harness, "Restore Login");
+    harness.get_by_label("Nothing was deleted");
+    click(&mut harness, "Close");
+    assert_eq!(names(&harness, "api"), ["Login"]);
+}
+
+#[test]
 fn items_are_reordered_by_dragging() {
     let mut harness = harness();
     create_collection(&mut harness, "Api");
@@ -532,10 +569,9 @@ fn a_draft_survives_the_loss_of_its_file() {
     create_collection(&mut harness, "Api");
     create_request(&mut harness, "Api", "One");
     fill(&mut harness, "URL", "https://ours");
-    let trash = harness.state().dir.path().join("other-trash");
-    collection(&harness, "api")
-        .delete("one.json".as_ref(), &trash)
-        .unwrap();
+    let file = harness.state().dir.path();
+    let file = file.join("collections/api/requests/one.json");
+    std::fs::remove_file(file).unwrap();
     harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
     harness.run();
     assert_eq!(names(&harness, "api"), [""; 0]);
@@ -710,9 +746,67 @@ fn cookies_are_listed_and_deleted() {
     harness.get_by_label("Api").click_secondary();
     harness.run();
     click(&mut harness, "Cookies…");
+    assert!(harness.query_by_label("abc").is_none());
+    click(&mut harness, "Show sid of 127.0.0.1");
     harness.get_by_label("abc");
     click(&mut harness, "Delete all");
     harness.get_by_label("No cookies yet");
+}
+
+#[test]
+fn secrets_are_hidden_until_a_click() {
+    let response = ResponseTemplate::new(200)
+        .insert_header("set-cookie", "sid=hush-cookie")
+        .insert_header("x-plain", "visible")
+        .set_body_string("{\"token\":\"hush-captured\"}");
+    let (_runtime, server) = server(response);
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Login");
+    let url = server.uri();
+    let sent = request(&mut harness);
+    sent.url = format!("{url}/{{{{token}}}}");
+    sent.variables = vec![Variable {
+        secret: true,
+        ..Variable::new("token", "hush-token")
+    }];
+    sent.auth = Auth::ApiKey {
+        name: "key".into(),
+        value: "hush-typed".into(),
+        placement: ApiKeyPlacement::Query,
+    };
+    sent.captures = vec![Capture {
+        variable: "session".into(),
+        source: CaptureSource::Body("$.token".into()),
+        enabled: true,
+    }];
+    harness.run();
+    harness.get_by_label(&format!("{url}/•••?key=•••"));
+
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    // The request has no headers, so only this button has a number.
+    let headers = |node: &AccessKitNode| {
+        node.label()
+            .is_some_and(|label| label.starts_with("Headers "))
+    };
+    harness.get(By::new().predicate(headers)).click();
+    harness.run();
+    harness.get_by_label("visible");
+    let shown =
+        |harness: &TestHarness, text: &str| harness.query_all_by_label_contains(text).count();
+    assert_eq!(shown(&harness, "hush-cookie"), 0);
+    assert_eq!(shown(&harness, "hush-typed"), 0);
+    click(&mut harness, "Show set-cookie");
+    assert_eq!(shown(&harness, "hush-cookie"), 1);
+    click(&mut harness, "Show the whole address");
+    assert_eq!(shown(&harness, "hush-typed"), 1);
+
+    choose(&mut harness, "Api", "Settings…");
+    harness.get_by_label("Taken from responses");
+    assert_eq!(shown(&harness, "hush-captured"), 0);
+    click(&mut harness, "Show session");
+    assert_eq!(shown(&harness, "hush-captured"), 1);
 }
 
 #[test]
@@ -1046,10 +1140,114 @@ fn an_export_warns_before_it_contains_secrets() {
     add_row(&mut harness, "token", "abc");
     click(&mut harness, "Save");
     choose(&mut harness, "Shop", "Export…");
-    let warning = "Everyone who gets the file can read them.";
-    assert!(harness.query_by_label(warning).is_none());
+    let warning = "Everyone who has the file and this password";
+    assert!(harness.query_by_label_contains(warning).is_none());
+    assert!(is_enabled(&harness, "Choose file…"));
     click(&mut harness, "Include the values of secrets");
-    harness.get_by_label(warning);
+    harness.get_by_label_contains(warning);
+    assert!(!is_enabled(&harness, "Choose file…"));
+    fill(&mut harness, "Password for the file", "12345678");
+    fill(&mut harness, "Repeat the password", "12345678");
+    assert!(!is_enabled(&harness, "Choose file…"));
+    fill(&mut harness, "Password for the file", PASSWORD);
+    fill(&mut harness, "Repeat the password", PASSWORD);
+    assert!(is_enabled(&harness, "Choose file…"));
+
+    // Postman cannot read an encrypted file, so it never gets secrets.
+    click(&mut harness, "For Postman");
+    harness.get_by_label("The values of secrets are left out.");
+    let checkbox = harness.query_by_label("Include the values of secrets");
+    assert!(checkbox.is_none());
+    click(&mut harness, "Cancel");
+    // The choice is not remembered.
+    choose(&mut harness, "Shop", "Export…");
+    assert!(harness.query_by_label_contains(warning).is_none());
+}
+
+#[test]
+fn an_encrypted_export_is_imported_with_its_password() {
+    let bundle = Bundle {
+        collection: Some(Settings {
+            name: "Moved".into(),
+            variables: vec![Variable {
+                secret: true,
+                ..Variable::new("token", "hush-token")
+            }],
+            ..Settings::default()
+        }),
+        ..Bundle::default()
+    };
+    let file = Encrypted::new(&bundle, PASSWORD).unwrap();
+    let mut harness = harness();
+    import(&mut harness, "moved.json", &file.to_json());
+    harness.get_by_label("\"moved.json\" contains secrets and has a password.");
+    fill(&mut harness, "Password of the file", "wrong");
+    click(&mut harness, "Import");
+    wait_for(&mut harness, "The password is wrong");
+    fill(&mut harness, "Password of the file", PASSWORD);
+    click(&mut harness, "Import");
+    wait_for(&mut harness, "Added 0 requests");
+    click(&mut harness, "OK");
+    choose(&mut harness, "Moved", "Settings…");
+    click(&mut harness, "Cancel");
+    let state = local_state(&harness, "moved");
+    assert_eq!(state.values["collection"]["token"], "hush-token");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+}
+
+#[test]
+fn typed_secrets_never_reach_a_file() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "Login");
+    click(&mut harness, "Auth");
+    request(&mut harness).auth = Auth::Bearer {
+        token: "hush-token".into(),
+    };
+    request(&mut harness).headers = vec![KeyValue::new("X-Api-Key", "hush-key")];
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    wait_for(
+        &mut harness,
+        "so it is not in the file: {{token}}, {{xApiKey}}",
+    );
+    let hidden = Auth::Bearer {
+        token: "{{token}}".into(),
+    };
+    assert_eq!(request(&mut harness).auth, hidden);
+    let values = |request: &Request| request.variables.iter().map(|v| v.value.clone()).collect();
+    let expected = ["hush-token", "hush-key"];
+    let current: Vec<_> = values(request(&mut harness));
+    assert_eq!(current, expected);
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+    let mut harness = restart(harness);
+    let current: Vec<_> = values(request(&mut harness));
+    assert_eq!(current, expected);
+
+    // The settings of a collection do the same.
+    choose(&mut harness, "api", "Settings…");
+    click(&mut harness, "Headers");
+    add_row(&mut harness, "X-Secret", "hush-shared");
+    click(&mut harness, "Save");
+    wait_for(&mut harness, "{{xSecret}}");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+}
+
+#[test]
+fn a_typed_secret_is_not_saved_while_locked() {
+    let keys = Arc::new(MemoryKeyStore::default());
+    keys.fail(Some(Failure::Missing));
+    let mut harness = harness_with_keys(tempfile::tempdir().unwrap(), keys);
+    click(&mut harness, "Continue without secrets");
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "Login");
+    request(&mut harness).auth = Auth::Bearer {
+        token: "hush-token".into(),
+    };
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    wait_for(&mut harness, "Unlock your secrets first");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
 }
 
 #[test]
@@ -1066,15 +1264,20 @@ fn tabs_are_switched_with_the_keyboard() {
     assert_eq!(request(&mut harness).name, "Second");
 }
 
-const PASSWORD: &str = "correct horse";
+const PASSWORD: &str = "correct horse battery";
+
+fn open_protection(harness: &mut TestHarness) {
+    click(harness, "Preferences");
+    click(harness, "Protection of secrets…");
+}
 
 fn set_password(harness: &mut TestHarness) {
-    click(harness, "Preferences");
-    click(harness, "Password for secrets…");
+    open_protection(harness);
+    click(harness, "Set a password…");
     fill(harness, "New password", PASSWORD);
     fill(harness, "Repeat the new password", PASSWORD);
     click(harness, "Set password");
-    wait_for(harness, "Your secrets are encrypted now");
+    wait_for(harness, "askpad now asks for the password");
 }
 
 /// Starts the app again in the same folder, without waiting for it to come to rest.
@@ -1084,8 +1287,25 @@ fn unlock(harness: &mut TestHarness, password: &str, expected: &str) {
     wait_for(harness, expected);
 }
 
+/// What askpad keeps for a collection outside of its files.
+fn local_state(harness: &TestHarness, name: &str) -> askpad_core::state::State {
+    let state = harness.state();
+    let local = LocalStore::new(&state.dir.path().join("local"), state.keys.clone()).unwrap();
+    let local = local.open().unwrap().store;
+    let id = collection(harness, name).id();
+    local.load(&askpad_core::state::file_name(id)).unwrap()
+}
+
 /// Files in the local folder that contain a text.
 fn local_files_with(harness: &TestHarness, text: &str) -> Vec<String> {
+    let mut found = files_with(harness, text);
+    let local = harness.state().dir.path().join("local");
+    found.retain(|path| Path::new(path).starts_with(&local));
+    found
+}
+
+/// All files of askpad that contain a text.
+fn files_with(harness: &TestHarness, text: &str) -> Vec<String> {
     fn search(dir: &Path, text: &str, found: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -1097,7 +1317,7 @@ fn local_files_with(harness: &TestHarness, text: &str) -> Vec<String> {
         }
     }
     let mut found = Vec::new();
-    search(&harness.state().dir.path().join("local"), text, &mut found);
+    search(harness.state().dir.path(), text, &mut found);
     found
 }
 
@@ -1130,9 +1350,7 @@ fn a_password_protects_everything_on_disk() {
         .set_body_string("{\"token\":\"hush-token\"}");
     let (runtime, server) = server(response);
     let mut harness = harness_with_secrets(&server);
-    for text in ["hush-secret", "hush-cookie", "hush-token"] {
-        assert_ne!(local_files_with(&harness, text), [""; 0], "{text}");
-    }
+    assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
     set_password(&mut harness);
     assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
     click(&mut harness, "Send");
@@ -1151,15 +1369,109 @@ fn a_password_protects_everything_on_disk() {
     assert_eq!(last["authorization"], "Bearer hush-secret");
     assert_eq!(last["cookie"], "session=hush-cookie");
 
-    click(&mut harness, "Preferences");
-    click(&mut harness, "Password for secrets…");
+    open_protection(&mut harness);
     click(&mut harness, "Remove password…");
     fill(&mut harness, "Current password", PASSWORD);
     click(&mut harness, "Remove password");
-    wait_for(&mut harness, "no longer encrypted");
+    wait_for(&mut harness, "still encrypted, now with the key store only");
     let harness = restart(harness);
     assert!(harness.query_by_label("api").is_some());
-    assert_ne!(local_files_with(&harness, "hush-secret"), [""; 0]);
+    assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
+}
+
+#[test]
+fn a_wrong_password_is_not_removed() {
+    let mut harness = harness();
+    set_password(&mut harness);
+    open_protection(&mut harness);
+    // The window says how to move secrets to another computer.
+    harness.get_by_label_contains("Another computer cannot open them");
+    click(&mut harness, "Remove password…");
+    fill(&mut harness, "Current password", "wrong password");
+    click(&mut harness, "Remove password");
+    wait_for(&mut harness, "The password is wrong");
+    let harness = restart(harness);
+    harness.get_by_label("Unlock your secrets");
+}
+
+#[test]
+fn without_a_key_store_a_password_is_asked_for() {
+    let keys = Arc::new(MemoryKeyStore::default());
+    keys.fail(Some(Failure::Missing));
+    let mut harness = harness_with_keys(tempfile::tempdir().unwrap(), Arc::clone(&keys));
+    harness.get_by_label_contains("This computer has no key store");
+    fill(&mut harness, "New password", "12345678");
+    fill(&mut harness, "Repeat the new password", "12345678");
+    harness.get_by_label_contains("easy to guess");
+    assert!(!is_enabled(&harness, "Set password"));
+    fill(&mut harness, "New password", PASSWORD);
+    fill(&mut harness, "Repeat the new password", PASSWORD);
+    click(&mut harness, "Set password");
+    wait_for(&mut harness, "Your secrets are encrypted");
+
+    open_protection(&mut harness);
+    assert!(!is_enabled(&harness, "Remove password…"));
+    harness.get_by_label_contains("nothing else protects your secrets");
+    click(&mut harness, "Close");
+
+    // The computer gets a key store later.
+    keys.fail(None);
+    let mut harness = restart(harness);
+    unlock(&mut harness, PASSWORD, "This computer has a key store now");
+    open_protection(&mut harness);
+    click(&mut harness, "Use the key store too…");
+    fill(&mut harness, "Current password", PASSWORD);
+    click(&mut harness, "Use the key store");
+    wait_for(&mut harness, "The key store now protects your secrets too");
+    open_protection(&mut harness);
+    assert!(is_enabled(&harness, "Remove password…"));
+}
+
+#[test]
+fn nothing_is_saved_without_protection() {
+    let keys = Arc::new(MemoryKeyStore::default());
+    keys.fail(Some(Failure::Missing));
+    let mut harness = harness_with_keys(tempfile::tempdir().unwrap(), keys);
+    click(&mut harness, "Continue without secrets");
+    fill(&mut harness, "URL", "https://a.io/hush");
+    let harness = restart(harness);
+    harness.get_by_label_contains("This computer has no key store");
+    assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
+}
+
+#[test]
+fn a_locked_key_store_can_be_tried_again() {
+    let mut harness = harness();
+    fill(&mut harness, "URL", "https://a.io/draft");
+    let keys = Arc::clone(&harness.state().keys);
+    harness.run();
+    let state = harness.state_mut();
+    eframe::App::on_exit(state.app.as_mut().unwrap(), None);
+    keys.fail(Some(Failure::NoAnswer("it is locked".into())));
+    let mut harness = restart(harness);
+    wait_for(&mut harness, "it is locked");
+    click(&mut harness, "Try again");
+    wait_for(&mut harness, "it is locked");
+    keys.fail(None);
+    click(&mut harness, "Try again");
+    wait_for(&mut harness, "Collections");
+    assert_eq!(request(&mut harness).url, "https://a.io/draft");
+}
+
+#[test]
+fn a_lost_key_deletes_nothing_without_a_question() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    harness.state().keys.clear();
+    let mut harness = restart(harness);
+    wait_for(&mut harness, "does not have the key");
+    assert_eq!(harness.state().keys.ids().len(), 0);
+    click(&mut harness, "The key is lost…");
+    assert!(!is_enabled(&harness, "Delete the encrypted data"));
+    click(&mut harness, "Delete this data permanently");
+    click(&mut harness, "Delete the encrypted data");
+    wait_for(&mut harness, "api");
+    assert_eq!(harness.state().keys.ids().len(), 1);
 }
 
 #[test]
@@ -1514,13 +1826,16 @@ fn push_everything(harness: &mut TestHarness) {
 
 #[test]
 fn collections_are_shared_only_on_a_click() {
-    let (mut harness, _, remote) = connected_harness();
+    let (mut harness, folder, remote) = connected_harness();
     create_request(&mut harness, "api", "Login");
-    request(&mut harness).auth = Auth::Bearer {
+    // askpad itself never writes a token to a file.
+    let mut store = Store::load(&folder.join("api")).unwrap();
+    let path = Path::new("login.json");
+    let mut login = store.request(path).unwrap().value.clone();
+    login.auth = Auth::Bearer {
         token: "hush-hush-hush".into(),
     };
-    harness.run();
-    shortcut(&mut harness, Key::S);
+    store.save_request(path, &login, true).unwrap();
     focus_window(&mut harness);
     wait_for(&mut harness, "Push (3)");
     assert_eq!(git(&remote, &["branch"]), "");
@@ -1546,7 +1861,6 @@ fn collections_are_shared_only_on_a_click() {
 
     let other = other_person(&harness, &remote);
     let mut store = Store::load(&other.join("api")).unwrap();
-    let path = Path::new("login.json");
     let mut changed = store.request(path).unwrap().value.clone();
     changed.url = "https://changed.example".into();
     store.save_request(path, &changed, false).unwrap();
@@ -1628,11 +1942,10 @@ fn a_variable_is_made_secret_before_a_push() {
 
     // The value is still here, and encrypted.
     assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
-    click(&mut harness, "Preferences");
-    click(&mut harness, "Password for secrets…");
+    open_protection(&mut harness);
     click(&mut harness, "Remove password…");
     fill(&mut harness, "Current password", PASSWORD);
     click(&mut harness, "Remove password");
-    wait_for(&mut harness, "no longer encrypted");
-    assert_ne!(local_files_with(&harness, "hush-hush-hush"), [""; 0]);
+    wait_for(&mut harness, "still encrypted, now with the key store only");
+    assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
 }

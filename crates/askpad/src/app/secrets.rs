@@ -6,6 +6,7 @@ use askpad_core::{
     model::Request,
     state::{RequestValues, State},
     storage::Node,
+    typed::{hide_in_request, names_around_requests},
 };
 
 use super::{App, FileSource};
@@ -25,6 +26,38 @@ impl App {
             entry.state = old;
         }
         false
+    }
+
+    /// Moves secrets that were typed into the fields of a tab into variables, before the
+    /// tab is saved in a collection. Returns false if that is not possible now.
+    pub(super) fn hide_typed_secrets(&mut self, index: usize, root: &Path) -> bool {
+        let Some(entry) = self.workspace.entry(root) else {
+            return true;
+        };
+        let Ok(store) = &entry.store else { return true };
+        let others = names_around_requests(store, &entry.state);
+        let mut request = self.tabs[index].request.clone();
+        let hidden = hide_in_request(&mut request, &others);
+        if hidden.is_empty() {
+            return true;
+        }
+        if self.needs_password() {
+            return false;
+        }
+        self.tabs[index].request = request;
+        self.show_hidden(&hidden);
+        true
+    }
+
+    pub(super) fn show_hidden(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let names: Vec<_> = names.iter().map(|name| format!("{{{{{name}}}}}")).collect();
+        self.toasts.info(format!(
+            "Saved as secret, so it is not in the file: {}",
+            names.join(", ")
+        ));
     }
 
     /// Writes a request to its file. Returns what was saved.

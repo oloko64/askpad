@@ -7,6 +7,8 @@ use askpad_core::{
     model::{Auth, Environment, KeyValue, Variable},
     state::{COLLECTION_SCOPE, State, Values, environment_scope},
     storage::{Error, Store},
+    trash::Trash,
+    typed::{hide_in_collection, names_inside_collection, names_of},
     variables::{Scopes, Source},
 };
 use eframe::egui::{
@@ -14,9 +16,9 @@ use eframe::egui::{
 };
 
 use crate::{
-    fields::{self, Secrets, remove_button, table},
+    fields::{self, DOTS, Secrets, remove_button, reveal_button, table},
     request_panel::auth_editor,
-    workspace::Entry,
+    workspace::{Entry, Workspace},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,13 +144,34 @@ impl Settings {
         scopes
     }
 
+    /// Moves secrets that were typed into a header or the auth into variables. Returns
+    /// their names.
+    pub fn hide_typed_secrets(&mut self, workspace: &Workspace) -> Vec<String> {
+        let entry = workspace.entry(&self.root);
+        let mut others = entry
+            .and_then(|entry| Some((entry, entry.store.as_ref().ok()?)))
+            .map(|(entry, store)| names_inside_collection(store, &entry.state))
+            .unwrap_or_default();
+        others.extend(self.captured.keys().cloned());
+        for environment in &self.environments {
+            others.extend(names_of(&environment.variables));
+            others.extend(environment.captured.keys().cloned());
+        }
+        hide_in_collection(
+            &mut self.variables,
+            &mut self.headers,
+            &mut self.auth,
+            &others,
+        )
+    }
+
+    /// Whether something goes to the trash.
+    pub fn deletes(&self) -> bool {
+        !self.removed.is_empty()
+    }
+
     /// Writes everything. The state is changed only if all files were written.
-    pub fn save(
-        &self,
-        store: &mut Store,
-        state: &mut State,
-        trash: &std::path::Path,
-    ) -> Result<(), Error> {
+    pub fn save(&self, store: &mut Store, state: &mut State, trash: &Trash) -> Result<(), Error> {
         let mut new_state = state.clone();
         let public = new_state.store(COLLECTION_SCOPE, &self.variables, &self.captured);
         store.update_collection(|collection| {
@@ -344,6 +367,8 @@ fn captured_table(ui: &mut Ui, captured: &mut Values) {
                 removed = Some(name.clone());
             }
             ui.monospace(name);
+            let shown = reveal_button(ui, name, value);
+            let value = if shown { value } else { DOTS };
             ui.add(Label::new(RichText::new(value).monospace().weak()).truncate());
         });
     }

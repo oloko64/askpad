@@ -1,8 +1,12 @@
 //! The data that collections, environments and requests are made of, in the
 //! shape in which it is written to disk.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::{sync::leaks::is_secret_name, variables::references};
 
 /// Version of the file format. Raise it when an older app could not read, or
 /// would damage, a file written by this version.
@@ -27,14 +31,44 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
+/// Stands for a secret in debug output.
+#[derive(Debug)]
+pub(crate) struct Hidden;
+
 /// A row in a table of parameters, headers or form fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyValue {
     pub name: String,
     #[serde(default)]
     pub value: String,
     #[serde(default = "enabled", skip_serializing_if = "is_true")]
     pub enabled: bool,
+}
+
+impl fmt::Debug for KeyValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let is_secret = is_secret_name(&self.name);
+        debug_row(f, "KeyValue", &self.name, &self.value, is_secret)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+fn debug_row<'a, 'b>(
+    f: &'a mut fmt::Formatter<'b>,
+    kind: &str,
+    name: &str,
+    value: &str,
+    is_secret: bool,
+) -> fmt::DebugStruct<'a, 'b> {
+    let mut debug = f.debug_struct(kind);
+    debug.field("name", &name);
+    if is_secret && !value.is_empty() {
+        debug.field("value", &Hidden);
+    } else {
+        debug.field("value", &value);
+    }
+    debug
 }
 
 impl KeyValue {
@@ -53,7 +87,7 @@ impl Default for KeyValue {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Variable {
     pub name: String,
     /// Always empty in files when `secret` is set.
@@ -63,6 +97,15 @@ pub struct Variable {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub secret: bool,
+}
+
+impl fmt::Debug for Variable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_row(f, "Variable", &self.name, &self.value, self.secret)
+            .field("enabled", &self.enabled)
+            .field("secret", &self.secret)
+            .finish()
+    }
 }
 
 impl Variable {
@@ -100,7 +143,7 @@ pub enum ApiKeyPlacement {
     Query,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Auth {
     /// Use the auth of the collection. Means "no auth" on the collection itself.
@@ -120,6 +163,36 @@ pub enum Auth {
         #[serde(default)]
         placement: ApiKeyPlacement,
     },
+}
+
+impl fmt::Debug for Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A variable is fine, and helps to find a mistake.
+        let show = |text: &str| {
+            let is_hidden = !text.is_empty() && references(text).is_empty();
+            (if is_hidden { "Hidden" } else { text }).to_owned()
+        };
+        match self {
+            Self::Inherit => f.write_str("Inherit"),
+            Self::None => f.write_str("None"),
+            Self::Bearer { token } => f.debug_tuple("Bearer").field(&show(token)).finish(),
+            Self::Basic { username, password } => f
+                .debug_tuple("Basic")
+                .field(&show(username))
+                .field(&show(password))
+                .finish(),
+            Self::ApiKey {
+                name,
+                value,
+                placement,
+            } => f
+                .debug_tuple("ApiKey")
+                .field(name)
+                .field(&show(value))
+                .field(placement)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

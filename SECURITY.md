@@ -5,11 +5,28 @@ Please report a vulnerability in private, through "Report a vulnerability" in th
 ## What askpad does with your data
 
 - It has no accounts, no telemetry and no update check. It only connects to the addresses in your requests and, if you connect your collections folder to a Git remote, to that remote.
-- Values that are marked as secret, cookies and the history are stored in your user data folder, outside of the collection. Without a password they are **not encrypted**, so every program that runs as your user can read them.
-- With a password for secrets, these files and your open tabs are encrypted (Argon2id and XChaCha20-Poly1305). The password is never saved, so nobody can recover it. The decrypted data is only in memory while askpad runs.
-- The password does not protect everything: the files of your collections, deleted requests in the trash of askpad, older backups, and memory that your system writes to disk, such as swap or hibernation, stay readable.
-- Files of a collection hold the names of secrets, never their values.
+- Values that are marked as secret, cookies, the history and your open tabs are stored in your user data folder, outside of the collection. They are always encrypted (XChaCha20-Poly1305). See "How secrets are encrypted" below.
+- The decrypted data is only in memory while askpad runs.
+- Not encrypted are the files of your collections, and backups from the time when askpad did not encrypt everything yet. Memory that your system writes to the disk, such as swap or hibernation, can also hold secrets.
+- Files of a collection hold the names of secrets, never their values. A token or password that you type into the auth, a header, a parameter or a form field becomes a secret variable when you save. askpad cannot recognize every secret in an address or a body, so use a variable there.
+- Secrets are hidden on the screen until you click "Show". This includes cookies, headers of responses and values taken from responses. The body of a response is shown as it is.
+- An export never has the values of secrets, unless you ask for them each time. The file is then encrypted with a password that you choose (Argon2id and XChaCha20-Poly1305).
 - Git runs only for your collections folder. In the background, askpad looks for changes and asks the remote for news, at most every five minutes. It pulls and pushes only when you click.
 - A push contains only the files of collections and `.gitignore`. Before it, askpad looks for values that look like secrets in the changed files and in all commits that are not pushed yet. This finds many mistakes, but not every secret, so read the list before you push.
 - Imported requests that send a file from your computer ask before the first time.
 - Certificates are checked, unless a request turns that off in its options.
+
+## How secrets are encrypted
+
+- askpad creates a random key and keeps it in the key store of your system: the keychain of macOS, the Credential Manager of Windows, or the Secret Service of Linux, such as GNOME Keyring or KWallet.
+- You can add a password. The files then need **both** the key and the password (Argon2id), so a weak password never makes them less safe. askpad refuses passwords that are easy to guess, and it never saves the password.
+- Without a key store, askpad asks for a password and does not save any secret before it has one. If the key store is locked, askpad shows an error and lets you try again.
+- When you set, change or remove the password, every file gets a new key and stays encrypted all the time. The old password then opens nothing any more.
+
+**What this protects.** Somebody who gets only your files, for example from a backup, a stolen disk or another account on the computer, cannot read your secrets.
+
+**What this does not protect.** A program that runs as your user can usually ask the key store for the key. With a password, it cannot open the files without that password. No setting protects you from a program that watches your keyboard or reads the memory of askpad.
+
+**What can be lost.** Another computer cannot open your secrets, and neither can yours after the system was installed again, not even with the password. The same is true if you delete the key from the key store or forget the password. Nobody can recover them. To move your secrets, export your collections with them.
+
+The programs for macOS are not signed. After an update, macOS can therefore ask again whether askpad may use the keychain.

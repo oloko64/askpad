@@ -11,6 +11,16 @@ use crate::{
 const MAX_REPLACEMENTS: usize = 10_000;
 const MAX_LENGTH: usize = 50 * 1024 * 1024;
 
+/// Stands for the value of a secret in a preview. It can be a part of an address.
+pub const HIDDEN: &str = "askpadhiddenvalue";
+/// What the user sees instead.
+const DOTS: &str = "•••";
+
+/// Makes a preview readable for the user.
+pub fn with_dots(preview: &str) -> String {
+    preview.replace(HIDDEN, DOTS)
+}
+
 /// Where a value comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -77,7 +87,16 @@ struct Layer {
     values: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.text.as_deref().filter(|_| !self.secret);
+        f.debug_tuple("Value")
+            .field(&text.unwrap_or("Hidden"))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct Value {
     text: Option<String>,
     secret: bool,
@@ -95,7 +114,7 @@ pub struct Scopes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
     pub source: Source,
-    /// With nested variables replaced.
+    /// With nested variables replaced, and without the values of secrets.
     pub value: String,
     pub secret: bool,
     pub problems: Vec<Problem>,
@@ -143,7 +162,7 @@ impl Scopes {
         let text = resolver.resolve(&format!("{{{{{name}}}}}"));
         Some(Info {
             source: source.clone(),
-            value: text,
+            value: with_dots(&text),
             secret: value.secret,
             problems: resolver.problems,
         })
@@ -173,6 +192,7 @@ pub struct Resolver<'a> {
     pub problems: Vec<Problem>,
     replacements: usize,
     mode: Mode,
+    hides_secrets: bool,
     /// What was put into the text for each variable in [`Mode::Placeholders`].
     placeholders: Vec<(String, String)>,
 }
@@ -193,13 +213,16 @@ impl<'a> Resolver<'a> {
             problems: Vec::new(),
             replacements: 0,
             mode: Mode::Values,
+            hides_secrets: false,
             placeholders: Vec::new(),
         }
     }
 
+    /// Puts [`HIDDEN`] in the place of secrets.
     pub fn preview(scopes: &'a Scopes) -> Self {
         Self {
             mode: Mode::Preview,
+            hides_secrets: true,
             ..Self::new(scopes)
         }
     }
@@ -232,9 +255,9 @@ impl<'a> Resolver<'a> {
             let is_port = before.ends_with(':')
                 && !before.split("://").last().unwrap_or_default().contains('/');
             let has_scheme = || {
-                Resolver::preview(self.scopes)
-                    .resolve(variable)
-                    .contains("://")
+                let mut values = Resolver::preview(self.scopes);
+                values.hides_secrets = false;
+                values.resolve(variable).contains("://")
             };
             let placeholder = if is_port {
                 format!("{}", 60_000 + index)
@@ -334,7 +357,21 @@ impl<'a> Resolver<'a> {
             });
         };
         open.push(name.to_owned());
-        self.append(text, open, out);
+        if self.hides_secrets && value.secret {
+            let mut hidden = String::new();
+            self.append(text, open, &mut hidden);
+            // The scheme says nothing, but an address is not valid without it.
+            let scheme = hidden.split_once("://").map(|(scheme, _)| scheme);
+            if let Some(scheme) = scheme
+                .filter(|scheme| out.is_empty() && ["http", "https", "ws", "wss"].contains(scheme))
+            {
+                out.push_str(scheme);
+                out.push_str("://");
+            }
+            out.push_str(HIDDEN);
+        } else {
+            self.append(text, open, out);
+        }
         open.pop();
         None
     }
@@ -372,6 +409,32 @@ fn is_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_has_no_secrets() {
+        let secret = |name: &str, value: &str| Variable {
+            secret: true,
+            ..Variable::new(name, value)
+        };
+        let mut scopes = Scopes::default();
+        let variables = [
+            secret("host", "https://hush.io"),
+            secret("token", "hush"),
+            Variable::new("nested", "a-{{token}}"),
+            secret("broken", "{{missing}}"),
+        ];
+        scopes.add(Source::Request, &variables);
+        let mut preview = Resolver::preview(&scopes);
+        let text = preview.resolve("{{host}}/x?key={{token}}&n={{nested}}");
+        assert_eq!(with_dots(&text), "https://•••/x?key=•••&n=a-•••");
+        assert_eq!(scopes.info("nested").unwrap().value, "a-•••");
+        assert_eq!(scopes.info("token").unwrap().value, "•••");
+        // Problems inside of a secret are still found.
+        assert_eq!(scopes.info("broken").unwrap().problems.len(), 1);
+        // What is sent does not change.
+        let sent = Resolver::new(&scopes).resolve("{{host}}/{{nested}}");
+        assert_eq!(sent, "https://hush.io/a-hush");
+    }
 
     fn variables(pairs: &[(&str, &str)]) -> Vec<Variable> {
         pairs.iter().map(|(n, v)| Variable::new(*n, *v)).collect()

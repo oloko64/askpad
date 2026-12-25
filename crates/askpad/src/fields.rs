@@ -84,6 +84,23 @@ pub fn secret_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> R
     .inner
 }
 
+/// What is shown instead of a secret. Its length says nothing about the value.
+pub const DOTS: &str = "••••••••";
+
+/// A button that reveals a value. Returns whether it is shown now. Another value with the
+/// same name is hidden again.
+pub fn reveal_button(ui: &mut Ui, name: &str, value: &str) -> bool {
+    let id = Id::unique("revealed").with((name, value));
+    let mut shown = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    let button = Button::selectable(shown, "Show").small();
+    let button = ui.add(button).accessible_name(format!("Show {name}"));
+    if button.clicked() {
+        shown = !shown;
+        ui.data_mut(|data| data.insert_temp(id, shown));
+    }
+    shown
+}
+
 /// A multi-line editor that fills the available space.
 pub fn code_field(ui: &mut Ui, name: &str, text: &mut String, hint: &str, json: bool) -> Response {
     let coloring = if json {

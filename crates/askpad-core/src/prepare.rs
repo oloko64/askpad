@@ -1,7 +1,7 @@
 //! Turns a stored request into the exact request that is sent. Code export
 //! starts from the same value, so exported code matches what the app does.
 
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use url::Url;
@@ -11,7 +11,7 @@ use crate::{
     url::{encode_pairs, parse},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PreparedRequest {
     pub method: String,
     pub url: Url,
@@ -42,6 +42,18 @@ pub struct PreparedPart {
 pub enum PreparedPartValue {
     Text(String),
     File(PathBuf),
+}
+
+/// Its values are filled in, so most parts can have secrets.
+impl fmt::Debug for PreparedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<_> = self.headers.iter().map(|(name, _)| name).collect();
+        f.debug_struct("PreparedRequest")
+            .field("method", &self.method)
+            .field("host", &self.url.host_str())
+            .field("headers", &names)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedRequest {

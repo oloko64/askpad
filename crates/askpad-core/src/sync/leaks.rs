@@ -307,7 +307,18 @@ impl Scan {
     }
 }
 
-fn is_secret_name(name: &str) -> bool {
+/// Whether a text has the form of a key that some service gives out.
+pub(crate) fn has_known_key(text: &str) -> bool {
+    PATTERNS.iter().any(|(_, pattern)| pattern.is_match(text))
+}
+
+/// Whether a header of a response is hidden until the user wants to see it.
+pub fn is_secret_header(name: &str, value: &str) -> bool {
+    let is_address = value.contains("://") || name.eq_ignore_ascii_case("location");
+    is_secret_name(name) || has_known_key(value) || (is_address && value.contains(['?', '#']))
+}
+
+pub(crate) fn is_secret_name(name: &str) -> bool {
     const PARTS: [&str; 12] = [
         "token",
         "password",
@@ -407,6 +418,25 @@ mod tests {
             let text = |text: &str| json(&format!("{{ \"note\": \"see {text} here\" }}"));
             assert_ne!(text(secret), [""; 0], "{secret}");
             assert_eq!(text(harmless), [""; 0], "{harmless}");
+        }
+    }
+
+    #[test]
+    fn headers_that_can_hold_a_secret_are_known() {
+        for (name, value) in [
+            ("Set-Cookie", "a=b"),
+            ("X-Auth-Token", "a"),
+            ("Location", "/callback?code=a"),
+            ("Link", "<https://a.io/?page=2&key=a>"),
+        ] {
+            assert!(is_secret_header(name, value), "{name}");
+        }
+        for (name, value) in [
+            ("Content-Type", "text/html"),
+            ("Location", "https://a.io/users/1"),
+            ("Accept-CH", "what?"),
+        ] {
+            assert!(!is_secret_header(name, value), "{name}");
         }
     }
 

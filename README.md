@@ -18,7 +18,7 @@
 ## Why askpad
 
 - **Your files.** One folder per collection and one readable JSON file per request. Copy them, compare them, or keep them in Git.
-- **Your secrets stay with you.** Their values are never written to those files, and a password can encrypt them on your computer.
+- **Your secrets stay with you.** Their values are never written to those files, and they are always encrypted on your computer.
 - **Nothing happens behind your back.** No telemetry and no update check. It sends, pulls and pushes only when you ask for it. By itself, it only asks your Git remote for news, if you set one up.
 - **Native and small.** It is written in Rust, without a browser inside.
 
@@ -32,7 +32,7 @@
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
 | **Import and export** | Postman, Insomnia, Bruno and curl in, Postman out |
 | **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |
-| **Privacy** | An optional password that encrypts secrets, cookies, the history and open tabs |
+| **Privacy** | Secrets, cookies, the history and open tabs are encrypted from the first start. A password on top is optional |
 | **Comfort** | Dark and light theme, tabs that survive a restart, cookies and a history per collection |
 
 ## Install
@@ -75,7 +75,7 @@ Write `{{name}}` anywhere in a request. If a name is defined more than once, the
 2. the selected environment
 3. the collection
 
-The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. Click the lock to share the value of one, or to make it secret again.
+The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. A token or password that you type into the auth or a header becomes a secret variable when you save. Click the lock to share the value of one, or to make it secret again.
 
 These variables always exist and give a new value each time. Type `{{` and a part of the name, such as `email`, to find one:
 
@@ -91,9 +91,13 @@ Email addresses, phone numbers, URLs and IP addresses are reserved for examples,
 
 ## Secrets and the password
 
-Secrets, cookies, the history and open tabs are only on your computer, outside of the collections folder. To encrypt them, set a password under "⚙", "Password for secrets…". askpad then asks for it at the start. You can also continue without it: your collections work, but their secrets stay locked.
+Secrets, cookies, the history and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
 
-Nobody can recover a forgotten password. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) says what the password does not protect.
+For more protection, set a password under "⚙", "Protection of secrets…". Your secrets then need both the key store and the password, and askpad asks for it at the start. You can also continue without it: your collections work, but their secrets stay locked. You can remove the password at any time, and your secrets stay encrypted.
+
+Some Linux systems have no key store. There, askpad needs a password.
+
+**Your secrets open only on this computer.** Another computer cannot open them, and neither can this one after its system was installed again, not even with the password. To move them, export your collections with their secrets. Nobody can recover a forgotten password or a lost key. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) has the details.
 
 ## Share collections with Git
 
@@ -126,7 +130,7 @@ Use the "+" menu of the sidebar, or drop a file onto the window.
 
 After an import, askpad lists what it could not take over, such as scripts. A request that sends a file from your computer asks before the first time.
 
-Collections, folders and requests can be exported for askpad or for Postman (v2.1), which most other API clients can read too. The values of secrets are left out unless you ask for them.
+Collections, folders and requests can be exported for askpad or for Postman (v2.1), which most other API clients can read too. The values of secrets are left out. For askpad, you can include them: the file is then encrypted with a password that you choose, and askpad asks for it during the import. This is also the way to move your secrets to another computer.
 
 ## Shortcuts
 

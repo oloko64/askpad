@@ -17,7 +17,9 @@
 
 **Variables.** The request wins over the environment, the environment over the collection, and the collection over the built-in variables. `Resolver` replaces names and collects problems. New variables start as secret, unless the secrets are locked (`Secrets::Editable` in [fields.rs](../../crates/askpad/src/fields.rs)). Rows with the same name keep separate secrets (`secret_keys` in [state.rs](../../crates/askpad-core/src/state.rs)).
 
-**Captured values.** They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file.
+**Hidden values.** `Resolver::preview` puts `HIDDEN` in the place of secrets, and `with_dots` makes that readable. Use it for everything that is only shown. Lists use `reveal_button` and `DOTS` from [fields.rs](../../crates/askpad/src/fields.rs), and `is_secret_header` decides which headers of a response are hidden.
+
+**Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file.
 
 **History.** It keeps requests without the values of their secrets.
 

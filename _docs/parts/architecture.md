@@ -17,11 +17,12 @@ The app starts in [main.rs](../../crates/askpad/src/main.rs), which creates `App
 |---|---|
 | [app.rs](../../crates/askpad/src/app.rs) | The fields, one frame, tabs, saving, and what an action does |
 | [app/folder.rs](../../crates/askpad/src/app/folder.rs) | The collections folder |
-| [app/locking.rs](../../crates/askpad/src/app/locking.rs) | The start, the password, and working without it |
+| [app/locking.rs](../../crates/askpad/src/app/locking.rs) | The start, opening the secrets, and working without them |
 | [app/secrets.rs](../../crates/askpad/src/app/secrets.rs) | The secrets of requests, while files are saved, moved and deleted |
+| [app/deleted.rs](../../crates/askpad/src/app/deleted.rs) | Deleting, undoing it, and restoring from the trash |
 | [app/syncing.rs](../../crates/askpad/src/app/syncing.rs) | Git |
 | [app/transfer.rs](../../crates/askpad/src/app/transfer.rs) | Import and export |
 
 ## Background work
 
-Requests run in `Engine` with its own threads. Git and the password run on a thread that sends its result over a channel. Each one asks for a new frame when it is done.
+Requests run in `Engine` with its own threads. Git, the key store and everything with a password run on a thread that sends its result over a channel. Each one asks for a new frame when it is done.

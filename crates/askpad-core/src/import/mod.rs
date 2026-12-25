@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 use serde_json::Value;
 
 use crate::{
-    bundle::{Bundle, Converted},
+    bundle::{Bundle, Converted, Encrypted},
     model::FORMAT_VERSION,
 };
 
@@ -17,8 +17,24 @@ mod postman;
 
 const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Import {
+    Ready(Converted),
+    /// Needs the password of the file.
+    Encrypted(Encrypted),
+}
+
 /// Reads an exported file or a folder of Bruno.
-pub fn read_path(path: &Path) -> Result<Converted, String> {
+pub fn read_path(path: &Path) -> Result<Import, String> {
+    if path.is_file()
+        && let Some(file) = Encrypted::read(&read_text(path)?)
+    {
+        return Ok(Import::Encrypted(file));
+    }
+    read_plain(path).map(Import::Ready)
+}
+
+pub(crate) fn read_plain(path: &Path) -> Result<Converted, String> {
     if path.is_dir() {
         if path.join(bruno::ROOT_FILE).is_file() {
             return bruno::read_folder(path);

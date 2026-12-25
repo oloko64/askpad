@@ -4,6 +4,7 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    fmt,
     path::Path,
 };
 
@@ -20,7 +21,20 @@ pub const COLLECTION_SCOPE: &str = "collection";
 
 pub type Values = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names = self
+            .values
+            .iter()
+            .map(|(scope, v)| (scope, v.keys().collect::<Vec<_>>()));
+        f.debug_struct("State")
+            .field("environment", &self.environment)
+            .field("names", &names.collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     /// File name of the selected environment.
@@ -75,7 +89,8 @@ pub fn file_name(collection: Uuid) -> String {
 }
 
 impl State {
-    /// The variables of a scope with the values of this computer.
+    /// The variables of a scope with the values of this computer. Values from responses
+    /// are secret, since they are often tokens.
     pub fn apply(&self, scope: &str, variables: &[Variable]) -> Vec<Variable> {
         let (mut variables, captured) = self.load(scope, variables);
         for (name, value) in &captured {
@@ -83,10 +98,18 @@ impl State {
                 .iter_mut()
                 .filter(|variable| variable.enabled && variable.name.trim() == name)
                 .peekable();
+            // An empty secret would count as one that is missing.
+            let secret = !value.is_empty();
             if existing.peek().is_none() {
-                variables.push(Variable::new(name, value));
+                variables.push(Variable {
+                    secret,
+                    ..Variable::new(name, value)
+                });
             } else {
-                existing.for_each(|variable| variable.value.clone_from(value));
+                existing.for_each(|variable| {
+                    variable.value.clone_from(value);
+                    variable.secret = secret;
+                });
             }
         }
         variables
@@ -246,7 +269,10 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Collection, Environment};
+    use crate::{
+        model::{Collection, Environment},
+        variables::Resolver,
+    };
 
     fn secret(name: &str, value: &str) -> Variable {
         Variable {
@@ -360,7 +386,8 @@ mod tests {
         }
         state.environment = Some(file);
         let scopes = state.scopes(&Request::default(), Some(&store));
-        assert_eq!(scopes.info("shared").unwrap().value, "v");
+        assert!(scopes.info("shared").unwrap().secret);
+        assert_eq!(Resolver::new(&scopes).resolve("{{shared}}"), "v");
     }
 
     #[test]
@@ -378,7 +405,8 @@ mod tests {
         let mut request = Request::default();
         let value = |state: &State, request: &Request, name| {
             let scopes = state.scopes(request, Some(&store));
-            scopes.info(name).map(|info| info.value)
+            scopes.source(name)?;
+            Some(Resolver::new(&scopes).resolve(&format!("{{{{{name}}}}}")))
         };
         assert_eq!(value(&state, &request, "host").as_deref(), Some("default"));
         assert_eq!(value(&state, &request, "token"), None);

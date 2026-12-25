@@ -21,7 +21,7 @@ cargo test --workspace --locked
 
 Three tests are ignored by default: two measure time and need `--release`, and one builds a Rust project.
 
-Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `restart`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`.
+Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `harness_with_keys` (with a certain key store), `restart`, `open_protection`, `set_password`, `unlock`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`.
 
 Things that cost time before:
 
@@ -30,4 +30,6 @@ Things that cost time before:
 - `Harness::run` fails if the app never stops drawing, so do not use a spinner where tests wait.
 - If a label and its field have the same name, `fill` picks the field, but `get_by_label` finds both.
 - Tests that use Git must not depend on the settings of the person who runs them, such as signing. See `set_up_repository`.
+- Tests and trials never use `SystemKeyStore`, because that is the key store of the person who runs them. Use `MemoryKeyStore`. `fail` makes it missing or locked. `restart` keeps it, like a computer does.
+- The app opens its data on a thread. `harness_in` waits until it is there.
 - The password function is slow without optimization. `Cargo.toml` therefore optimizes `argon2` and `blake2` in development.

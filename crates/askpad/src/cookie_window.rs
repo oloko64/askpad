@@ -5,7 +5,10 @@ use std::sync::Arc;
 use askpad_core::cookies::Jar;
 use eframe::egui::{Align, Context, Grid, Id, Label, Layout, Modal, RichText, ScrollArea};
 
-use crate::theme;
+use crate::{
+    fields::{DOTS, reveal_button},
+    theme,
+};
 
 pub struct CookieWindow {
     pub jar: Arc<Jar>,
@@ -31,7 +34,7 @@ pub fn show(ctx: &Context, window: &CookieWindow) -> bool {
             .max_height((screen.y - 220.0).max(100.0))
             .show(ui, |ui| {
                 Grid::new("list")
-                    .num_columns(5)
+                    .num_columns(6)
                     .striped(true)
                     .show(ui, |ui| {
                         for cookie in &cookies {
@@ -46,13 +49,14 @@ pub fn show(ctx: &Context, window: &CookieWindow) -> bool {
                                 let time = time.to_zoned(jiff::tz::TimeZone::system());
                                 Some(time.strftime("%Y-%m-%d %H:%M").to_string())
                             });
+                            let label = format!("{} of {}", cookie.name, cookie.domain);
+                            let shown = reveal_button(ui, &label, &cookie.value);
+                            let value = if shown { &*cookie.value } else { DOTS };
                             let end = end.map_or("No end date".into(), |end| format!("Ends {end}"));
                             ui.scope(|ui| {
                                 ui.set_max_width(260.0);
-                                ui.add(
-                                    Label::new(RichText::new(&cookie.value).monospace()).truncate(),
-                                )
-                                .on_hover_text(format!("{}\n\n{end}", cookie.value));
+                                ui.add(Label::new(RichText::new(value).monospace()).truncate())
+                                    .on_hover_text(format!("{value}\n\n{end}"));
                             });
                             if ui
                                 .small_button("Delete")

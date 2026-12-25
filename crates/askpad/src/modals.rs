@@ -2,12 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
-use askpad_core::{export::Format, import::curl, storage::Node};
+use askpad_core::{bundle::Encrypted, export::Format, import::curl, storage::Node};
 use eframe::egui::{
     self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
 };
 
-use crate::{theme, workspace::Workspace};
+use crate::{
+    password::{self, Password, new_password_problem},
+    theme,
+    workspace::Workspace,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
@@ -19,6 +23,14 @@ pub enum Modal {
         options: ExportOptions,
     },
     Imported(Summary),
+    /// Opens an export that has secrets.
+    ImportPassword {
+        name: String,
+        file: Encrypted,
+        password: Password,
+        error: Option<String>,
+        is_running: bool,
+    },
     ImportCurl {
         text: String,
     },
@@ -69,11 +81,35 @@ pub enum Modal {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportOptions {
     pub format: Format,
     pub has_secrets: bool,
+    /// Asked for again each time.
     pub with_secrets: bool,
+    pub password: Password,
+    pub repeated: Password,
+}
+
+impl ExportOptions {
+    pub fn new(has_secrets: bool) -> Self {
+        Self {
+            format: Format::Askpad,
+            has_secrets,
+            with_secrets: false,
+            password: Password::default(),
+            repeated: Password::default(),
+        }
+    }
+
+    /// Other programs cannot read an encrypted file.
+    pub fn is_encrypted(&self) -> bool {
+        self.has_secrets && self.with_secrets && self.format == Format::Askpad
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.is_encrypted() || new_password_problem(&self.password, &self.repeated).is_none()
+    }
 }
 
 /// What an import did.
@@ -99,6 +135,7 @@ impl Modal {
         match self {
             Self::Export { .. } => "Export",
             Self::Imported(_) => "Import finished",
+            Self::ImportPassword { .. } => "Encrypted file",
             Self::ImportCurl { .. } => "Paste a curl command",
             Self::NewCollection { .. } => "New collection",
             Self::RenameCollection { .. } => "Rename collection",
@@ -117,7 +154,7 @@ impl Modal {
                 "Create"
             }
             Self::Rename { .. } | Self::RenameCollection { .. } => "Rename",
-            Self::ImportCurl { .. } => "Import",
+            Self::ImportCurl { .. } | Self::ImportPassword { .. } => "Import",
             Self::Export { .. } => "Choose file…",
             Self::Imported(_) => "OK",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
@@ -136,6 +173,7 @@ impl Modal {
             | Self::SaveAs { name, .. } => Some(name),
             Self::Export { .. }
             | Self::Imported(_)
+            | Self::ImportPassword { .. }
             | Self::ImportCurl { .. }
             | Self::CloseChanged { .. }
             | Self::QuitLocked { .. }
@@ -147,7 +185,16 @@ impl Modal {
         let has_target = !matches!(self, Self::SaveAs { target: None, .. });
         let has_name = self.name_mut().is_none_or(|name| !name.trim().is_empty());
         let has_command = !matches!(self, Self::ImportCurl { text } if !curl::is_curl(text));
-        has_target && has_name && has_command
+        let has_password = match self {
+            Self::Export { options, .. } => options.is_complete(),
+            Self::ImportPassword {
+                password,
+                is_running,
+                ..
+            } => !*is_running && !password.as_str().is_empty(),
+            _ => true,
+        };
+        has_target && has_name && has_command && has_password
     }
 }
 
@@ -202,6 +249,24 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             }
             Modal::Export { name, options, .. } => export_options(ui, name, options),
             Modal::Imported(summary) => import_summary(ui, summary),
+            Modal::ImportPassword {
+                name,
+                password,
+                error,
+                is_running,
+                ..
+            } => {
+                ui.label(format!("\"{name}\" contains secrets and has a password."));
+                ui.add_enabled_ui(!*is_running, |ui| {
+                    submitted |= password::field(ui, password, "Password of the file", false);
+                });
+                if *is_running {
+                    ui.weak("Please wait");
+                }
+                if let Some(error) = error {
+                    ui.colored_label(theme::error(ui.visuals().dark_mode), error);
+                }
+            }
             Modal::SaveAs { target, .. } => target_field(ui, target, workspace),
             _ => {}
         }
@@ -253,13 +318,28 @@ fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
         return;
     }
     ui.add_space(4.0);
-    ui.checkbox(&mut options.with_secrets, "Include the values of secrets");
-    if options.with_secrets {
-        ui.colored_label(
-            theme::warning(ui.visuals().dark_mode),
-            "Everyone who gets the file can read them.",
-        );
+    if options.format == Format::Postman {
+        ui.weak("The values of secrets are left out.");
+        return;
     }
+    ui.checkbox(&mut options.with_secrets, "Include the values of secrets");
+    if !options.with_secrets {
+        return;
+    }
+    ui.label("The file is then encrypted, and askpad asks for its password during the import.");
+    ui.add_space(4.0);
+    password::field(ui, &mut options.password, "Password for the file", false);
+    password::field(ui, &mut options.repeated, "Repeat the password", false);
+    if !options.password.as_str().is_empty()
+        && let Some(problem) = new_password_problem(&options.password, &options.repeated)
+    {
+        ui.weak(problem);
+    }
+    ui.colored_label(
+        theme::warning(ui.visuals().dark_mode),
+        "Everyone who has the file and this password can read your secrets. \
+         Do not send them together. Without the password, nobody can open the file.",
+    );
 }
 
 pub fn count(count: usize, name: &str) -> String {

@@ -32,7 +32,7 @@ pub fn with_placeholders(
     (resolved.request, marks.take_placeholders())
 }
 
-/// Like [`resolve`], but gives the same result every time.
+/// Like [`resolve`], but gives the same result every time and has no secrets.
 pub fn preview(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Resolved {
     run(request, collection, &mut Resolver::preview(scopes))
 }

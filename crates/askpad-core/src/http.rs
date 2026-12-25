@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     error::Error as _,
-    fmt::Write as _,
+    fmt::{self, Write as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -55,7 +55,7 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     pub reason: String,
@@ -67,6 +67,15 @@ pub struct Response {
     /// Time until the headers arrived.
     pub first_byte: Duration,
     pub total: Duration,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("size", &self.body.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Response {
@@ -564,6 +573,10 @@ pub(crate) fn describe(error: &reqwest::Error) -> String {
     } else {
         "The request failed".to_owned()
     };
+    // The address can contain a key.
+    if let Some(url) = error.url() {
+        cause = cause.replace(url.as_str(), host);
+    }
     let _ = write!(text, ": {cause}");
     text
 }

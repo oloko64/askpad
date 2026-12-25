@@ -103,6 +103,7 @@ impl Preferences {
 pub enum Item {
     Folder,
     Password,
+    Deleted,
 }
 
 pub fn menu(ui: &mut Ui) -> Option<Item> {
@@ -124,7 +125,8 @@ pub fn menu(ui: &mut Ui) -> Option<Item> {
     let mut item = None;
     for (label, target) in [
         ("Collections folder…", Item::Folder),
-        ("Password for secrets…", Item::Password),
+        ("Protection of secrets…", Item::Password),
+        ("Deleted items…", Item::Deleted),
     ] {
         if ui.button(label).clicked() {
             item = Some(target);

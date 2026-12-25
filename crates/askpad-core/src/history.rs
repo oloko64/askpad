@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn keeps_requests_and_responses() {
         let dir = tempfile::tempdir().unwrap();
-        let local = LocalStore::new(dir.path()).unwrap();
+        let local = LocalStore::for_tests(dir.path());
         let history = History::new(&local, None);
         let mut request = Request {
             url: "{{base}}/x".into(),
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn old_entries_are_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let local = LocalStore::new(dir.path()).unwrap();
+        let local = LocalStore::for_tests(dir.path());
         let history = History::new(&local, None);
         for time in (0..).take(MAX_ENTRIES + 5) {
             history.add(&Request::default(), time, Err("")).unwrap();
