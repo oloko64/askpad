@@ -759,6 +759,24 @@ fn capture_editor(ui: &mut Ui, captures: &mut Vec<Capture>) {
 fn options_editor(ui: &mut Ui, request: &mut Request) {
     let options = &mut request.options;
     ui.checkbox(&mut options.follow_redirects, "Follow redirects");
+    if options.follow_redirects {
+        ui.indent("redirects", |ui| {
+            ui.checkbox(
+                &mut options.redirect_secrets,
+                "Send secrets to other servers",
+            )
+            .on_hover_text(
+                "Tokens, passwords, keys and cookies that you typed. Without this, a redirect to \
+                 another server does not get them. Cookies of the collection only go to their own server.",
+            );
+            if options.redirect_secrets {
+                ui.colored_label(
+                    theme::warning(ui.visuals().dark_mode),
+                    "Every server that a redirect leads to can read the secrets of this request.",
+                );
+            }
+        });
+    }
     ui.checkbox(&mut options.use_cookies, "Send and keep cookies")
         .on_hover_text("The cookies of the collection. A Cookie header replaces them.");
     ui.checkbox(&mut options.verify_certificates, "Check certificates");

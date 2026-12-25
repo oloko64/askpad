@@ -9,7 +9,7 @@ use super::files::is_private;
 use crate::{
     model::{Auth, Body, Collection, Environment, Folder, KeyValue, PartValue, Request, Variable},
     storage::{COLLECTION_FILE, ENVIRONMENTS, FOLDER_FILE, REQUESTS},
-    variables::references,
+    variables::{HIDDEN, references},
 };
 
 /// Values that can only be secrets.
@@ -53,6 +53,15 @@ static PATTERNS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
 /// Finds pairs also in JSON that is only valid once its variables are filled in.
 static JSON_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)""#).expect("the pattern is valid")
+});
+
+/// Private keys as a whole, and pairs that can be cut off at the end of the text.
+static HIDDEN_PARTS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    [
+        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+        r#""((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|\\?\z)"#,
+    ]
+    .map(|pattern| Regex::new(pattern).expect("the pattern is valid"))
 });
 
 /// Where the user can fix a finding.
@@ -329,6 +338,35 @@ impl Scan {
 /// Whether a text has the form of a key that some service gives out.
 pub(crate) fn has_known_key(text: &str) -> bool {
     PATTERNS.iter().any(|(_, pattern)| pattern.is_match(text))
+}
+
+/// Puts [`HIDDEN`] in the place of everything that looks like a secret.
+pub(crate) fn hide_keys(text: &str) -> String {
+    let [private_key, pair] = &*HIDDEN_PARTS;
+    let mut ranges: Vec<_> = PATTERNS
+        .iter()
+        .flat_map(|(_, pattern)| pattern.find_iter(text))
+        .chain(private_key.find_iter(text))
+        .map(|found| found.range())
+        .collect();
+    for found in pair.captures_iter(text) {
+        let value = found.get(2).filter(|value| !value.is_empty());
+        if let Some(value) = value.filter(|_| is_secret_name(&found[1])) {
+            ranges.push(value.range());
+        }
+    }
+    ranges.sort_by_key(|range| range.start);
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for range in ranges {
+        if range.start >= copied {
+            out.push_str(&text[copied..range.start]);
+            out.push_str(HIDDEN);
+        }
+        copied = copied.max(range.end);
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// Whether a header of a response is hidden until the user wants to see it.

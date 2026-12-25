@@ -17,6 +17,7 @@ mod preferences;
 mod quick_open;
 mod request_panel;
 mod response_panel;
+mod sent_panel;
 mod settings;
 mod sidebar;
 mod socket_panel;

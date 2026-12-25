@@ -13,13 +13,15 @@ use askpad_core::{
     variables::Source,
 };
 use eframe::egui::{
-    self, Align, Key, Label, Layout, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui,
+    self, Align, Color32, Key, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit,
+    TextStyle, Ui,
 };
 
 use crate::{
     fields::{self, DOTS, reveal_button},
     json_filter::{self, FilterBar, TargetCache},
     picture_view::PictureView,
+    sent_panel::{self, SentView},
     socket_panel, stream_panel,
     tab::{ResponseState, Tab},
     theme,
@@ -30,6 +32,8 @@ use crate::{
 enum Section {
     Body,
     Headers,
+    /// The request that was sent.
+    Request,
 }
 
 /// A response with the state of its views.
@@ -169,11 +173,40 @@ pub fn failure(ui: &mut Ui, error: &str) {
     });
 }
 
+/// Shows the request in the place of the response while there is none. Returns whether it
+/// did.
+fn without_response(ui: &mut Ui, state: &ResponseState, view: &mut SentView) -> bool {
+    let (name, has_failed) = match state {
+        ResponseState::Empty => ("Canceled", true),
+        ResponseState::Loading { .. } => ("Waiting", false),
+        ResponseState::Failed(_) => ("Error", true),
+        _ => return false,
+    };
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut view.is_open, false, name);
+        ui.selectable_value(&mut view.is_open, true, "Request");
+    });
+    if view.is_open {
+        sent_panel::ui(ui, view, has_failed);
+    }
+    view.is_open
+}
+
 pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
+    let mut sent = tab.sent_view.as_deref_mut();
+    if let Some(view) = &mut sent
+        && without_response(ui, &tab.response, view)
+    {
+        return None;
+    }
     match &mut tab.response {
         ResponseState::Empty => {
             message(ui, |ui| {
-                ui.weak("Send the request to see the response");
+                ui.weak(if sent.is_some() {
+                    "The request was canceled"
+                } else {
+                    "Send the request to see the response"
+                });
             });
             None
         }
@@ -222,8 +255,8 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             socket_panel::ui(ui, view);
             None
         }
-        ResponseState::Stream(view) => stream_panel::ui(ui, view),
-        ResponseState::Done(shown) => done(ui, shown, tab.download.is_some()),
+        ResponseState::Stream(view) => stream_panel::ui(ui, view, sent),
+        ResponseState::Done(shown) => done(ui, shown, sent, tab.download.is_some()),
     }
 }
 
@@ -260,7 +293,12 @@ pub fn captures(ui: &mut Ui, captured: &[(String, Result<Source, String>)]) {
     });
 }
 
-fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
+fn done(
+    ui: &mut Ui,
+    shown: &mut Shown,
+    sent: Option<&mut SentView>,
+    downloading: bool,
+) -> Option<Action> {
     let mut action = None;
     let can_filter = shown.can_filter() && !shown.raw;
     let response = &shown.response;
@@ -316,6 +354,10 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
         ui.selectable_value(&mut shown.section, Section::Body, "Body");
         let headers = format!("Headers {}", response.headers.len());
         ui.selectable_value(&mut shown.section, Section::Headers, headers);
+        if sent.is_some() {
+            ui.selectable_value(&mut shown.section, Section::Request, "Request")
+                .on_hover_text("What was sent");
+        }
         let formatted = response
             .body
             .text
@@ -365,6 +407,11 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
     let mut close_filter = false;
     match shown.section {
         Section::Headers => headers(ui, response),
+        Section::Request => {
+            if let Some(view) = sent {
+                sent_panel::ui(ui, view, false);
+            }
+        }
         Section::Body => {
             if response.body.truncated {
                 ui.horizontal(|ui| {
@@ -522,35 +569,54 @@ pub fn headers(ui: &mut Ui, response: &Response) {
                 }
             }
             ui.add_space(4.0);
-            egui::Grid::new("response-headers")
-                .num_columns(2)
-                .striped(true)
-                .spacing([16.0, 6.0])
-                .show(ui, |ui| {
-                    for (name, value) in &response.headers {
-                        let copy = |ui: &mut Ui, text: &str, strong: bool| {
-                            let mut rich = RichText::new(text).text_style(TextStyle::Monospace);
-                            if strong {
-                                rich = rich.color(theme::info(ui.visuals().dark_mode));
-                            }
-                            ui.add(Label::new(rich).wrap().sense(Sense::click()))
-                        };
-                        copy(ui, name, true);
-                        ui.horizontal(|ui| {
-                            let is_secret = is_secret_header(name, value);
-                            let is_shown = !is_secret || reveal_button(ui, name, value);
-                            let text = if is_shown { value } else { DOTS };
-                            if copy(ui, text, false)
-                                .on_hover_text("Click to copy")
-                                .clicked()
-                            {
-                                ui.copy_text(value.clone());
-                            }
-                        });
-                        ui.end_row();
-                    }
+            let font = TextStyle::Monospace.resolve(ui.style());
+            let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+            let headers = response.headers.iter();
+            let longest = headers.map(|(name, _)| name.chars().count()).max();
+            let names_width = (longest.unwrap_or(0) as f32 * char_width).ceil() + 1.0;
+            let names_width = names_width.min(ui.available_width() * 0.55);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // Not a grid: it wraps the names at its smallest width, and puts values with
+            // many lines over the next row.
+            for (index, (name, value)) in response.headers.iter().enumerate() {
+                let stripe = if index % 2 == 1 {
+                    ui.visuals().faint_bg_color
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let row = egui::Frame::new().fill(stripe);
+                row.inner_margin(Margin::symmetric(2, 7)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    header_row(ui, name, value, names_width);
                 });
+            }
         });
+}
+
+fn header_row(ui: &mut Ui, name: &str, value: &str, name_width: f32) {
+    let copy = |ui: &mut Ui, text: &str, strong: bool| {
+        let mut rich = RichText::new(text).text_style(TextStyle::Monospace);
+        if strong {
+            rich = rich.color(theme::info(ui.visuals().dark_mode));
+        }
+        ui.add(Label::new(rich).wrap().sense(Sense::click()))
+    };
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(name_width);
+            copy(ui, name, true);
+        });
+        ui.add_space(8.0);
+        let is_secret = is_secret_header(name, value);
+        let is_shown = !is_secret || reveal_button(ui, name, value);
+        let text = if is_shown { value } else { DOTS };
+        if copy(ui, text, false)
+            .on_hover_text("Click to copy")
+            .clicked()
+        {
+            ui.copy_text(value.to_owned());
+        }
+    });
 }
 
 pub fn duration(duration: Duration) -> String {

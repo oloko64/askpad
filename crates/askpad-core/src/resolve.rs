@@ -6,7 +6,8 @@ use crate::{
     json,
     log::Content,
     model::{Auth, Body, Collection, Grant, KeyValue, Message, OAuth2, Part, PartValue, Request},
-    variables::{Problem, Resolver, Scopes},
+    typed::{hide_in_collection, hide_in_request, used_names},
+    variables::{Problem, Resolver, Scopes, Source, UsedSecret},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +19,59 @@ pub struct Resolved {
 
 pub fn resolve(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Resolved {
     run(request, collection, &mut Resolver::new(scopes))
+}
+
+/// A request that is sent, and what is needed to show it later.
+pub struct Traced {
+    pub resolved: Resolved,
+    /// The same request with [`HIDDEN`](crate::variables::HIDDEN) in the place of secrets,
+    /// also of those that were typed into a field.
+    pub hidden: Request,
+    pub secrets: Vec<UsedSecret>,
+}
+
+/// Like [`resolve`], for a request that is shown after it was sent.
+pub fn trace(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Traced {
+    let mut values = Resolver::traced(scopes);
+    let resolved = run(request, collection, &mut values);
+    let trace = values.take_trace();
+
+    let mut names: std::collections::BTreeSet<_> = scopes.names().into_iter().collect();
+    let mut scopes = scopes.clone();
+    let mut collection = collection.cloned();
+    if let Some(collection) = &mut collection {
+        let mut others = names.clone();
+        others.extend(used_names(&(&request.headers, &request.auth)));
+        let mut typed = Vec::new();
+        hide_in_collection(
+            &mut typed,
+            &mut collection.headers,
+            &mut collection.auth,
+            &others,
+        );
+        names.extend(used_names(&(&collection.headers, &collection.auth)));
+        scopes.add(Source::Collection, &typed);
+    }
+    // The variables are in the scopes already. Only the typed secrets are added here.
+    let mut copy = Request {
+        variables: Vec::new(),
+        ..request.clone()
+    };
+    // A text can be large, and typed secrets are not looked for in it here.
+    let has_rows = matches!(copy.body, Body::Form { .. } | Body::Multipart { .. });
+    let text = (!has_rows).then(|| std::mem::replace(&mut copy.body, Body::None));
+    hide_in_request(&mut copy, &names);
+    if let Some(text) = text {
+        copy.body = text;
+    }
+    scopes.add(Source::Request, &copy.variables);
+    let mut hidden = Resolver::repeat_hidden(&scopes, &trace);
+    let hidden = run(&copy, collection.as_ref(), &mut hidden).request;
+    Traced {
+        resolved,
+        hidden,
+        secrets: trace.secrets,
+    }
 }
 
 /// Fills in the settings of the collection, but only marks the variables. Returns

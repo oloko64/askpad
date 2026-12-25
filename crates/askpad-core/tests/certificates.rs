@@ -330,8 +330,9 @@ fn engine() -> Engine {
 fn wait(engine: &mut Engine) -> Event {
     let start = Instant::now();
     loop {
-        if let Some(event) = engine.poll() {
-            return event;
+        match engine.poll() {
+            None | Some(Event::Sending { .. } | Event::Answered { .. }) => {}
+            Some(event) => return event,
         }
         assert!(start.elapsed() < Duration::from_secs(20), "no event");
         std::thread::sleep(Duration::from_millis(5));
@@ -591,7 +592,7 @@ fn redirects_show_each_host_only_its_own_certificate() {
 
 /// What the HTTP library does without certificates must also happen with them.
 #[test]
-fn redirects_change_the_request_like_without_certificates() {
+fn redirects_change_the_request_like_browsers_do() {
     let authority = Authority::new();
     let identity = Folder::new().identity(&authority.client("Anna"));
     let last = Server::new(&authority, Asks::Optional, ok);
@@ -635,6 +636,25 @@ fn redirects_change_the_request_like_without_certificates() {
                 };
                 let without = run(&[]);
                 assert_eq!(without.len(), 2);
+                let (head, body) = &without[1];
+                let case = format!("{method} {status} {place}");
+                let becomes_get = match status {
+                    301 | 302 => method == "POST",
+                    303 => method != "HEAD",
+                    _ => false,
+                };
+                let expected = if becomes_get { "GET" } else { method };
+                let expected = expected.to_lowercase();
+                assert!(head[0].starts_with(&format!("{expected} ")), "{case}");
+                let has = |name: &str| {
+                    head.iter()
+                        .any(|line| line.starts_with(&format!("{name}:")))
+                };
+                let keeps_body = !becomes_get && !matches!(method, "GET" | "HEAD");
+                assert_eq!(!body.is_empty(), keeps_body, "{case}");
+                assert_eq!(has("content-type"), keeps_body, "{case}");
+                assert_eq!(has("authorization"), place == "near", "{case}");
+                assert!(has("x-own"), "{case}");
                 let with = run(&[row("127.0.0.1", &identity)]);
                 assert_eq!(with, without, "{method} {status} {place}");
             }

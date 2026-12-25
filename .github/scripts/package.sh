@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Packs target/release/askpad into dist/ and checks the result.
 # Usage: package.sh v1.2.3 linux|windows|macos
+# For Linux, APPIMAGE_TOOLS is the folder that appimage-tools.sh filled.
 set -euo pipefail
 
 tag=$1
@@ -13,7 +14,7 @@ checksum() {
 
 check_version() {
   local actual
-  actual=$("$1" --version | tr -d '\r')
+  actual=$("$@" --version | tr -d '\r')
   if [[ "$actual" != "askpad $version" ]]; then
     echo "Expected version $version, got: $actual" >&2
     exit 1
@@ -36,6 +37,19 @@ linux)
   tar --create --gzip --owner=0 --group=0 --directory dist --file "dist/$file" "$name"
   tar --extract --gzip --file "dist/$file" --directory "$check"
   check_version "$check/$name/askpad"
+
+  app="$check/askpad.AppDir"
+  mkdir -p "$app/usr/bin"
+  install -m 755 target/release/askpad "$app/usr/bin/askpad"
+  install -m 644 assets/askpad.desktop "$app/askpad.desktop"
+  install -m 644 assets/icon.png "$app/askpad.png"
+  ln -s askpad.png "$app/.DirIcon"
+  # A wrapper script that sets library paths would also change Git and the browser.
+  ln -s usr/bin/askpad "$app/AppRun"
+  # Containers have no FUSE, so the AppImages unpack themselves to run.
+  ARCH=x86_64 "$APPIMAGE_TOOLS/appimagetool" --appimage-extract-and-run \
+    --runtime-file "$APPIMAGE_TOOLS/runtime" "$app" "dist/$name.AppImage"
+  check_version "dist/$name.AppImage" --appimage-extract-and-run
   ;;
 windows)
   name="askpad-$tag-windows-x86_64"
@@ -75,5 +89,7 @@ esac
 
 rm -rf "dist/$name"
 cd dist
-checksum "$file" >"$file.sha256"
-checksum --check "$file.sha256"
+for file in *; do
+  checksum "$file" >"$file.sha256"
+  checksum --check "$file.sha256"
+done
