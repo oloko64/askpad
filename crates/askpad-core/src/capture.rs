@@ -23,6 +23,9 @@ pub fn run(captures: &[Capture], response: &Response) -> Vec<(String, Result<Str
                     .header(name.trim())
                     .map(str::to_owned)
                     .ok_or_else(|| format!("The response has no header {name}")),
+                CaptureSource::Body(_) if response.is_event_stream() => {
+                    Err("The response is a stream of events. Only its headers can be used".into())
+                }
                 CaptureSource::Body(path) => json
                     .get_or_insert_with(|| {
                         serde_json::from_slice(&response.body.bytes)

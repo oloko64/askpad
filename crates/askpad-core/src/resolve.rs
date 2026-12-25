@@ -4,8 +4,8 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 
 use crate::{
     json,
+    log::Content,
     model::{Auth, Body, Collection, KeyValue, Message, Part, PartValue, Request},
-    socket::Content,
     variables::{Problem, Resolver, Scopes},
 };
 

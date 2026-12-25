@@ -13,12 +13,12 @@ use askpad_core::{
     certificates::{self, Candidates},
     codegen::Language,
     history::History,
-    http::{self, Engine},
+    http::{self, Engine, SendId},
     import::curl,
     local::{LocalStore, PREFERENCES_FILE, default_collections_dir},
+    log::State,
     model::{Body, Collection, PartValue, Request},
     resolve::resolve_message,
-    socket::State,
     state,
     storage::{Error, Store},
     trash::Trash,
@@ -48,6 +48,7 @@ use crate::{
     response_panel::Shown,
     settings::{self, Settings},
     sidebar,
+    stream_panel::StreamView,
     sync_panel::SyncPanel,
     tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
@@ -445,10 +446,13 @@ impl App {
     }
 
     fn choose_target(&mut self, ui: &Ui, purpose: Purpose) {
-        if let ResponseState::Done(shown) = &self.tab().response {
-            let name = shown.response.suggested_file_name();
-            self.dialogs.save_file(ui.ctx(), purpose, &name);
-        }
+        let response = match &self.tab().response {
+            ResponseState::Done(shown) => &shown.response,
+            ResponseState::Stream(view) => &view.stream.response,
+            _ => return,
+        };
+        let name = response.suggested_file_name();
+        self.dialogs.save_file(ui.ctx(), purpose, &name);
     }
 
     fn request_action(&mut self, ui: &Ui, action: Option<request_panel::Action>) {
@@ -1311,14 +1315,28 @@ impl App {
         }
     }
 
+    /// The tab that waits for the answer to this send.
+    fn waiting_tab(&self, id: SendId) -> Option<usize> {
+        self.tabs.iter().position(|tab| {
+            matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id)
+        })
+    }
+
     fn receive_responses(&mut self) {
         self.record_connections();
         while let Some(event) = self.engine.poll() {
             self.save_cookies();
             match event {
+                http::Event::Streaming { id, stream } => {
+                    if let Some(index) = self.waiting_tab(id) {
+                        self.record(index, Ok(&stream.response));
+                        let captured = self.capture(index, &stream.response);
+                        let view = StreamView::new(*stream, captured);
+                        self.tabs[index].response = ResponseState::Stream(Box::new(view));
+                    }
+                }
                 http::Event::Finished { id, result } => {
-                    let is_waiting = |tab: &Tab| matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id);
-                    if let Some(index) = self.tabs.iter().position(is_waiting) {
+                    if let Some(index) = self.waiting_tab(id) {
                         self.record(index, result.as_deref().map_err(String::as_str));
                         self.tabs[index].response = match result {
                             Ok(response) => {
@@ -1454,10 +1472,14 @@ impl App {
     }
 
     fn save_body(&mut self, index: usize, path: &Path) {
-        let ResponseState::Done(shown) = &self.tabs[index].response else {
-            return;
+        let result = match &self.tabs[index].response {
+            ResponseState::Done(shown) => {
+                std::fs::write(path, shown.response.body.bytes.as_slice())
+            }
+            ResponseState::Stream(view) => std::fs::write(path, view.stream.text()),
+            _ => return,
         };
-        match std::fs::write(path, shown.response.body.bytes.as_slice()) {
+        match result {
             Ok(()) => self.toasts.info(format!("Saved to {}", path.display())),
             Err(error) => self
                 .toasts

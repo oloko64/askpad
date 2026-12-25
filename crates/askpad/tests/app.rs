@@ -1159,6 +1159,43 @@ fn sent_requests_are_in_the_history() {
     harness.get_by_label("Requests that you send appear here");
 }
 
+#[test]
+fn events_are_shown_while_they_arrive_and_stay_after_cancel() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("http://{}/events", listener.local_addr().unwrap());
+    runtime.spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 4096]).await.unwrap();
+        let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                      event: price\nid: 9\ndata: {\"a\":1}\n\ndata: second\n\n";
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Prices");
+    request(&mut harness).url = url;
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Received price: {\"a\":1}");
+    harness.get_by_label("Received: second");
+    harness.get_by_label("Receiving");
+    fill(&mut harness, "Filter messages", "PRICE");
+    assert!(harness.query_by_label("Received: second").is_none());
+    click(&mut harness, "Received price: {\"a\":1}");
+    harness.get_by_label("ID 9");
+    click(&mut harness, "Headers 1");
+    harness.get_by_label("text/event-stream");
+    click(&mut harness, "Events");
+
+    click(&mut harness, "Cancel");
+    wait_for(&mut harness, "Closed");
+    harness.get_by_label("Received price: {\"a\":1}");
+    harness.get_by_label("Send");
+}
+
 /// Sends every message back.
 fn echo_server() -> (tokio::runtime::Runtime, String) {
     let runtime = tokio::runtime::Runtime::new().unwrap();

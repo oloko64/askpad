@@ -11,9 +11,9 @@ use askpad_core::{
     certificates::{Candidates, Certificate, Files, Identity, read},
     cookies::Jar,
     http::{Engine, Event, Response},
+    log::State,
     model::{Auth, Body, KeyValue, Request},
     prepare::{PreparedRequest, prepare},
-    socket::State,
     variables::Scopes,
 };
 use futures_util::StreamExt;
@@ -346,7 +346,7 @@ fn send_with(
     engine.send(request, jar);
     match wait(engine) {
         Event::Finished { result, .. } => result.map(|response| *response),
-        Event::Downloaded { .. } => panic!("unexpected event"),
+        event => panic!("unexpected event {event:?}"),
     }
 }
 

@@ -17,7 +17,7 @@ use eframe::egui::{
 use crate::{
     fields::{self, DOTS, reveal_button},
     picture_view::PictureView,
-    socket_panel,
+    socket_panel, stream_panel,
     tab::{ResponseState, Tab},
     theme,
     viewer::Viewer,
@@ -171,6 +171,7 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             socket_panel::ui(ui, view);
             None
         }
+        ResponseState::Stream(view) => stream_panel::ui(ui, view),
         ResponseState::Done(shown) => done(ui, shown, tab.download.is_some()),
     }
 }
@@ -182,16 +183,38 @@ pub fn message(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     });
 }
 
+pub fn status(ui: &mut Ui, response: &Response) {
+    let text = format!("{} {}", response.status, response.reason);
+    let color = theme::status_color(response.status, ui.visuals().dark_mode);
+    ui.label(RichText::new(text.trim_end()).strong().color(color));
+}
+
+/// Shows what happened to the variables that are taken from a response.
+pub fn captures(ui: &mut Ui, captured: &[(String, Result<Source, String>)]) {
+    if captured.is_empty() {
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    ui.horizontal_wrapped(|ui| {
+        for (name, result) in captured {
+            match result {
+                Ok(source) => ui
+                    .label(RichText::new(format!("✔ {name}")).color(theme::success(dark)))
+                    .on_hover_text(format!("Saved in: {source}")),
+                Err(problem) => {
+                    ui.colored_label(theme::warning(dark), format!("⚠ {name}: {problem}"))
+                }
+            };
+        }
+    });
+}
+
 fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
     let mut action = None;
     let response = &shown.response;
     let dark = ui.visuals().dark_mode;
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("{} {}", response.status, response.reason).trim_end())
-                .strong()
-                .color(theme::status_color(response.status, dark)),
-        );
+        status(ui, response);
         if shown.graphql_errors > 0 {
             let count = shown.graphql_errors;
             let end = if count == 1 { "" } else { "s" };
@@ -245,20 +268,7 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
         }
     });
 
-    if !shown.captured.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for (name, result) in &shown.captured {
-                match result {
-                    Ok(source) => ui
-                        .label(RichText::new(format!("✔ {name}")).color(theme::success(dark)))
-                        .on_hover_text(format!("Saved in: {source}")),
-                    Err(problem) => {
-                        ui.colored_label(theme::warning(dark), format!("⚠ {name}: {problem}"))
-                    }
-                };
-            }
-        });
-    }
+    captures(ui, &shown.captured);
     let mut close_search = false;
     match shown.section {
         Section::Headers => headers(ui, response),
@@ -364,7 +374,7 @@ fn search_bar(ui: &mut Ui, text: &mut String, viewer: &mut Viewer, focus: bool) 
     is_open
 }
 
-fn headers(ui: &mut Ui, response: &Response) {
+pub fn headers(ui: &mut Ui, response: &Response) {
     ScrollArea::vertical()
         .id_salt("response-headers")
         .auto_shrink(false)

@@ -205,7 +205,7 @@ This is too large for one change. Each milestone ends with an app that works and
 
 - Scripts, assertions and a collection runner. Response-to-variable covers the common login case.
 - OAuth 2 flows, client certificates, AWS signatures, and a custom proxy setting. The system proxy works.
-- gRPC, server-sent events, GraphQL schema browsing and completion, and GraphQL subscriptions.
+- gRPC, GraphQL schema browsing and completion, and GraphQL subscriptions.
 - Accounts, cloud sync and team features. Git covers sharing, only with a click.
 - OpenAPI import. It is the best candidate for after v1.
 - Package formats such as AppImage, `.deb` and Flatpak, publishing to crates.io, and Linux on ARM.

@@ -1,5 +1,5 @@
 use std::{
-    io::Write,
+    io::{Read, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -7,8 +7,10 @@ use std::{
 use askpad_core::{
     cookies::Jar,
     http::{Engine, Event, MAX_BODY_BYTES, Response, SendId},
-    model::{Body, KeyValue, Options, Part, PartValue, Request},
+    log::{Content, Kind, State},
+    model::{Body, Capture, CaptureSource, KeyValue, Options, Part, PartValue, Request},
     prepare::prepare,
+    stream::Stream,
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -72,7 +74,7 @@ fn send(request: &Request) -> Result<Response, String> {
     engine.send(prepare(request)?, None);
     match wait(&mut engine) {
         Event::Finished { result, .. } => result.map(|response| *response),
-        Event::Downloaded { .. } => panic!("unexpected event"),
+        event => panic!("unexpected event {event:?}"),
     }
 }
 
@@ -298,7 +300,7 @@ fn a_canceled_send_never_reports() {
     let current = engine.send(prepare(&server.request("/fast")).unwrap(), None);
     match wait(&mut engine) {
         Event::Finished { id, .. } => assert_eq!(id, current),
-        Event::Downloaded { .. } => panic!("unexpected event"),
+        event => panic!("unexpected event {event:?}"),
     }
     std::thread::sleep(Duration::from_millis(400));
     assert!(engine.poll().is_none());
@@ -322,7 +324,7 @@ fn large_bodies_are_cut_and_can_be_downloaded() {
     engine.download(prepare(&server.request("/")).unwrap(), None, target.clone());
     match wait(&mut engine) {
         Event::Downloaded { result, .. } => assert_eq!(result, Ok(size as u64)),
-        Event::Finished { .. } => panic!("unexpected event"),
+        event => panic!("unexpected event {event:?}"),
     }
     assert_eq!(std::fs::metadata(target).unwrap().len(), size as u64);
 }
@@ -340,6 +342,178 @@ fn binary_bodies_have_no_text() {
     let response = send(&server.request("/")).unwrap();
     assert!(response.body.text.is_none());
     assert_eq!(response.body.bytes.len(), 5);
+}
+
+/// Answers one request with this head, and sends every part that the test asks for.
+struct Parts {
+    url: String,
+    sender: std::sync::mpsc::Sender<Vec<u8>>,
+    /// Returns when the client closed the connection.
+    closed: std::sync::mpsc::Receiver<()>,
+}
+
+fn parts(headers: &'static str) -> Parts {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (report, closed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        let mut buffer = [0; 4096];
+        let _ = connection.read(&mut buffer).unwrap();
+        write!(
+            connection,
+            "HTTP/1.1 200 OK\r\n{headers}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reader = connection.try_clone().unwrap();
+        std::thread::spawn(move || {
+            while matches!(reader.read(&mut buffer), Ok(count) if count > 0) {}
+            let _ = report.send(());
+        });
+        for part in receiver {
+            if connection.write_all(&part).is_err() {
+                return;
+            }
+        }
+        let _ = connection.shutdown(std::net::Shutdown::Write);
+    });
+    Parts {
+        url,
+        sender,
+        closed,
+    }
+}
+
+impl Parts {
+    fn send(&self, part: impl Into<Vec<u8>>) {
+        self.sender.send(part.into()).unwrap();
+    }
+
+    fn open(&self, engine: &mut Engine) -> Stream {
+        let request = Request {
+            url: self.url.clone(),
+            options: Options {
+                timeout_seconds: 1,
+                ..Options::default()
+            },
+            ..Request::default()
+        };
+        engine.send(prepare(&request).unwrap(), None);
+        match wait(engine) {
+            Event::Streaming { stream, .. } => *stream,
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
+}
+
+const EVENTS: &str = "Content-Type: Text/Event-Stream; charset=utf-8";
+
+fn entries(stream: &Stream) -> Vec<(Kind, String)> {
+    let log = stream.log();
+    let entries = log.entries.iter().map(|entry| match &entry.content {
+        Content::Text(text) => (entry.kind, text.to_string()),
+        Content::Binary(_) => panic!("binary"),
+    });
+    entries.collect()
+}
+
+fn wait_for_entries(stream: &Stream, count: usize) -> Vec<(Kind, String)> {
+    let start = Instant::now();
+    while stream.log().entries.len() < count {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            entries(stream)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    entries(stream)
+}
+
+#[test]
+fn events_are_there_before_the_response_ends() {
+    let server = parts(EVENTS);
+    let mut engine = engine();
+    let stream = server.open(&mut engine);
+    assert_eq!(stream.response.status, 200);
+    assert!(stream.log().is_running());
+    server.send("event: tick\nid: 1\ndata: {\"a\":\n");
+    server.send("data: 1}\n\n");
+    let expected = (Kind::Received, "{\"a\":\n1}".to_owned());
+    assert_eq!(wait_for_entries(&stream, 1), [expected]);
+
+    // The timeout only counts until the headers are there.
+    std::thread::sleep(Duration::from_millis(1300));
+    server.send("data: late\n\ndata: unfinished");
+    assert_eq!(wait_for_entries(&stream, 2)[1].1, "late");
+    assert_eq!(
+        stream.text(),
+        "event: tick\nid: 1\ndata: {\"a\":\ndata: 1}\n\ndata: late\n\n"
+    );
+    drop(server.sender);
+    let entries = wait_for_entries(&stream, 4);
+    let note = |text: &str| (Kind::Note, text.to_owned());
+    assert_eq!(
+        entries[2],
+        note("The last event was not finished: unfinished")
+    );
+    assert_eq!(entries[3], note("Closed by the server"));
+    let start = Instant::now();
+    while !matches!(stream.log().state, State::Closed) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn compressed_events_are_not_late() {
+    let server = parts("Content-Type: text/event-stream\r\nContent-Encoding: gzip");
+    let mut engine = engine();
+    let stream = server.open(&mut engine);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    for (index, text) in ["one", "two"].into_iter().enumerate() {
+        write!(encoder, "data: {text}\n\n").unwrap();
+        encoder.flush().unwrap();
+        server.send(std::mem::take(encoder.get_mut()));
+        assert_eq!(wait_for_entries(&stream, index + 1)[index].1, text);
+    }
+}
+
+#[test]
+fn a_stopped_stream_keeps_its_events_and_closes_the_connection() {
+    let server = parts(EVENTS);
+    let mut engine = engine();
+    let mut stream = server.open(&mut engine);
+    server.send("data: kept\n\n");
+    wait_for_entries(&stream, 1);
+    stream.stop();
+    server.closed.recv_timeout(Duration::from_secs(10)).unwrap();
+    let entries = wait_for_entries(&stream, 2);
+    assert_eq!(entries[0].1, "kept");
+    assert_eq!(entries[1], (Kind::Note, "Stopped".into()));
+
+    let server = parts(EVENTS);
+    drop(server.open(&mut engine));
+    server.closed.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn only_the_headers_of_a_stream_can_be_captured() {
+    let server = parts("X-Id: 7\r\nContent-Type: text/event-stream");
+    let stream = server.open(&mut engine());
+    let rule = |source| Capture {
+        variable: "a".into(),
+        source,
+        enabled: true,
+    };
+    let rules = [
+        rule(CaptureSource::Header("x-id".into())),
+        rule(CaptureSource::Body("a".into())),
+    ];
+    let results = askpad_core::capture::run(&rules, &stream.response);
+    assert_eq!(results[0].1, Ok("7".into()));
+    let error = results[1].1.as_ref().unwrap_err();
+    assert!(error.contains("stream of events"), "{error}");
 }
 
 fn png() -> Vec<u8> {

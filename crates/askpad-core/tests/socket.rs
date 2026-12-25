@@ -9,9 +9,10 @@ use std::{
 use askpad_core::{
     cookies::Jar,
     http::Engine,
+    log::{Content, Kind, MAX_ENTRIES, State},
     model::{Auth, Body, KeyValue, Request},
     prepare::prepare,
-    socket::{Content, Kind, MAX_ENTRIES, Socket, State},
+    socket::Socket,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -80,7 +81,7 @@ fn connect(engine: &mut Engine, request: &Request) -> Socket {
     engine.connect(prepare(request).unwrap(), None)
 }
 
-fn wait(socket: &Socket, what: &str, is_done: impl Fn(&askpad_core::socket::Log) -> bool) {
+fn wait(socket: &Socket, what: &str, is_done: impl Fn(&askpad_core::log::Log) -> bool) {
     let start = Instant::now();
     while !is_done(&socket.log()) {
         assert!(start.elapsed() < Duration::from_secs(15), "waiting: {what}");

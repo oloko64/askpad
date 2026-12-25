@@ -10,6 +10,8 @@
 | Sending, downloads, canceling | [http.rs](../../crates/askpad-core/src/http.rs) (`Engine`), [prepare.rs](../../crates/askpad-core/src/prepare.rs) |
 | Values taken from responses | [capture.rs](../../crates/askpad-core/src/capture.rs), `App::capture` in [app.rs](../../crates/askpad/src/app.rs) |
 | WebSocket | [socket.rs](../../crates/askpad-core/src/socket.rs), [socket_panel.rs](../../crates/askpad/src/socket_panel.rs) |
+| Server-sent events | [stream.rs](../../crates/askpad-core/src/stream.rs), the parser in [sse.rs](../../crates/askpad-core/src/sse.rs), [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) |
+| The log of a connection, and its limits | [log.rs](../../crates/askpad-core/src/log.rs), [message_list.rs](../../crates/askpad/src/message_list.rs) |
 | Decompressing and decoding a response | [decode.rs](../../crates/askpad-core/src/decode.rs), [json.rs](../../crates/askpad-core/src/json.rs), [document.rs](../../crates/askpad-core/src/document.rs) |
 | Images in a response | [picture.rs](../../crates/askpad-core/src/picture.rs) |
 | Cookies, history | [cookies.rs](../../crates/askpad-core/src/cookies.rs), [history.rs](../../crates/askpad-core/src/history.rs), [cookie_window.rs](../../crates/askpad/src/cookie_window.rs), [history_window.rs](../../crates/askpad/src/history_window.rs) |
@@ -23,6 +25,8 @@
 **Hidden values.** `Resolver::preview` puts `HIDDEN` in the place of secrets, and `with_dots` makes that readable. Use it for everything that is only shown. Lists use `reveal_button` and `DOTS` from [fields.rs](../../crates/askpad/src/fields.rs), and `is_secret_header` decides which headers of a response are hidden.
 
 **Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file. `capture::find` copies numbers, lists and objects from the text of the response, because `serde_json::Value` rounds large and exact numbers.
+
+**Server-sent events.** If the response has the type `text/event-stream`, `Engine` reports `Event::Streaming` instead of `Event::Finished`, as soon as the headers are there. From then on, the `Stream` in it owns the connection: `stop` or dropping it ends the task, and `Engine::cancel` no longer does. The timeout (`Limit`) counts until then, and for other responses until the end of the body. `StreamDecoder` decompresses each part as it arrives. askpad never connects again by itself.
 
 **Images.** `picture::read` finds the format from the first bytes, because servers often send the wrong type. If it finds an image, the body has no text. The bytes can come from a hostile server, so the limits are set before anything is decoded. Pictures are kept with at most 4,096 pixels on a side, and `ResponseBody::bytes` stays as it was received.
 

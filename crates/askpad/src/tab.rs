@@ -14,17 +14,21 @@ use askpad_core::{
     cookies::Jar,
     http::{Engine, SendId},
     json,
+    log::State,
     model::{Auth, Body, Collection, KeyValue, Request},
     prepare::{PreparedRequest, prepare},
     resolve::{preview, resolve},
-    socket::{Socket, State},
+    socket::Socket,
     url::split_query,
     variables::{HIDDEN, Problem, Scopes, references, with_dots},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{request_panel::Section, response_panel::Shown, socket_panel::SocketView};
+use crate::{
+    request_panel::Section, response_panel::Shown, socket_panel::SocketView,
+    stream_panel::StreamView,
+};
 
 pub enum ResponseState {
     Empty,
@@ -37,6 +41,7 @@ pub enum ResponseState {
     Blocked(Vec<Problem>),
     Done(Box<Shown>),
     Socket(Box<SocketView>),
+    Stream(Box<StreamView>),
 }
 
 /// What surrounds a request: its collection and the variables it can use.
@@ -295,12 +300,14 @@ impl Tab {
     }
 
     pub fn cancel(&mut self, engine: &mut Engine) {
-        if let ResponseState::Loading { id, .. } = self.response {
-            engine.cancel(id);
-            self.response = ResponseState::Empty;
-        }
-        if let ResponseState::Socket(view) = &self.response {
-            view.socket.close(1000, "");
+        match &mut self.response {
+            ResponseState::Loading { id, .. } => {
+                engine.cancel(*id);
+                self.response = ResponseState::Empty;
+            }
+            ResponseState::Socket(view) => view.socket.close(1000, ""),
+            ResponseState::Stream(view) => view.stream.stop(),
+            _ => {}
         }
     }
 
@@ -309,6 +316,7 @@ impl Tab {
         match &self.response {
             ResponseState::Loading { .. } => true,
             ResponseState::Socket(view) => view.socket.log().is_running(),
+            ResponseState::Stream(view) => view.stream.log().is_running(),
             _ => false,
         }
     }

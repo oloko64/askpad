@@ -37,11 +37,13 @@ use crate::{
     picture::{self, Picture},
     prepare::{PreparedBody, PreparedPartValue, PreparedRequest},
     socket::Socket,
+    stream::Stream,
 };
 
 /// Larger bodies are cut here and can be downloaded to a file instead.
 pub const MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
+const EVENT_STREAM: &str = "text/event-stream";
 /// How errors are worded that a client certificate can solve.
 pub const NEEDS_CERTIFICATE: &str = "requires a client certificate";
 pub const MAY_NEED_CERTIFICATE: &str = "may require a client certificate that it accepts";
@@ -71,6 +73,8 @@ pub enum Event {
         id: SendId,
         result: Result<Box<Response>, String>,
     },
+    /// Instead of `Finished`, for a response with server-sent events.
+    Streaming { id: SendId, stream: Box<Stream> },
     Downloaded {
         id: SendId,
         result: Result<u64, String>,
@@ -113,6 +117,14 @@ impl Response {
         errors.map_or(0, |errors| errors.len())
     }
 
+    /// Whether the body is a stream of server-sent events, which has no end to wait for.
+    pub fn is_event_stream(&self) -> bool {
+        self.header("content-type").is_some_and(|value| {
+            let kind = value.split(';').next().unwrap_or_default().trim();
+            kind.eq_ignore_ascii_case(EVENT_STREAM)
+        })
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -127,7 +139,7 @@ impl Response {
         let extension = match content_type {
             "application/json" => Some("json"),
             "text/html" => Some("html"),
-            "text/plain" => Some("txt"),
+            "text/plain" | EVENT_STREAM => Some("txt"),
             "image/jpeg" => Some("jpg"),
             _ => mime_guess::get_mime_extensions_str(content_type)
                 .and_then(|extensions| extensions.first().copied()),
@@ -239,7 +251,7 @@ impl Clients {
     }
 }
 
-type Wake = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Engine {
     /// `None` only while dropping.
@@ -275,10 +287,27 @@ impl Engine {
     /// Cookies are kept in the jar, if there is one.
     pub fn send(&mut self, request: PreparedRequest, jar: Option<&Arc<Jar>>) -> SendId {
         let accepted = HeaderValue::from_static(decode::ACCEPT_ENCODING);
+        let limit = Limit::new(&request);
         let trip = self.trip(request, jar, accepted, false);
-        self.spawn(move |id| async move {
-            let result = fetch(trip).await.map(Box::new);
-            Event::Finished { id, result }
+        self.spawn(move |id, reporter| async move {
+            match limit.wait(fetch(trip)).await {
+                Ok(Answer::Whole(response)) => reporter.send(Event::Finished {
+                    id,
+                    result: Ok(response),
+                }),
+                Ok(Answer::Stream(response, body)) => {
+                    let encoding = joined(body.headers(), &CONTENT_ENCODING);
+                    let wake = Arc::clone(&reporter.wake);
+                    let (stream, task) = Stream::new(*response, *body, &encoding, wake);
+                    let stream = Box::new(stream);
+                    reporter.send(Event::Streaming { id, stream });
+                    task.await;
+                }
+                Err(error) => reporter.send(Event::Finished {
+                    id,
+                    result: Err(error),
+                }),
+            }
         })
     }
 
@@ -289,17 +318,18 @@ impl Engine {
         jar: Option<&Arc<Jar>>,
         path: PathBuf,
     ) -> SendId {
+        let limit = Limit::new(&request);
         let trip = self.trip(request, jar, HeaderValue::from_static("identity"), false);
-        self.spawn(move |id| async move {
-            let result = download(trip, &path).await;
-            Event::Downloaded { id, result }
+        self.spawn(move |id, reporter| async move {
+            let result = limit.wait(download(trip, &path)).await;
+            reporter.send(Event::Downloaded { id, result });
         })
     }
 
     /// Opens a WebSocket. The timeout of the request counts until it is open.
-    pub fn connect(&mut self, mut request: PreparedRequest, jar: Option<&Arc<Jar>>) -> Socket {
-        let seconds = std::mem::take(&mut request.options.timeout_seconds);
-        let timeout = (seconds > 0).then(|| Duration::from_secs(seconds));
+    pub fn connect(&mut self, request: PreparedRequest, jar: Option<&Arc<Jar>>) -> Socket {
+        let mut request = request;
+        let timeout = Limit::new(&request).time;
         let is_protocol = |name: &str| name.eq_ignore_ascii_case(SEC_WEBSOCKET_PROTOCOL.as_str());
         let protocols = request
             .headers
@@ -333,7 +363,6 @@ impl Engine {
             jar: jar.filter(|_| request.options.use_cookies).cloned(),
             accept_encoding,
             http1_only,
-            start: Instant::now(),
             redirects: 0,
             request,
         }
@@ -354,7 +383,10 @@ impl Engine {
     pub fn poll(&mut self) -> Option<Event> {
         loop {
             let event = self.receiver.try_recv().ok()?;
-            let (Event::Finished { id, .. } | Event::Downloaded { id, .. }) = &event;
+            // A stream is stopped with its handle from now on.
+            let (Event::Finished { id, .. }
+            | Event::Streaming { id, .. }
+            | Event::Downloaded { id, .. }) = &event;
             // A canceled send may already have put its event in the queue.
             if self.running.remove(id).is_some() {
                 return Some(event);
@@ -362,24 +394,59 @@ impl Engine {
         }
     }
 
-    fn spawn<F>(&mut self, task: impl FnOnce(SendId) -> F) -> SendId
+    fn spawn<F>(&mut self, task: impl FnOnce(SendId, Reporter) -> F) -> SendId
     where
-        F: Future<Output = Event> + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
     {
         self.next_id += 1;
         let id = SendId(self.next_id);
-        let task = task(id);
-        let sender = self.sender.clone();
-        let wake = Arc::clone(&self.wake);
+        let reporter = Reporter {
+            sender: self.sender.clone(),
+            wake: Arc::clone(&self.wake),
+        };
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
-        let handle = runtime.spawn(async move {
-            let event = task.await;
-            if sender.send(event).is_ok() {
-                wake();
-            }
-        });
+        let handle = runtime.spawn(task(id, reporter));
         self.running.insert(id, handle.abort_handle());
         id
+    }
+}
+
+/// Puts events into the queue of the engine.
+struct Reporter {
+    sender: Sender<Event>,
+    wake: Wake,
+}
+
+impl Reporter {
+    fn send(&self, event: Event) {
+        if self.sender.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+/// How long a request may take.
+struct Limit {
+    time: Option<Duration>,
+    host: String,
+}
+
+impl Limit {
+    fn new(request: &PreparedRequest) -> Self {
+        let seconds = request.options.timeout_seconds;
+        Self {
+            time: (seconds > 0).then(|| Duration::from_secs(seconds)),
+            host: request.url.host_str().unwrap_or("The server").to_owned(),
+        }
+    }
+
+    async fn wait<T>(&self, task: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+        match self.time {
+            Some(time) => tokio::time::timeout(time, task)
+                .await
+                .unwrap_or_else(|_| Err(format!("{} did not answer in time", self.host))),
+            None => task.await,
+        }
     }
 }
 
@@ -403,7 +470,6 @@ pub(crate) struct Trip {
     request: PreparedRequest,
     accept_encoding: HeaderValue,
     http1_only: bool,
-    start: Instant,
     redirects: usize,
 }
 
@@ -424,17 +490,7 @@ impl Trip {
             certificate: certificate.map(Identity::id),
         };
         let client = self.clients.get(options, self.jar.as_ref(), certificate)?;
-        let mut request =
-            build(&client, self.request.clone(), self.accept_encoding.clone()).await?;
-        if self.request.options.timeout_seconds > 0 {
-            // All steps share the time.
-            let time = Duration::from_secs(self.request.options.timeout_seconds);
-            request = request.timeout(time.saturating_sub(match self.redirects {
-                0 => Duration::ZERO,
-                _ => self.start.elapsed(),
-            }));
-        }
-        Ok(request)
+        build(&client, self.request.clone(), self.accept_encoding.clone()).await
     }
 
     /// Goes to the next address, if the answer is a redirect that must be followed here.
@@ -500,10 +556,33 @@ impl Trip {
     }
 }
 
-async fn fetch(mut trip: Trip) -> Result<Response, String> {
+enum Answer {
+    Whole(Box<Response>),
+    /// The response without its body, which follows.
+    Stream(Box<Response>, Box<reqwest::Response>),
+}
+
+async fn fetch(mut trip: Trip) -> Result<Answer, String> {
     let start = Instant::now();
     let mut response = trip.send().await?;
     let first_byte = start.elapsed();
+    let head = Response {
+        status: response.status().as_u16(),
+        reason: response
+            .status()
+            .canonical_reason()
+            .unwrap_or_default()
+            .to_owned(),
+        http_version: format!("{:?}", response.version()),
+        headers: header_list(response.headers()),
+        url: response.url().to_string(),
+        body: ResponseBody::empty(),
+        first_byte,
+        total: first_byte,
+    };
+    if head.is_event_stream() {
+        return Ok(Answer::Stream(Box::new(head), Box::new(response)));
+    }
 
     let mut bytes = Vec::new();
     let mut truncated = false;
@@ -517,31 +596,19 @@ async fn fetch(mut trip: Trip) -> Result<Response, String> {
     }
     let total = start.elapsed();
 
-    let status = response.status();
     let headers = response.headers().clone();
-    let http_version = format!("{:?}", response.version());
-    let url = response.url().to_string();
     drop(response);
     let body = tokio::task::spawn_blocking(move || read_body(bytes, truncated, &headers))
         .await
         .map_err(|error| format!("Could not read the body: {error}"))?;
-    Ok(Response {
-        status: status.as_u16(),
-        reason: status.canonical_reason().unwrap_or_default().to_owned(),
-        http_version,
-        headers: body.1,
-        url,
-        body: body.0,
-        first_byte,
+    Ok(Answer::Whole(Box::new(Response {
+        body,
         total,
-    })
+        ..head
+    })))
 }
 
-fn read_body(
-    bytes: Vec<u8>,
-    mut truncated: bool,
-    headers: &HeaderMap,
-) -> (ResponseBody, Vec<(String, String)>) {
+fn read_body(bytes: Vec<u8>, mut truncated: bool, headers: &HeaderMap) -> ResponseBody {
     let received = bytes.len();
     let encoding = joined(headers, &CONTENT_ENCODING);
     let mut problem = None;
@@ -578,15 +645,14 @@ fn read_body(
     if text.is_some() {
         image = None;
     }
-    let body = ResponseBody {
+    ResponseBody {
         bytes: Arc::new(bytes),
         received,
         truncated,
         text,
         image,
         problem,
-    };
-    (body, header_list(headers))
+    }
 }
 
 pub(crate) fn header_list(headers: &HeaderMap) -> Vec<(String, String)> {
