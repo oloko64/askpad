@@ -10,7 +10,10 @@ A small desktop API client. No account, no cloud, and your requests are plain JS
 ## Features
 
 - HTTP, GraphQL and WebSocket requests
-- Several collections open at once, each in its own folder that works well with Git
+- All collections in a folder that you choose, as files that work well with Git
+- Pull and push that folder with a click, with a check for secrets before every push
+- An optional password that encrypts your secrets
+- Dark and light theme
 - `{{variables}}` in the address, parameters, headers, auth and body
 - Values from a response can go into a variable, for example a token after a login
 - Copy a request as curl, JavaScript, Python, Rust or Go
@@ -59,6 +62,24 @@ Write `{{name}}` anywhere in a request. If a name is defined more than once, the
 3. the collection
 
 Mark a variable as secret with the lock. Its value then stays on your computer, and the files of the collection only have its name. `{{$uuid}}`, `{{$timestamp}}` and `{{$isoTimestamp}}` give a new value each time.
+
+## Secrets and the password
+
+Secrets, cookies, the history and open tabs are only on your computer, outside of the collections folder. To encrypt them, set a password under "⚙", "Password for secrets…". askpad then asks for it at the start. You can also continue without it: your collections work, but their secrets stay locked.
+
+Nobody can recover a forgotten password. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) says what the password does not protect.
+
+## Share collections with Git
+
+askpad shows every collection in one folder, which you choose under "⚙", "Collections folder…". It can pull and push that folder with the Git that is installed on your computer (2.28 or newer), so your logins and SSH keys work as usual.
+
+1. Click "Start Git…" below the list of collections, and paste the address of an empty repository. If the folder is a repository already, askpad finds it.
+2. "Push" shows the changed files and everything that looks like a secret. Nothing is sent before you confirm.
+3. "Pull" gets the changes of others.
+
+askpad looks for new changes at the start and when you come back to the window, but it never pulls or pushes by itself. The values of secrets are never part of the files. Values of other variables are, so mark a variable as secret if others must not see it.
+
+If the same file changed on both sides, both buttons are off and your files stay as they are. Solve the conflict with a Git tool, then come back.
 
 ## Import and export
 

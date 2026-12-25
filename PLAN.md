@@ -62,13 +62,15 @@ This is too large for one change. Each milestone ends with an app that works and
 - **Order**: kept as a list in `collection.json` and `folder.json`. Files missing from the list are appended alphabetically and stale names are ignored, so adding a file by hand works. (Rejected: a sequence number in each request, because one drag would rewrite many files.)
 - **Saving**: explicit, with Ctrl+S and an unsaved marker on the tab. Drafts go to local state so a crash or restart loses nothing. (Rejected: autosave, because it creates constant git noise.)
 - **External edits**: changed files are reloaded when the window regains focus, which covers `git pull` in a terminal. (Rejected: a file watcher, because it adds a dependency, event debouncing and self-triggered reloads.)
+- **Collections folder**: all collections in one selected folder are listed by themselves. Collections elsewhere can still be opened, but Git does not sync them.
+- **Git**: askpad runs the installed `git`, so logins, SSH keys and signing work as usual. It only looks for changes by itself; pulling and pushing need a click. A push takes an allowlist of files, adds missing ignore rules, and checks the changed files and all outgoing commits for secrets. A pull with a conflict changes nothing, and the user solves it with a Git tool. (Rejected: libgit2, because it does not use the login and SSH setup of the user. Rejected: solving conflicts in askpad, because Git tools do that well.)
 - **Local state**: secrets, captured values, cookies, history and open tabs live in the OS data directory, keyed by collection id, never inside the collection folder.
 
 ### Variables
 
 - **Priority**: request, then active environment, then collection. Folders only group requests and hold no variables.
 - **Where they work**: URL, query parameters, header names and values, auth fields, every body type, multipart file paths, and inside other variables.
-- **Secrets**: a variable can be marked secret. Its name is saved in the collection and its value only in local state, readable by the current user only. The value is not encrypted on disk. (Rejected for v1: the OS keyring, because Linux machines without a Secret Service would need a second path anyway.)
+- **Secrets**: a variable can be marked secret. Its name is saved in the collection and its value only in local state, readable by the current user only. With an optional password, all local state is encrypted (Argon2id, XChaCha20-Poly1305) and decrypted only in memory. Without one, it is not encrypted. (Rejected for v1: the OS keyring, because Linux machines without a Secret Service would need a second path anyway.)
 - **Missing variables**: Send is blocked with the list of missing names, plus a "Send anyway" button that sends the literal text. A body may legitimately contain `{{...}}`, for example a Handlebars template.
 - **Visibility**: variables are colored in every field. Hovering shows the value and its source, for example "from environment dev". Typing `{{` offers completion.
 - **Built-ins**: `{{$uuid}}`, `{{$timestamp}}` and `{{$isoTimestamp}}` only.
@@ -204,7 +206,7 @@ This is too large for one change. Each milestone ends with an app that works and
 - Scripts, assertions and a collection runner. Response-to-variable covers the common login case.
 - OAuth 2 flows, client certificates, AWS signatures, and a custom proxy setting. The system proxy works.
 - gRPC, server-sent events, GraphQL schema browsing and completion, and GraphQL subscriptions.
-- Accounts, cloud sync and team features. Git covers sharing.
+- Accounts, cloud sync and team features. Git covers sharing, only with a click.
 - OpenAPI import. It is the best candidate for after v1.
 - Package formats such as AppImage, `.deb` and Flatpak, publishing to crates.io, and Linux on ARM.
 
