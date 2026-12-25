@@ -392,6 +392,50 @@ fn a_new_request_is_saved_into_a_folder() {
 }
 
 #[test]
+fn a_broken_folder_is_marked_and_left_alone() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Admin area");
+    click(&mut harness, "Create");
+    create_request(&mut harness, "Admin area", "List");
+    let file = collection(&harness, "api")
+        .root()
+        .join("requests/admin-area/folder.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "<<<<<<< ours").unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+
+    harness.get_by_label("admin-area").click_secondary();
+    harness.run();
+    harness.get_by_label("Delete");
+    for hidden in ["New request…", "New folder…", "Rename…", "Duplicate"] {
+        assert!(harness.query_by_label(hidden).is_none(), "{hidden}");
+    }
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("admin-area").hover();
+    wait_for(&mut harness, "folder.json cannot be read");
+
+    // The requests inside still work.
+    harness.get_by_label("List").click();
+    harness.run();
+    request(&mut harness).url = "a.io".into();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    let store = collection(&harness, "api");
+    let saved = store.request("admin-area/list.json".as_ref()).unwrap();
+    assert_eq!(saved.value.url, "a.io");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "<<<<<<< ours");
+
+    std::fs::write(&file, good).unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    harness.get_by_label("Admin area");
+}
+
+#[test]
 fn items_are_renamed_duplicated_deleted_and_restored() {
     let mut harness = harness();
     create_collection(&mut harness, "Api");
@@ -924,6 +968,30 @@ fn a_token_from_a_response_is_used_by_the_next_request() {
     // The value is not in the files that are shared.
     let store = collection(&harness, "api");
     assert_eq!(store.collection().variables, []);
+}
+
+#[test]
+fn a_large_number_from_a_response_stays_exact() {
+    let body = r#"{"id":123456789012345678901}"#;
+    let (runtime, server) = server(ResponseTemplate::new(200).set_body_string(body));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Create");
+    request(&mut harness).url = server.uri();
+    request(&mut harness).captures = vec![Capture {
+        variable: "id".into(),
+        source: CaptureSource::Body("id".into()),
+        enabled: true,
+    }];
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "✔ id");
+
+    click(&mut harness, "New tab");
+    request(&mut harness).url = format!("{}/{{{{id}}}}", server.uri());
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[1].url.path(), "/123456789012345678901");
 }
 
 #[test]

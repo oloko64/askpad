@@ -18,6 +18,8 @@
 
 **Changing a collection.** Go through `App::change`. It shows errors and tells the sync bar to check again.
 
+**Broken files.** A file that cannot be read, for example with a conflict marker, is shown with the reason and never replaced. `Node` keeps the error for requests and for the `folder.json` of folders. The requests in such a folder can be opened and saved, but nothing can be added, moved or renamed there, because that writes the order. `Store::check_folders` refuses it before the first step, so every new function that writes an order must call it. A missing `folder.json` is fine, since folders can be made by hand.
+
 **Changes of other programs.** When the window gets the focus, `App::reload_collections` reads the files again and looks for new collections.
 
 **The collections folder.** `App::scan_folder` lists every collection in the folder, except the ones in `Basics::closed`, and removes those whose files are gone. `move_collection` also works between disks and keeps hidden files such as `.git`. `check_folder` refuses the folder in which askpad keeps its own data.

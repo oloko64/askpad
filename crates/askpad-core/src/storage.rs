@@ -81,7 +81,9 @@ pub enum Node {
     Folder {
         /// Path below `requests`.
         path: PathBuf,
-        folder: Folder,
+        /// The text is empty if the folder has no file. An error is shown at the folder,
+        /// and its file is left alone.
+        folder: std::result::Result<Stored<Folder>, String>,
         children: Vec<Node>,
     },
     Request {
@@ -110,12 +112,14 @@ impl Node {
 
     pub fn name(&self) -> &str {
         match self {
-            Self::Folder { folder, .. } => &folder.name,
+            Self::Folder {
+                folder: Ok(folder), ..
+            } => &folder.value.name,
             Self::Request {
                 request: Ok(request),
                 ..
             } => &request.value.name,
-            Self::Request { path, .. } => path
+            Self::Folder { path, .. } | Self::Request { path, .. } => path
                 .file_name()
                 .and_then(OsStr::to_str)
                 .unwrap_or("unreadable"),
@@ -289,6 +293,28 @@ impl Store {
         Ok(dir)
     }
 
+    /// Reads everything again and makes sure that the order of these folders can be
+    /// written. Called before the first step of a change, so that none is left half done.
+    pub(crate) fn check_folders(&mut self, folders: &[&Path]) -> Result<()> {
+        self.reload()?;
+        for path in folders {
+            let text = if path.as_os_str().is_empty() {
+                &self.collection.text
+            } else if let Some(Node::Folder { folder, .. }) = self.node(path) {
+                &folder
+                    .as_ref()
+                    .map_err(|error| broken_folder(path, error))?
+                    .text
+            } else {
+                continue;
+            };
+            if is_newer(text) {
+                return Err(Error::Newer);
+            }
+        }
+        Ok(())
+    }
+
     /// Changes the settings of the collection.
     pub fn update_collection(&mut self, change: impl FnOnce(&mut Collection)) -> Result<()> {
         let mut collection = self.collection.value.clone();
@@ -326,6 +352,7 @@ impl Store {
 
     /// Creates a request in a folder, or at the top level for an empty path.
     pub fn create_request(&mut self, folder: &Path, request: &Request) -> Result<PathBuf> {
+        self.check_folders(&[folder])?;
         let dir = self.existing_folder(folder)?;
         let name = unique_name(&dir, &request.name, ".json")?;
         write_json(&dir.join(&name), request)?;
@@ -337,6 +364,7 @@ impl Store {
     /// Creates many items at once, at the end of a folder. The values of secrets are
     /// left out. Returns the paths of the requests in the given order.
     pub fn add_items(&mut self, folder: &Path, items: &[Item]) -> Result<Vec<PathBuf>> {
+        self.check_folders(&[folder])?;
         let dir = self.existing_folder(folder)?;
         let mut order: Vec<_> = self
             .children(folder)
@@ -356,6 +384,7 @@ impl Store {
     }
 
     pub fn create_folder(&mut self, parent: &Path, name: &str) -> Result<PathBuf> {
+        self.check_folders(&[parent])?;
         let dir = self.existing_folder(parent)?;
         let file_name = unique_name(&dir, name, "")?;
         let folder = dir.join(&file_name);
@@ -369,8 +398,9 @@ impl Store {
     /// Changes the name of a request or folder and of its file. Returns the new path.
     pub fn rename(&mut self, path: &Path, name: &str) -> Result<PathBuf> {
         let old = self.full_path(path)?;
-        let node = self.node(path).ok_or_else(|| missing(path))?.clone();
         let parent = parent_of(path);
+        self.check_folders(&[parent, path])?;
+        let node = self.node(path).ok_or_else(|| missing(path))?.clone();
         let index = self.index_of(path);
         let suffix = match &node {
             Node::Folder { .. } => "",
@@ -378,11 +408,12 @@ impl Store {
         };
         match node {
             Node::Folder { folder, .. } => {
+                let stored = folder.map_err(|error| broken_folder(path, &error))?;
                 let folder = Folder {
                     name: name.to_owned(),
-                    ..folder
+                    ..stored.value
                 };
-                replace_json(&old.join(FOLDER_FILE), &folder, None)?;
+                replace_json(&old.join(FOLDER_FILE), &folder, Some(&stored.text))?;
             }
             Node::Request { request, .. } => {
                 let stored = request.map_err(Error::Other)?;
@@ -409,8 +440,9 @@ impl Store {
     }
 
     pub fn duplicate(&mut self, path: &Path) -> Result<PathBuf> {
-        let node = self.node(path).ok_or_else(|| missing(path))?.clone();
         let parent = parent_of(path).to_owned();
+        self.check_folders(&[&parent, path])?;
+        let node = self.node(path).ok_or_else(|| missing(path))?.clone();
         let index = self.index_of(path) + 1;
         let copy = match node {
             Node::Request { request, .. } => {
@@ -419,6 +451,7 @@ impl Store {
                 self.create_request(&parent, &request)?
             }
             Node::Folder { folder, .. } => {
+                let folder = folder.map_err(|error| broken_folder(path, &error))?.value;
                 let name = format!("{} copy", folder.name);
                 let dir = self.full_path(&parent)?;
                 let file_name = unique_name(&dir, &name, "")?;
@@ -441,6 +474,7 @@ impl Store {
                 "A folder cannot be moved into itself".to_owned(),
             ));
         }
+        self.check_folders(&[folder])?;
         if parent_of(path) == folder {
             self.place(folder, &file_name(path), Some(index))?;
             return Ok(path.to_owned());
@@ -498,6 +532,7 @@ impl Store {
         let parent = Some(parent_of(path))
             .filter(|parent| self.requests_dir().join(parent).is_dir())
             .unwrap_or(Path::new(""));
+        self.check_folders(&[parent])?;
         let dir = self.existing_folder(parent)?;
         let name = free_file_name(&dir, &file_name(path));
         unpack(&packed.entries, &dir.join(&name))?;
@@ -589,12 +624,15 @@ impl Store {
             folder: settings, ..
         }) = self.node(folder)
         {
+            let stored = settings
+                .as_ref()
+                .map_err(|error| broken_folder(folder, error))?;
             let settings = Folder {
                 order,
-                ..settings.clone()
+                ..stored.value.clone()
             };
             let file = self.full_path(folder)?.join(FOLDER_FILE);
-            replace_json(&file, &settings, None)?;
+            replace_json(&file, &settings, Some(&stored.text))?;
         }
         self.reload()?;
         Ok(())
@@ -628,11 +666,10 @@ fn load_nodes(base: &Path, folder: &Path, order: &[String]) -> Result<Vec<Node>>
     for (name, is_dir) in entries {
         let path = folder.join(&name);
         if is_dir {
-            // A folder made by hand has no settings.
-            let settings = read_json::<Folder>(&dir.join(&name).join(FOLDER_FILE))
-                .map_or_else(|_| Folder::new(&name), |stored| stored.value);
+            let settings = read_folder(&dir.join(&name).join(FOLDER_FILE), &name);
+            let order = settings.as_ref().map_or(&[][..], |s| &s.value.order);
             nodes.push(Node::Folder {
-                children: load_nodes(base, &path, &settings.order)?,
+                children: load_nodes(base, &path, order)?,
                 folder: settings,
                 path,
             });
@@ -690,8 +727,28 @@ fn missing(path: &Path) -> Error {
     Error::Other(format!("{} no longer exists", path.display()))
 }
 
+fn broken_folder(path: &Path, error: &str) -> Error {
+    let file = path.join(FOLDER_FILE);
+    Error::Other(format!("{} cannot be read: {error}", file.display()))
+}
+
+/// A folder made by hand has no file, and gets the name of its directory.
+fn read_folder(path: &Path, name: &str) -> std::result::Result<Stored<Folder>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse_json(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Stored {
+            value: Folder::new(name),
+            text: String::new(),
+        }),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn read_json<T: DeserializeOwned>(path: &Path) -> std::result::Result<Stored<T>, String> {
-    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    parse_json(fs::read_to_string(path).map_err(|error| error.to_string())?)
+}
+
+fn parse_json<T: DeserializeOwned>(text: String) -> std::result::Result<Stored<T>, String> {
     let value = serde_json::from_str(&text).map_err(|error| {
         if is_newer(&text) {
             Error::Newer.to_string()
@@ -717,7 +774,8 @@ fn to_text<T: Serialize>(value: &T) -> Result<String> {
     Ok(text)
 }
 
-/// Overwrites a file if it still has the expected text. Returns the new text.
+/// Overwrites a file if it still has the expected text, which is empty for a file that
+/// does not exist. Returns the new text.
 fn replace_json<T: Serialize>(path: &Path, value: &T, expected: Option<&str>) -> Result<String> {
     let current = match fs::read_to_string(path) {
         Ok(text) => Some(text),
@@ -727,7 +785,7 @@ fn replace_json<T: Serialize>(path: &Path, value: &T, expected: Option<&str>) ->
     if current.as_deref().is_some_and(is_newer) {
         return Err(Error::Newer);
     }
-    if expected.is_some() && current.as_deref() != expected {
+    if expected.is_some_and(|expected| current.as_deref().unwrap_or_default() != expected) {
         return Err(Error::Conflict);
     }
     let text = to_text(value)?;
@@ -1113,6 +1171,146 @@ mod tests {
             Err(Error::Conflict)
         );
         assert!(fs::read_to_string(&broken).unwrap().starts_with("<<<"));
+    }
+
+    /// The name and the content of every file, to see that nothing changed.
+    fn contents(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut found = Vec::new();
+        for (name, is_dir) in list(dir).unwrap() {
+            let path = dir.join(name);
+            if is_dir {
+                found.push((path.clone(), String::new()));
+                found.extend(contents(&path));
+            } else {
+                let text = fs::read_to_string(&path).unwrap();
+                found.push((path, text));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_broken_folder_file_is_shown_and_never_replaced() {
+        let Fixture { dir, mut store } = fixture();
+        let trash = trash_in(&dir);
+        let folder = store.create_folder(TOP.as_ref(), "Admin area").unwrap();
+        for name in ["b", "a", "c"] {
+            store.create_request(&folder, &named(name)).unwrap();
+        }
+        store.create_folder(TOP.as_ref(), "Fine").unwrap();
+        let other = store.create_request(TOP.as_ref(), &named("x")).unwrap();
+        let (a, c) = (folder.join("a.json"), folder.join("c.json"));
+        let deleted = store.delete(&c, &trash).unwrap();
+        let file = store.requests_dir().join(&folder).join(FOLDER_FILE);
+        let good = fs::read_to_string(&file).unwrap();
+
+        for broken in ["<<<<<<< ours\n{}", r#"{"version":1,"name":"A",}"#, "", "[]"] {
+            fs::write(&file, broken).unwrap();
+            // The first change notices it, also without reading the files before.
+            let before = contents(&store.requests_dir());
+            let results = [
+                store.create_request(&folder, &named("new")).map(drop),
+                store.create_folder(&folder, "new").map(drop),
+                store
+                    .add_items(&folder, &[Item::Request(Box::new(named("new")))])
+                    .map(drop),
+                store.move_to(&other, &folder, 0).map(drop),
+                store.move_to(&a, &folder, 0).map(drop),
+                store.rename(&folder, "New name").map(drop),
+                store.rename(&a, "New name").map(drop),
+                store.duplicate(&folder).map(drop),
+                store.duplicate(&a).map(drop),
+                store.restore(&deleted.packed).map(drop),
+            ];
+            for result in results {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("folder.json cannot be read"), "{error}");
+            }
+            assert_eq!(contents(&store.requests_dir()), before);
+
+            assert_eq!(names(store.nodes()), ["admin-area", "Fine", "x"]);
+            assert_eq!(names(store.children(&folder)), ["a", "b"]);
+            assert!(matches!(
+                &store.nodes()[0],
+                Node::Folder { folder: Err(_), .. }
+            ));
+            let request = Request {
+                url: broken.len().to_string(),
+                ..named("a")
+            };
+            store.save_request(&a, &request, false).unwrap();
+        }
+
+        fs::write(&file, good).unwrap();
+        store.reload().unwrap();
+        assert_eq!(names(store.nodes()), ["Admin area", "Fine", "x"]);
+        store.restore(&deleted.packed).unwrap();
+        assert_eq!(names(store.children(&folder)), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn a_broken_folder_can_be_moved_and_deleted_as_it_is() {
+        let Fixture { dir, mut store } = fixture();
+        let trash = trash_in(&dir);
+        let folder = store.create_folder(TOP.as_ref(), "a").unwrap();
+        let target = store.create_folder(TOP.as_ref(), "b").unwrap();
+        let file = store.requests_dir().join(&folder).join(FOLDER_FILE);
+        fs::write(file, "<<<<<<<").unwrap();
+
+        let moved = store.move_to(&folder, &target, 0).unwrap();
+        let deleted = store.delete(&moved, &trash).unwrap();
+        assert_eq!(store.restore(&deleted.packed).unwrap(), Some(moved.clone()));
+        let file = store.requests_dir().join(moved).join(FOLDER_FILE);
+        assert_eq!(fs::read_to_string(file).unwrap(), "<<<<<<<");
+    }
+
+    #[test]
+    fn changes_of_a_folder_by_other_programs_are_kept() {
+        let Fixture {
+            dir: _dir,
+            mut store,
+        } = fixture();
+        let folder = store.create_folder(TOP.as_ref(), "a").unwrap();
+        store.create_request(&folder, &named("x")).unwrap();
+        store.create_request(&folder, &named("y")).unwrap();
+        let file = store.requests_dir().join(&folder).join(FOLDER_FILE);
+        let theirs = Folder {
+            order: vec!["y.json".into(), "x.json".into()],
+            ..Folder::new("Theirs")
+        };
+        write_json(&file, &theirs).unwrap();
+        // Between reading and writing, only a conflict is possible.
+        let order = vec!["x.json".into()];
+        assert_eq!(store.write_order(&folder, order), Err(Error::Conflict));
+
+        store.create_request(&folder, &named("z")).unwrap();
+        assert_eq!(names(store.nodes()), ["Theirs"]);
+        assert_eq!(names(store.children(&folder)), ["y", "x", "z"]);
+
+        let newer = r#"{"version":99,"name":"a","future":1}"#;
+        fs::write(&file, newer).unwrap();
+        let before = contents(&store.requests_dir());
+        let result = store.create_request(&folder, &named("new"));
+        assert_eq!(result, Err(Error::Newer));
+        assert_eq!(contents(&store.requests_dir()), before);
+    }
+
+    #[test]
+    fn a_folder_without_a_file_gets_one() {
+        let Fixture {
+            dir: _dir,
+            mut store,
+        } = fixture();
+        let dir = store.requests_dir().join("by-hand");
+        fs::create_dir(&dir).unwrap();
+        let folder = Path::new("by-hand");
+        store.create_request(folder, &named("b")).unwrap();
+        store.create_request(folder, &named("a")).unwrap();
+        assert_eq!(names(store.children(folder)), ["b", "a"]);
+        fs::remove_file(dir.join(FOLDER_FILE)).unwrap();
+        let renamed = store.rename(folder, "By hand!").unwrap();
+        assert_eq!(names(store.nodes()), ["By hand!"]);
+        assert_eq!(names(store.children(&renamed)), ["a", "b"]);
     }
 
     #[test]
