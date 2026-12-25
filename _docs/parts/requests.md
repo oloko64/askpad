@@ -53,7 +53,7 @@
 
 **Client certificates.** `Tab::prepare` adds the ones that the request can use. See [certificates.md](certificates.md).
 
-**Variables.** The request wins over the environment, the environment over the collection, and the collection over the built-in variables. `Resolver` replaces names and collects problems. New variables start as secret, unless the secrets are locked (`Secrets::Editable` in [fields.rs](../../crates/askpad/src/fields.rs)). Rows with the same name keep separate secrets (`secret_keys` in [state.rs](../../crates/askpad-core/src/state.rs)).
+**Variables.** The request wins over the environment, the environment over the collection, and the collection over the built-in variables. `Resolver` replaces names and collects problems. A variable without a value is a problem too, whether it is secret (`Problem::NoValue`) or not (`Problem::Empty`). Otherwise `DELETE /users/{{id}}` would go to `/users/`. Every problem stops the request until "Send anyway". New variables start as secret, unless the secrets are locked (`Secrets::Editable` in [fields.rs](../../crates/askpad/src/fields.rs)). Rows with the same name keep separate secrets (`secret_keys` in [state.rs](../../crates/askpad-core/src/state.rs)).
 
 **Hidden values.** `Resolver::preview` puts `HIDDEN` in the place of secrets, and `with_dots` makes that readable. Use it for everything that is only shown. Lists use `reveal_button` and `DOTS` from [fields.rs](../../crates/askpad/src/fields.rs), and `is_secret_header` decides which headers of a response are hidden.
 

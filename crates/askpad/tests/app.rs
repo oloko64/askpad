@@ -854,6 +854,31 @@ fn add_row(harness: &mut TestHarness, name: &str, value: &str) {
 }
 
 #[test]
+fn an_empty_variable_stops_the_request() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    *request(&mut harness) = Request {
+        method: "DELETE".into(),
+        url: format!("{}/users/{{{{id}}}}", server.uri()),
+        variables: vec![Variable::new("id", "")],
+        ..Request::default()
+    };
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "The variable {{id}} has no value yet");
+    let received = |server: &MockServer| {
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        let paths = requests.iter().map(|request| request.url.path().to_owned());
+        paths.collect::<Vec<_>>()
+    };
+    assert_eq!(received(&server), [""; 0]);
+
+    request(&mut harness).variables[0].value = "7".into();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(received(&server), ["/users/7"]);
+}
+
+#[test]
 fn variables_are_used_and_can_differ_per_environment() {
     let (runtime, server) = server(ResponseTemplate::new(200));
     let mut harness = harness();
@@ -2204,6 +2229,57 @@ fn import(harness: &mut TestHarness, name: &str, text: &str) {
     std::fs::write(&path, text).unwrap();
     harness.state_mut().app.as_mut().unwrap().import(&path);
     harness.run();
+}
+
+#[test]
+fn an_openapi_file_becomes_a_collection() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let api = format!(
+        r"
+openapi: 3.0.3
+info: {{ title: Shop }}
+servers: [{{ url: {} }}, {{ url: https://test.shop.io, description: Test }}]
+paths:
+  /users/{{id}}:
+    delete:
+      summary: Remove
+      parameters:
+        - {{ name: id, in: path, required: true, schema: {{ type: string }} }}
+        - {{ name: X-Api-Key, in: header, required: true, example: hush-1 }}
+        - {{ name: force, in: query, example: true }}
+",
+        server.uri()
+    );
+    import(&mut harness, "shop.yaml", &api);
+    harness.get_by_label("Added 1 request and 1 environment to \"Shop\".");
+    click(&mut harness, "OK");
+    let store = collection(&harness, "shop");
+    assert_eq!(store.environment("test.json").unwrap().name, "Test");
+    for entry in std::fs::read_dir(store.root()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("hush"), "{}: {text}", path.display());
+        }
+    }
+
+    click(&mut harness, "Remove");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "The variable {{id}} has no value yet");
+    assert_eq!(
+        runtime.block_on(server.received_requests()).unwrap().len(),
+        0
+    );
+    let variables = &mut request(&mut harness).variables;
+    let id = variables.iter_mut().find(|variable| variable.name == "id");
+    id.unwrap().value = "7".into();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[0].url.path(), "/users/7");
+    assert_eq!(received[0].url.query(), None);
+    assert_eq!(received[0].headers["x-api-key"], "hush-1");
 }
 
 #[test]

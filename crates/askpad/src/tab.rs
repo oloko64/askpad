@@ -314,11 +314,12 @@ impl Tab {
             hidden,
             secrets,
         } = trace(&self.request, context.collection.as_ref(), &context.scopes);
+        let problems = resolved.problems.clone();
         let prepared = self.prepare_resolved(resolved, &hidden, context, force);
         if let Ok(prepared) = &prepared
             && !self.request.is_websocket()
         {
-            let sent = Sent::new(prepared, &hidden, secrets);
+            let sent = Sent::new(prepared, &hidden, secrets, &problems);
             self.sent_view = Some(Box::new(SentView::new(sent)));
         }
         self.sent_token = prepared.as_ref().is_ok_and(|sent| sent.token.is_some());

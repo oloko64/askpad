@@ -14,6 +14,7 @@ mod bruno;
 pub(crate) mod common;
 pub mod curl;
 mod insomnia;
+mod openapi;
 mod postman;
 
 const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
@@ -102,6 +103,9 @@ pub fn read(text: &str) -> Result<Converted, String> {
     }
     if insomnia::is_v4(&json) {
         return insomnia::read_v4(&json);
+    }
+    if openapi::is_openapi(&json) || openapi::is_swagger(&json) {
+        return openapi::read(&json);
     }
     // The Postman API wraps the collection.
     let wrapped = &json["collection"];
