@@ -16,8 +16,7 @@ pub enum Modal {
         /// Empty for the whole collection.
         path: PathBuf,
         name: String,
-        /// `None` if there are no secrets.
-        with_secrets: Option<bool>,
+        options: ExportOptions,
     },
     Imported(Summary),
     ImportCurl {
@@ -63,6 +62,19 @@ pub enum Modal {
         name: String,
         close: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Askpad,
+    Postman,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub format: Format,
+    pub has_secrets: bool,
+    pub with_secrets: bool,
 }
 
 /// What an import did.
@@ -197,9 +209,7 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
                         .accessible_name("Command");
                     });
             }
-            Modal::Export {
-                name, with_secrets, ..
-            } => export_options(ui, name, with_secrets),
+            Modal::Export { name, options, .. } => export_options(ui, name, options),
             Modal::Imported(summary) => import_summary(ui, summary),
             Modal::SaveAs { target, .. } => target_field(ui, target, workspace),
             _ => {}
@@ -237,16 +247,22 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
     outcome
 }
 
-fn export_options(ui: &mut Ui, name: &str, with_secrets: &mut Option<bool>) {
-    ui.label(format!(
-        "\"{name}\" becomes one JSON file that askpad can import."
-    ));
-    let Some(with_secrets) = with_secrets else {
-        return;
-    };
+fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
+    ui.label(format!("\"{name}\" becomes one JSON file."));
     ui.add_space(4.0);
-    ui.checkbox(with_secrets, "Include the values of secrets");
-    if *with_secrets {
+    ui.radio_value(&mut options.format, Format::Askpad, "For askpad")
+        .on_hover_text("Contains everything");
+    ui.radio_value(&mut options.format, Format::Postman, "For Postman")
+        .on_hover_text(
+            "Collection v2.1, which most other API clients can read too. \
+             Every environment gets a file of its own.",
+        );
+    if !options.has_secrets {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.checkbox(&mut options.with_secrets, "Include the values of secrets");
+    if options.with_secrets {
         ui.colored_label(
             theme::warning(ui.visuals().dark_mode),
             "Everyone who gets the file can read them.",

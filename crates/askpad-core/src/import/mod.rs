@@ -7,7 +7,9 @@ use crate::{
     model::FORMAT_VERSION,
 };
 
+pub(crate) mod common;
 pub mod curl;
+mod postman;
 
 /// Reads an exported file and finds out which program wrote it.
 pub fn read(text: &str) -> Result<Converted, String> {
@@ -24,6 +26,15 @@ pub fn read(text: &str) -> Result<Converted, String> {
             bundle,
             notes: Vec::new(),
         });
+    }
+    // The Postman API wraps the collection.
+    let wrapped = &json["collection"];
+    let json = if wrapped.is_object() { wrapped } else { &json };
+    if postman::is_collection(json) {
+        return Ok(postman::collection(json));
+    }
+    if postman::is_environment(json) {
+        return Ok(postman::environment(json));
     }
     Err("askpad does not know this kind of file".into())
 }

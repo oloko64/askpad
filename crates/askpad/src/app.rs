@@ -33,7 +33,7 @@ use crate::{
     dialogs::Dialogs,
     fields,
     history_window::{self, HistoryWindow},
-    modals::{self, Modal, Outcome},
+    modals::{self, ExportOptions, Modal, Outcome},
     request_panel, response_panel,
     response_panel::Shown,
     settings::{self, Settings},
@@ -99,7 +99,8 @@ enum Purpose {
     Export {
         root: PathBuf,
         path: PathBuf,
-        with_secrets: bool,
+        name: String,
+        options: ExportOptions,
     },
 }
 
@@ -695,8 +696,8 @@ impl App {
                 root,
                 path,
                 name,
-                with_secrets,
-            } => self.choose_export_file(ui, root, path, &name, with_secrets == Some(true)),
+                options,
+            } => self.choose_export_file(ui, root, path, name, options),
             Modal::ImportCurl { text } => {
                 if let Some(request) = self.read_curl(&text) {
                     if !self.tab().is_blank() {
@@ -1228,8 +1229,9 @@ impl App {
                 Purpose::Export {
                     root,
                     path: item,
-                    with_secrets,
-                } => self.export(&root, &item, with_secrets, &path),
+                    name,
+                    options,
+                } => self.export(&root, &item, &name, options, &path),
                 Purpose::NewCollectionParent => {
                     if let Some(Modal::NewCollection { parent, .. }) = &mut self.modal {
                         *parent = path.display().to_string();

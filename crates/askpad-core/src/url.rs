@@ -42,7 +42,7 @@ pub fn split_query(text: &str) -> (String, Vec<KeyValue>) {
     (base.to_owned(), params)
 }
 
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let text = text.replace('+', " ");
     percent_decode_str(&text)
         .decode_utf8()

@@ -1,9 +1,14 @@
 //! Import and export.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
 
 use askpad_core::{
     bundle::{Bundle, Converted, EXTENSION, Item},
+    export::{postman_collection, postman_environments},
     import,
     storage::slug,
 };
@@ -11,7 +16,7 @@ use eframe::egui::Ui;
 
 use super::{App, Purpose};
 use crate::{
-    modals::{Modal, Summary},
+    modals::{ExportOptions, Format, Modal, Summary},
     tab::Tab,
     workspace::Entry,
 };
@@ -39,7 +44,11 @@ impl App {
             root,
             path,
             name,
-            with_secrets: has_secrets.then_some(false),
+            options: ExportOptions {
+                format: Format::Askpad,
+                has_secrets,
+                with_secrets: false,
+            },
         });
     }
 
@@ -48,28 +57,55 @@ impl App {
         ui: &Ui,
         root: PathBuf,
         path: PathBuf,
-        name: &str,
-        with_secrets: bool,
+        name: String,
+        options: ExportOptions,
     ) {
-        let file = format!("{}.{EXTENSION}", slug(name));
+        let extension = match options.format {
+            Format::Askpad => EXTENSION,
+            Format::Postman => "postman_collection.json",
+        };
+        let file = format!("{}.{extension}", slug(&name));
         let purpose = Purpose::Export {
             root,
             path,
-            with_secrets,
+            name,
+            options,
         };
         self.dialogs.save_file(ui.ctx(), purpose, &file);
     }
 
-    pub(super) fn export(&mut self, root: &Path, path: &Path, with_secrets: bool, target: &Path) {
+    pub(super) fn export(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        name: &str,
+        options: ExportOptions,
+        target: &Path,
+    ) {
         let Some(entry) = self.workspace.entry(root) else {
             return;
         };
         let Ok(store) = &entry.store else { return };
-        let Converted { bundle, notes } = Bundle::collect(store, &entry.state, path, with_secrets);
-        match std::fs::write(target, bundle.to_json()) {
-            Ok(()) => self
-                .toasts
-                .info(format!("Exported to {}", target.display())),
+        let converted = Bundle::collect(store, &entry.state, path, options.with_secrets);
+        let (text, environments, notes) = match options.format {
+            Format::Askpad => (converted.bundle.to_json(), Vec::new(), converted.notes),
+            Format::Postman => {
+                let environments = postman_environments(&converted.bundle);
+                let (text, notes) = postman_collection(converted, name);
+                (text, environments, notes)
+            }
+        };
+        let written = std::fs::write(target, text).and_then(|()| {
+            environments
+                .iter()
+                .try_for_each(|(name, text)| write_beside(target, name, text))
+        });
+        match written {
+            Ok(()) => self.toasts.info(match environments.len() {
+                0 => format!("Exported to {}", target.display()),
+                1 => format!("Exported to {} and an environment file", target.display()),
+                n => format!("Exported to {} and {n} environment files", target.display()),
+            }),
             Err(error) => self
                 .toasts
                 .error(format!("Could not write {}: {error}", target.display())),
@@ -188,6 +224,23 @@ impl App {
     }
 }
 
+/// Writes a file next to another one and never replaces an existing file, since
+/// the user was not asked about it.
+fn write_beside(target: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    let mut number = 1;
+    loop {
+        let name = match number {
+            1 => name.to_owned(),
+            _ => name.replacen('.', &format!("-{number}."), 1),
+        };
+        match File::create_new(target.with_file_name(name)) {
+            Ok(mut file) => return file.write_all(text.as_bytes()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn read_file(path: &Path) -> Result<Converted, String> {
     let name = path.display();
     let describe = |error: std::io::Error| format!("Could not read {name}: {error}");
@@ -197,4 +250,21 @@ fn read_file(path: &Path) -> Result<Converted, String> {
     let bytes = std::fs::read(path).map_err(describe)?;
     let text = String::from_utf8(bytes).map_err(|_| format!("{name} is not a text file"))?;
     import::read(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_beside_the_export_are_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("api.json");
+        for text in ["one", "two"] {
+            write_beside(&target, "dev.postman_environment.json", text).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("dev.postman_environment.json"), "one");
+        assert_eq!(read("dev-2.postman_environment.json"), "two");
+    }
 }

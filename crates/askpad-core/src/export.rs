@@ -1,0 +1,507 @@
+//! Writes a collection in the format of Postman (v2.1).
+
+use std::fmt::Write as _;
+
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::{
+    bundle::{Bundle, Converted, Item, Settings},
+    import::common::{Notes, map_request, map_variables},
+    model::{ApiKeyPlacement, Auth, Body, Environment, KeyValue, PartValue, Request, Variable},
+    url::encode_pairs,
+};
+
+const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
+
+/// Returns the collection and the names of what was left out. The name is used
+/// for a bundle that is only a part of a collection.
+pub fn postman_collection(converted: Converted, name: &str) -> (String, Vec<String>) {
+    let Converted { bundle, mut notes } = converted;
+    let mut missing = Notes::default();
+    let settings = bundle.collection.unwrap_or_default();
+    let mut json = json!({
+        "info": {
+            "_postman_id": Uuid::new_v4(),
+            "name": if settings.name.is_empty() { name } else { &settings.name },
+            "schema": SCHEMA,
+        },
+        "item": items(&bundle.items, &settings, &mut missing),
+    });
+    if !settings.variables.is_empty() {
+        json["variable"] = settings.variables.iter().map(variable).collect();
+    }
+    if let Some(auth) = auth(&settings.auth) {
+        json["auth"] = auth;
+    }
+    notes.extend(missing.into_lines());
+    (pretty(&json), notes)
+}
+
+pub fn postman_environment(environment: &Environment) -> String {
+    let values: Value = environment
+        .variables
+        .iter()
+        .map(|row| {
+            json!({
+                "key": row.name,
+                "value": guid(&row.value),
+                "type": if row.secret { "secret" } else { "default" },
+                "enabled": row.enabled,
+            })
+        })
+        .collect();
+    pretty(&json!({
+        "id": Uuid::new_v4(),
+        "name": environment.name,
+        "values": values,
+        "_postman_variable_scope": "environment",
+    }))
+}
+
+/// The environments of a bundle with a name for each file.
+pub fn postman_environments(bundle: &Bundle) -> Vec<(String, String)> {
+    let environments = bundle.environments.iter();
+    environments
+        .map(|environment| {
+            let name = crate::storage::slug(&environment.name);
+            (
+                format!("{name}.postman_environment.json"),
+                postman_environment(environment),
+            )
+        })
+        .collect()
+}
+
+fn pretty(json: &Value) -> String {
+    let mut text = serde_json::to_string_pretty(json).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+fn guid(text: &str) -> String {
+    map_variables(text, |name| (name == "$uuid").then(|| "{{$guid}}".into()))
+}
+
+fn variable(row: &Variable) -> Value {
+    let mut json = json!({ "key": row.name, "value": guid(&row.value) });
+    if row.secret {
+        json["type"] = "secret".into();
+    }
+    if !row.enabled {
+        json["disabled"] = true.into();
+    }
+    json
+}
+
+fn items(items: &[Item], settings: &Settings, notes: &mut Notes) -> Value {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Folder { name, items: inner } => {
+                Some(json!({ "name": name, "item": self::items(inner, settings, notes) }))
+            }
+            Item::Request(request) if request.is_websocket() => {
+                notes.add("WebSocket requests", &request.name);
+                None
+            }
+            Item::Request(request) => Some(self::request(request, settings, notes)),
+        })
+        .collect()
+}
+
+fn request(original: &Request, settings: &Settings, notes: &mut Notes) -> Value {
+    let mut request = original.clone();
+    fill_own_variables(&mut request);
+    map_request(&mut request, &mut |text| guid(text));
+    if !request.captures.is_empty() {
+        notes.add("Rules that take values from responses", &request.name);
+    }
+    if request.options.timeout_seconds > 0 {
+        notes.add("Timeouts", &request.name);
+    }
+
+    let own = |name: &str| {
+        let is_same = |own: &KeyValue| own.enabled && own.name.trim().eq_ignore_ascii_case(name);
+        request.headers.iter().any(is_same)
+    };
+    let shared = settings
+        .headers
+        .iter()
+        .filter(|header| header.enabled && !own(header.name.trim()));
+    let headers: Value = shared.chain(&request.headers).map(row).collect();
+
+    let mut json = json!({
+        "method": request.method,
+        "header": headers,
+        "url": url(&request),
+    });
+    if let Some(auth) = auth(&request.auth) {
+        json["auth"] = auth;
+    }
+    if let Some(body) = body(&request.body) {
+        json["body"] = body;
+    }
+    if let Body::Text { content_type, .. } | Body::File { content_type, .. } = &request.body
+        && !content_type.is_empty()
+        && !own("content-type")
+        && let Some(headers) = json["header"].as_array_mut()
+    {
+        headers.push(json!({ "key": "Content-Type", "value": content_type }));
+    }
+
+    let mut item = json!({ "name": request.name, "request": json, "response": [] });
+    let mut behavior = Map::new();
+    if !request.options.follow_redirects {
+        behavior.insert("followRedirects".into(), false.into());
+    }
+    if !request.options.verify_certificates {
+        behavior.insert("strictSSL".into(), false.into());
+    }
+    if !request.options.use_cookies {
+        behavior.insert("disableCookies".into(), true.into());
+    }
+    if !behavior.is_empty() {
+        item["protocolProfileBehavior"] = behavior.into();
+    }
+    item
+}
+
+/// Postman has no variables for one request, so their values are written out.
+fn fill_own_variables(request: &mut Request) {
+    let variables: Vec<_> = std::mem::take(&mut request.variables)
+        .into_iter()
+        .filter(|variable| variable.enabled)
+        .collect();
+    // Variables can name each other. A few rounds are enough, also for a cycle.
+    for _ in 0..5 {
+        map_request(request, &mut |text| {
+            map_variables(text, |name| {
+                let variable = variables.iter().rev().find(|v| v.name.trim() == name)?;
+                Some(variable.value.clone())
+            })
+        });
+    }
+}
+
+fn row(row: &KeyValue) -> Value {
+    let mut json = json!({ "key": row.name, "value": row.value });
+    if !row.enabled {
+        json["disabled"] = true.into();
+    }
+    json
+}
+
+fn url(request: &Request) -> Value {
+    let base = request.url.trim();
+    let active = request.params.iter().filter(|param| param.enabled);
+    let query = encode_pairs(active.map(|param| (param.name.as_str(), param.value.as_str())));
+    let query = query.replace("%7B%7B", "{{").replace("%7D%7D", "}}");
+    let raw = match (query.is_empty(), base.contains('?')) {
+        (true, _) => base.to_owned(),
+        (false, true) => format!("{base}&{query}"),
+        (false, false) => format!("{base}?{query}"),
+    };
+    let mut json = json!({ "raw": raw });
+    let mut rest = base.split(['?', '#']).next().unwrap_or_default();
+    if let Some((protocol, after)) = rest.split_once("://") {
+        json["protocol"] = protocol.into();
+        rest = after;
+    }
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = match host.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            json["port"] = port.into();
+            host
+        }
+        _ => host,
+    };
+    json["host"] = if host.contains("{{") {
+        json!([host])
+    } else {
+        host.split('.').collect()
+    };
+    if !path.is_empty() {
+        json["path"] = path.split('/').collect();
+    }
+    if !request.params.is_empty() {
+        json["query"] = request
+            .params
+            .iter()
+            .map(|param| {
+                let mut json = row(param);
+                // Postman sends these as they are, so they must be encoded here.
+                for (key, text) in [("key", &param.name), ("value", &param.value)] {
+                    json[key] = encode_reserved(text).into();
+                }
+                json
+            })
+            .collect();
+    }
+    json
+}
+
+fn encode_reserved(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '%' | '&' | '#' | '+' => {
+                let _ = write!(out, "%{:02X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn auth(auth: &Auth) -> Option<Value> {
+    let settings = |kind: &str, pairs: &[(&str, &str)]| {
+        let list: Value = pairs
+            .iter()
+            .map(|(key, value)| json!({ "key": key, "value": value, "type": "string" }))
+            .collect();
+        let mut json = json!({ "type": kind });
+        json[kind] = list;
+        json
+    };
+    Some(match auth {
+        Auth::Inherit => return None,
+        Auth::None => json!({ "type": "noauth" }),
+        Auth::Bearer { token } => settings("bearer", &[("token", token)]),
+        Auth::Basic { username, password } => {
+            settings("basic", &[("username", username), ("password", password)])
+        }
+        Auth::ApiKey {
+            name,
+            value,
+            placement,
+        } => {
+            let place = match placement {
+                ApiKeyPlacement::Header => "header",
+                ApiKeyPlacement::Query => "query",
+            };
+            settings("apikey", &[("key", name), ("value", value), ("in", place)])
+        }
+    })
+}
+
+fn body(body: &Body) -> Option<Value> {
+    let raw = |text: &str, language: &str| {
+        json!({
+            "mode": "raw",
+            "raw": text,
+            "options": { "raw": { "language": language } },
+        })
+    };
+    Some(match body {
+        Body::None | Body::WebSocket { .. } => return None,
+        Body::Json { text } => raw(text, "json"),
+        Body::Text { text, content_type } => {
+            let language = if content_type.contains("xml") {
+                "xml"
+            } else if content_type.contains("html") {
+                "html"
+            } else {
+                "text"
+            };
+            raw(text, language)
+        }
+        Body::GraphQl { query, variables } => json!({
+            "mode": "graphql",
+            "graphql": { "query": query, "variables": variables },
+        }),
+        Body::Form { fields } => json!({
+            "mode": "urlencoded",
+            "urlencoded": fields.iter().map(row).collect::<Value>(),
+        }),
+        Body::Multipart { parts } => {
+            let parts: Value = parts
+                .iter()
+                .map(|part| {
+                    let mut json = match &part.value {
+                        PartValue::Text(text) => {
+                            json!({ "key": part.name, "value": text, "type": "text" })
+                        }
+                        PartValue::File(path) => {
+                            json!({ "key": part.name, "type": "file", "src": path })
+                        }
+                    };
+                    if !part.content_type.is_empty() {
+                        json["contentType"] = part.content_type.clone().into();
+                    }
+                    if !part.enabled {
+                        json["disabled"] = true.into();
+                    }
+                    json
+                })
+                .collect();
+            json!({ "mode": "formdata", "formdata": parts })
+        }
+        Body::File { path, .. } => json!({ "mode": "file", "file": { "src": path } }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        import,
+        model::{Message, Part},
+    };
+
+    fn converted(items: Vec<Item>, settings: Settings) -> Converted {
+        Converted {
+            bundle: Bundle {
+                collection: Some(settings),
+                items,
+                ..Bundle::default()
+            },
+            notes: Vec::new(),
+        }
+    }
+
+    fn request(name: &str, body: Body) -> Item {
+        Item::Request(Box::new(Request {
+            name: name.into(),
+            method: "POST".into(),
+            url: "https://api.a.io:81/v1/{{id}}".into(),
+            params: vec![
+                KeyValue::new("q", "a b&c+%{{x}}"),
+                KeyValue {
+                    enabled: false,
+                    ..KeyValue::new("off", "1")
+                },
+            ],
+            headers: vec![KeyValue::new("X-A", "1")],
+            body,
+            ..Request::default()
+        }))
+    }
+
+    #[test]
+    fn postman_files_can_be_read_again() {
+        let part = |value| Part {
+            name: "p".into(),
+            value,
+            content_type: "text/csv".into(),
+            enabled: false,
+        };
+        let items = vec![
+            request("json", Body::Json { text: "{}".into() }),
+            Item::Folder {
+                name: "F".into(),
+                items: vec![
+                    request("none", Body::None),
+                    request(
+                        "form",
+                        Body::Form {
+                            fields: vec![KeyValue::new("a", "b&c")],
+                        },
+                    ),
+                    request(
+                        "text",
+                        Body::Text {
+                            text: "<a/>".into(),
+                            content_type: "text/xml".into(),
+                        },
+                    ),
+                    request(
+                        "graphql",
+                        Body::GraphQl {
+                            query: "{a}".into(),
+                            variables: "{}".into(),
+                        },
+                    ),
+                    request(
+                        "multipart",
+                        Body::Multipart {
+                            parts: vec![
+                                part(PartValue::Text("x".into())),
+                                part(PartValue::File("/x".into())),
+                            ],
+                        },
+                    ),
+                ],
+            },
+        ];
+        let settings = Settings {
+            name: "Api".into(),
+            variables: vec![Variable {
+                secret: true,
+                ..Variable::new("token", "")
+            }],
+            headers: Vec::new(),
+            auth: Auth::Bearer {
+                token: "{{token}}".into(),
+            },
+        };
+        let original = converted(items, settings);
+        let (text, notes) = postman_collection(original.clone(), "");
+        assert_eq!(notes, [""; 0]);
+        assert_eq!(import::read(&text).unwrap(), original);
+    }
+
+    #[test]
+    fn what_postman_does_not_know_is_filled_in_or_reported() {
+        let mut item = request("a", Body::None);
+        if let Item::Request(request) = &mut item {
+            request.variables = vec![Variable::new("id", "{{x}}7"), Variable::new("x", "{{x}}")];
+            request.headers = vec![KeyValue::new("x-team", "own")];
+            request.auth = Auth::None;
+            request.options.timeout_seconds = 5;
+            request.options.use_cookies = false;
+        }
+        let socket = Body::WebSocket {
+            messages: vec![Message::default()],
+        };
+        let settings = Settings {
+            headers: vec![
+                KeyValue::new("X-Team", "all"),
+                KeyValue::new("X-B", "{{$uuid}}"),
+            ],
+            ..Settings::default()
+        };
+        let items = vec![item, request("socket", socket), request("b", Body::None)];
+        let (text, notes) = postman_collection(converted(items, settings), "Part");
+        assert_eq!(notes, ["Timeouts: a", "WebSocket requests: socket"]);
+        let json: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["info"]["name"], "Part");
+        let first = &json["item"][0]["request"];
+        assert!(
+            first["url"]["raw"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://api.a.io:81/v1/{{x}}7?")
+        );
+        assert_eq!(first["header"].as_array().unwrap().len(), 2);
+        assert_eq!(first["auth"]["type"], "noauth");
+        assert_eq!(
+            json["item"][0]["protocolProfileBehavior"]["disableCookies"],
+            true
+        );
+        assert_eq!(json["item"][1]["name"], "b");
+        assert_eq!(
+            json["item"][1]["request"]["header"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn environments_are_written() {
+        let mut dev = Environment::new("Dev / EU");
+        dev.variables = vec![Variable::new("host", "a.io")];
+        let bundle = Bundle {
+            environments: vec![dev.clone()],
+            ..Bundle::default()
+        };
+        let files = postman_environments(&bundle);
+        assert_eq!(files[0].0, "dev-eu.postman_environment.json");
+        assert_eq!(
+            import::read(&files[0].1).unwrap().bundle.environments,
+            [dev]
+        );
+    }
+}

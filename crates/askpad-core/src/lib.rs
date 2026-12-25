@@ -6,6 +6,7 @@ pub mod codegen;
 pub mod cookies;
 pub mod decode;
 pub mod document;
+pub mod export;
 pub mod history;
 pub mod http;
 pub mod import;
