@@ -5,14 +5,14 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    Notes, Parent, as_text, content_type, drop_content_type, is_set, list, map_auth, map_request,
-    path_params, percent_decoded, text, text_body,
+    Notes, Parent, as_text, content_type, drop_content_type, finish_oauth2, is_set, list, map_auth,
+    map_request, map_settings, path_params, percent_decoded, text, text_body,
 };
 use crate::{
     bundle::{Bundle, Converted, Item, Settings, or_untitled},
     model::{
-        ApiKeyPlacement, Auth, Body, Environment, KeyValue, Message, Part, PartValue, Request,
-        Variable,
+        ApiKeyPlacement, Auth, Body, ClientAuth, Environment, Grant, KeyValue, Message, OAuth2,
+        Part, PartValue, Request, Variable,
     },
     url::split_query,
 };
@@ -182,14 +182,21 @@ fn items(json: &Value, path: &str, parent: &Parent, notes: &mut Notes) -> Vec<It
             .all(|key| node.get(key).is_none());
         if is_folder {
             note_extras(node, &place, notes);
+            let mut auth = auth(&node["authentication"], &place, notes).unwrap_or_default();
+            let mut headers = rows(&node["headers"]);
+            map_settings(&mut headers, &mut auth, &mut |text| {
+                *text = convert_text(text, &place, notes);
+            });
             let parent = parent.child(
-                auth(&node["authentication"], &place, notes),
-                rows(&node["headers"]),
+                Some(auth.clone()).filter(|auth| !auth.is_inherited()),
+                &headers,
                 variables(&json!({ "data": node["environment"] }), &place, notes),
             );
             let items_inside = self::items(&node["children"], &format!("{place}/"), &parent, notes);
             items.push(Item::Folder {
                 name,
+                headers,
+                auth,
                 items: items_inside,
             });
             continue;
@@ -199,9 +206,8 @@ fn items(json: &Value, path: &str, parent: &Parent, notes: &mut Notes) -> Vec<It
         };
         note_extras(node, &place, notes);
         let mut request = request(node, name, body, &place, notes);
-        parent.apply(&mut request, |request| {
-            map_request(request, &mut |text| convert_text(text, &place, notes));
-        });
+        map_request(&mut request, &mut |text| convert_text(text, &place, notes));
+        parent.add_variables(&mut request);
         items.push(Item::Request(Box::new(request)));
     }
     items
@@ -403,6 +409,9 @@ fn auth(json: &Value, place: &str, notes: &mut Notes) -> Option<Auth> {
                 placement: ApiKeyPlacement::Header,
             },
         },
+        "oauth2" if !value("accessTokenUrl").is_empty() => {
+            oauth2(json, place, notes).map_or(Auth::None, Auth::OAuth2)
+        }
         "oauth2" if !value("accessToken").is_empty() => {
             notes.add("OAuth 2 settings (the current token was kept)", place);
             Auth::Bearer {
@@ -414,6 +423,40 @@ fn auth(json: &Value, place: &str, notes: &mut Notes) -> Option<Auth> {
             Auth::None
         }
     })
+}
+
+/// `None` for a way to get a token that askpad does not have.
+fn oauth2(json: &Value, place: &str, notes: &mut Notes) -> Option<Box<OAuth2>> {
+    let value = |key: &str| text(json, key);
+    let grant = match &*value("grantType") {
+        "client_credentials" => Grant::ClientCredentials,
+        "" | "authorization_code" => Grant::AuthorizationCode,
+        other => {
+            notes.add(format!("OAuth 2 with the grant {other}"), place);
+            return None;
+        }
+    };
+    let extra = ["audience", "resource"].map(|name| KeyValue::new(name, value(name)));
+    let mut settings = OAuth2 {
+        grant,
+        token_url: value("accessTokenUrl"),
+        authorization_url: value("authorizationUrl"),
+        client_id: value("clientId"),
+        client_secret: value("clientSecret"),
+        scope: value("scope"),
+        client_auth: if is_set(json, "credentialsInBody") {
+            ClientAuth::Body
+        } else {
+            ClientAuth::Basic
+        },
+        redirect_url: value("redirectUrl"),
+        extra: extra
+            .into_iter()
+            .filter(|row| !row.value.is_empty())
+            .collect(),
+    };
+    finish_oauth2(&mut settings, place, notes);
+    Some(Box::new(settings))
 }
 
 /// Turns `{{ _.name }}` into `{{name}}` and the tags that askpad knows into
@@ -510,8 +553,8 @@ fn merge(all: Vec<Converted>) -> Converted {
         let settings = bundle.collection.unwrap_or_default();
         let mut items = bundle.items;
         let parent = Parent {
-            auth: Some(settings.auth).filter(|auth| *auth != Auth::Inherit),
-            headers: settings.headers,
+            auth: Some(settings.auth.clone()).filter(|auth| !auth.is_inherited()),
+            headers: settings.headers.clone(),
             variables: settings.variables,
         };
         parent.apply_to_items(&mut items);
@@ -521,6 +564,8 @@ fn merge(all: Vec<Converted>) -> Converted {
         }
         merged.bundle.items.push(Item::Folder {
             name: settings.name,
+            headers: settings.headers,
+            auth: settings.auth,
             items,
         });
         merged.notes.extend(notes);
@@ -716,13 +761,13 @@ environments:
         let orders = folder(&bundle.items, 0);
         let create = request_at(orders, 0);
         assert_eq!(create.url, "{{base}}/{{path}}");
-        assert_eq!(
-            create.auth,
-            Auth::Bearer {
-                token: "{{auth.token}}".into()
-            }
-        );
-        assert_eq!(create.headers, [KeyValue::new("X-Folder", "yes")]);
+        assert_eq!((&create.auth, create.headers.len()), (&Auth::Inherit, 0));
+        let Item::Folder { headers, auth, .. } = &bundle.items[0] else {
+            panic!("not a folder");
+        };
+        let token = "{{auth.token}}".into();
+        assert_eq!(*auth, Auth::Bearer { token });
+        assert_eq!(*headers, [KeyValue::new("X-Folder", "yes")]);
         let names: Vec<_> = create.variables.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["shop", "path"]);
         let Body::Json { text } = &create.body else {
@@ -837,6 +882,34 @@ environments:
     }
 
     #[test]
+    fn folders_keep_their_settings_and_requests_get_the_variables_for_them() {
+        let resources = json!([
+            { "_id": "w", "_type": "workspace", "name": "W" },
+            { "_id": "f", "_type": "request_group", "parentId": "w", "name": "F",
+              "environment": { "key": "{{ _.part }}", "part": "1", "unused": "2", "team": "a" },
+              "authentication": { "type": "bearer", "token": "{{ _.key }}" },
+              "headers": [
+                  { "name": "X-Team", "value": "{{ _.team }}" },
+                  { "name": "X-Off", "value": "{{ _.unused }}", "disabled": true },
+              ] },
+            { "_id": "r", "_type": "request", "parentId": "f", "name": "R", "method": "GET", "url": "a.io" },
+        ]);
+        let bundle = v4(&resources).bundle;
+        let Item::Folder { headers, auth, .. } = &bundle.items[0] else {
+            panic!("not a folder");
+        };
+        let token = "{{key}}".into();
+        assert_eq!(*auth, Auth::Bearer { token });
+        assert_eq!(headers[0], KeyValue::new("X-Team", "{{team}}"));
+        assert!(!headers[1].enabled);
+        let request = request_at(folder(&bundle.items, 0), 0);
+        assert_eq!((&request.auth, request.headers.len()), (&Auth::Inherit, 0));
+        let mut names: Vec<_> = request.variables.iter().map(|v| v.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["key", "part", "team"]);
+    }
+
+    #[test]
     fn reads_environments_and_refuses_other_files() {
         let text = "type: environment.insomnia.rest/5.0\nname: E\nenvironments:\n  name: Base\n  \
                     data: {a: 1, b: 2}\n  subEnvironments:\n    - {name: Dev, data: {b: 3}}\n";
@@ -868,6 +941,38 @@ environments:
         assert_eq!(read(json!({ "type": "ntlm" })), Some(Auth::None));
         assert_eq!(read(json!({})), None);
         assert_eq!(notes.into_lines(), ["Auth of the type ntlm: a"]);
+    }
+
+    #[test]
+    fn oauth2_settings_are_kept() {
+        let json = json!({
+            "type": "oauth2",
+            "grantType": "authorization_code",
+            "accessTokenUrl": "https://a.io/token",
+            "authorizationUrl": "https://a.io/authorize",
+            "clientId": "me",
+            "clientSecret": "{{ _.secret }}",
+            "credentialsInBody": true,
+            "audience": "x",
+            "resource": "",
+            "redirectUrl": "http://localhost:7000/cb",
+            "usePkce": false,
+        });
+        let mut notes = Notes::default();
+        let expected = OAuth2 {
+            grant: Grant::AuthorizationCode,
+            token_url: "https://a.io/token".into(),
+            authorization_url: "https://a.io/authorize".into(),
+            client_id: "me".into(),
+            client_secret: "{{ _.secret }}".into(),
+            client_auth: ClientAuth::Body,
+            redirect_url: "http://localhost:7000/cb".into(),
+            extra: vec![KeyValue::new("audience", "x")],
+            ..OAuth2::default()
+        };
+        let found = auth(&json, "a", &mut notes);
+        assert_eq!(found, Some(Auth::OAuth2(Box::new(expected))));
+        assert_eq!(notes.into_lines(), [""; 0]);
     }
 
     #[test]

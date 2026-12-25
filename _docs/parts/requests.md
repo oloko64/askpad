@@ -8,12 +8,30 @@
 | Filling a request with its collection and variables | [resolve.rs](../../crates/askpad-core/src/resolve.rs) |
 | Splitting a typed address and building the final one | [url.rs](../../crates/askpad-core/src/url.rs) |
 | Sending, downloads, canceling | [http.rs](../../crates/askpad-core/src/http.rs) (`Engine`), [prepare.rs](../../crates/askpad-core/src/prepare.rs) |
-| Values taken from responses | [capture.rs](../../crates/askpad-core/src/capture.rs), `App::capture` in [app.rs](../../crates/askpad/src/app.rs) |
+| Values taken from responses | [capture.rs](../../crates/askpad-core/src/capture.rs), [app/captures.rs](../../crates/askpad/src/app/captures.rs) |
+| Filtering JSON, and the path of a value | [filter.rs](../../crates/askpad-core/src/filter.rs), [locate.rs](../../crates/askpad-core/src/locate.rs), [json_filter.rs](../../crates/askpad/src/json_filter.rs) |
+| Tokens of OAuth 2 | [oauth/](../../crates/askpad-core/src/oauth/mod.rs) (`Tokens`, `TokenSource`), [token_panel.rs](../../crates/askpad/src/token_panel.rs), [app/tokens.rs](../../crates/askpad/src/app/tokens.rs) |
 | WebSocket | [socket.rs](../../crates/askpad-core/src/socket.rs), [socket_panel.rs](../../crates/askpad/src/socket_panel.rs) |
+| Server-sent events | [stream.rs](../../crates/askpad-core/src/stream.rs), the parser in [sse.rs](../../crates/askpad-core/src/sse.rs), [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) |
+| The log of a connection, and its limits | [log.rs](../../crates/askpad-core/src/log.rs), [message_list.rs](../../crates/askpad/src/message_list.rs) |
 | Decompressing and decoding a response | [decode.rs](../../crates/askpad-core/src/decode.rs), [json.rs](../../crates/askpad-core/src/json.rs), [document.rs](../../crates/askpad-core/src/document.rs) |
+| Images in a response | [picture.rs](../../crates/askpad-core/src/picture.rs) |
 | Cookies, history | [cookies.rs](../../crates/askpad-core/src/cookies.rs), [history.rs](../../crates/askpad-core/src/history.rs), [cookie_window.rs](../../crates/askpad/src/cookie_window.rs), [history_window.rs](../../crates/askpad/src/history_window.rs) |
 
-**Sending.** `Tab::send` → `resolve` (settings of the collection, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
+**Sending.** `Tab::send` → `resolve` (settings of the collection and its folders from `App::context`, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
+
+**Auth and headers from outside.** The innermost folder wins, then the collection. `tab::Context::collection` has them merged, `inherited_auth` says where the auth comes from, and `problem` blocks sending and copying code if a folder cannot be read. `App::move_item` tells the user when a move changes them.
+
+**OAuth 2.** `Auth::OAuth2` only says how to get a token.
+
+- `prepare` puts `oauth::PLACEHOLDER` into the `Authorization` header and a `TokenSource` into `PreparedRequest::token`. `Tab::prepare` connects it with the tokens of the collection. A header that was typed by hand wins, and then there is no `TokenSource`.
+- `Trip::authorize` replaces the placeholder in the task of the engine, before the request is sent. `TokenSource::access` uses the known token, or gets a new one first. The call to the token server runs in a task of its own, so canceling the send does not lose a new refresh token. One lock per `Key` lets requests at the same time share one refresh.
+- A `Key` is a hash of the filled-in settings and the environment, so another environment or setting never gets the token.
+- A send never opens the browser. If a login is needed, the error has `NEEDS_LOGIN`, and the response shows "Get token". `Engine::get_token` does the login: `Event::LoginStarted` has the address for the browser, `Event::TokenReceived` is the end. `Event::TokensChanged` says that a send got a token that must be saved.
+- `Login` listens only on this computer, and only until the answer with the right `state`.
+- A login goes only to servers that the user confirmed (`TokenSource::unconfirmed`, `Tokens::allow`). The core checks it again, so a new way to send cannot forget it. The first click on "Get token" is enough for servers with https.
+- `Connection::post_form` uses the certificates of the request, but no cookies, and follows no redirect. Only `error` and `error_description` of an answer are shown, without the secrets that were sent.
+- After a 401, askpad only offers a new token. It never sends the request again by itself.
 
 **Client certificates.** `Tab::prepare` adds the ones that the request can use. See [certificates.md](certificates.md).
 
@@ -21,9 +39,19 @@
 
 **Hidden values.** `Resolver::preview` puts `HIDDEN` in the place of secrets, and `with_dots` makes that readable. Use it for everything that is only shown. Lists use `reveal_button` and `DOTS` from [fields.rs](../../crates/askpad/src/fields.rs), and `is_secret_header` decides which headers of a response are hidden.
 
-**Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file.
+**Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file. `capture::find` copies numbers, lists and objects from the text of the response, because `serde_json::Value` rounds large and exact numbers. "Use as variable…" adds a rule and runs only that one (`App::use_as_variable`). If the request changed since it was sent, or the response is from the history, it only adds the rule.
 
-**History.** It keeps requests without the values of their secrets.
+**Formatting JSON.** `json::reindent` limits how deep and how much it indents (`MAX_INDENTED_DEPTH`, `MAX_INDENTS`). Otherwise a small body with many levels would fill the memory. Deeper lines keep their line breaks, and no value changes.
+
+**Places in JSON.** `location_at` finds the path of a byte offset, and `ranges_of` finds the places of many paths in one pass. Both work on the text, so nothing is rounded, and both take the last of two equal names, as `serde_json` does. `location_at` must not call itself for each level, because a response can be nested deeper than the stack allows.
+
+**The filter.** `Filter` has a thread that reads the body once and answers only the newest path. It cuts the matches out of the text, at most 10,000. `Matches::location` turns a path in the matches into the path in the body. The filter works on the formatted body and is not saved.
+
+**Server-sent events.** If the response has the type `text/event-stream`, `Engine` reports `Event::Streaming` instead of `Event::Finished`, as soon as the headers are there. From then on, the `Stream` in it owns the connection: `stop` or dropping it ends the task, and `Engine::cancel` no longer does. The timeout (`Limit`) counts until then, and for other responses until the end of the body. `StreamDecoder` decompresses each part as it arrives. askpad never connects again by itself.
+
+**Images.** `picture::read` finds the format from the first bytes, because servers often send the wrong type. If it finds an image, the body has no text. The bytes can come from a hostile server, so the limits are set before anything is decoded. Pictures are kept with at most 4,096 pixels on a side, and `ResponseBody::bytes` stays as it was received.
+
+**History.** It keeps requests without the values of their secrets, and only text bodies of responses.
 
 ## Add a built-in variable
 

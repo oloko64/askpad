@@ -3,13 +3,14 @@
 use serde_json::Value;
 
 use super::common::{
-    Notes, content_type, convert_generated, decoded, drop_content_type, is_set, list, map_request,
-    path_params, text, text_body,
+    Notes, content_type, convert_generated, decoded, drop_content_type, finish_oauth2, is_set,
+    list, map_auth, map_request, path_params, text, text_body,
 };
 use crate::{
     bundle::{Bundle, Converted, Item, Settings, or_untitled},
     model::{
-        ApiKeyPlacement, Auth, Body, Environment, KeyValue, Part, PartValue, Request, Variable,
+        ApiKeyPlacement, Auth, Body, ClientAuth, Environment, Grant, KeyValue, OAuth2, Part,
+        PartValue, Request, Variable,
     },
     url::split_query,
 };
@@ -47,7 +48,7 @@ pub fn collection(json: &Value) -> Converted {
         variable.value = convert_generated(&variable.value, &name, &mut notes);
     }
     let bundle = Bundle {
-        items: items(&json["item"], "", None, &mut notes),
+        items: items(&json["item"], "", &mut notes),
         collection: Some(Settings {
             name,
             variables,
@@ -74,8 +75,7 @@ fn variable(json: &Value) -> Variable {
     }
 }
 
-/// `folder_auth` comes from the closest folder that has one.
-fn items(json: &Value, path: &str, folder_auth: Option<&Auth>, notes: &mut Notes) -> Vec<Item> {
+fn items(json: &Value, path: &str, notes: &mut Notes) -> Vec<Item> {
     list(json)
         .iter()
         .map(|item| {
@@ -84,17 +84,18 @@ fn items(json: &Value, path: &str, folder_auth: Option<&Auth>, notes: &mut Notes
             let place = format!("{path}{name}");
             note_extras(item, &place, notes);
             if item["item"].is_array() {
-                let own = auth(&item["auth"], &place, notes);
-                let auth = own.as_ref().or(folder_auth);
-                let items = items(&item["item"], &format!("{place}/"), auth, notes);
-                return Item::Folder { name, items };
+                let mut auth = auth(&item["auth"], &place, notes).unwrap_or_default();
+                map_auth(&mut auth, &mut |text| {
+                    *text = convert_generated(text, &place, notes);
+                });
+                return Item::Folder {
+                    name,
+                    headers: Vec::new(),
+                    auth,
+                    items: items(&item["item"], &format!("{place}/"), notes),
+                };
             }
             let mut request = request(item, name, &place, notes);
-            if request.auth == Auth::Inherit
-                && let Some(auth) = folder_auth
-            {
-                request.auth = auth.clone();
-            }
             map_request(&mut request, &mut |text| {
                 convert_generated(text, &place, notes)
             });
@@ -324,6 +325,9 @@ fn auth(json: &Value, place: &str, notes: &mut Notes) -> Option<Auth> {
                 ApiKeyPlacement::Header
             },
         },
+        "oauth2" if !value("accessTokenUrl").is_empty() => {
+            oauth2(&json[kind], &value, place, notes).map_or(Auth::None, Auth::OAuth2)
+        }
         "oauth2" if !value("accessToken").is_empty() => {
             notes.add("OAuth 2 settings (the current token was kept)", place);
             Auth::Bearer {
@@ -335,6 +339,78 @@ fn auth(json: &Value, place: &str, notes: &mut Notes) -> Option<Auth> {
             Auth::None
         }
     })
+}
+
+/// `None` for a way to get a token that askpad does not have.
+fn oauth2(
+    json: &Value,
+    value: &dyn Fn(&str) -> String,
+    place: &str,
+    notes: &mut Notes,
+) -> Option<Box<OAuth2>> {
+    let grant = match &*value("grant_type") {
+        "client_credentials" => Grant::ClientCredentials,
+        // Postman only writes its default after it was chosen by hand.
+        "" | "authorization_code" | "authorization_code_with_pkce" => Grant::AuthorizationCode,
+        other => {
+            notes.add(format!("OAuth 2 with the grant {other}"), place);
+            return None;
+        }
+    };
+    let mut extra = Vec::new();
+    for name in ["audience", "resource"] {
+        if !value(name).is_empty() {
+            extra.push(KeyValue::new(name, value(name)));
+        }
+    }
+    let rows = |key: &str| {
+        let list = match json.as_array() {
+            Some(list) => list.iter().find(|entry| entry["key"] == key)?.get("value"),
+            None => json.get(key),
+        };
+        list?.as_array().cloned()
+    };
+    let is_login = grant == Grant::AuthorizationCode;
+    let login = rows("authRequestParams").filter(|_| is_login);
+    for row in rows("tokenRequestParams")
+        .into_iter()
+        .chain(login)
+        .flatten()
+    {
+        let is_enabled = row["enabled"].as_bool().unwrap_or(true);
+        let name = text(&row, "key");
+        if !is_enabled || name.is_empty() {
+            continue;
+        }
+        if row["send_as"] == "request_header" {
+            notes.add("Headers for the token server of OAuth 2", place);
+        } else if !extra.iter().any(|other| other.name == name) {
+            extra.push(KeyValue::new(name, text(&row, "value")));
+        }
+    }
+    if value("addTokenTo") == "queryParams" {
+        notes.add(
+            "The OAuth 2 token in the address (it is sent in a header)",
+            place,
+        );
+    }
+    let mut settings = OAuth2 {
+        grant,
+        token_url: value("accessTokenUrl"),
+        authorization_url: value("authUrl"),
+        client_id: value("clientId"),
+        client_secret: value("clientSecret"),
+        scope: value("scope"),
+        client_auth: if value("client_authentication") == "body" {
+            ClientAuth::Body
+        } else {
+            ClientAuth::Basic
+        },
+        redirect_url: value("redirect_uri"),
+        extra,
+    };
+    finish_oauth2(&mut settings, place, notes);
+    Some(Box::new(settings))
 }
 
 #[cfg(test)]
@@ -444,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_pass_on_their_auth() {
+    fn folders_keep_their_auth() {
         let json = json!({
             "info": { "name": "Api", "schema": "https://schema.getpostman.com/json/collection/v2.0.0/" },
             "auth": { "type": "apikey", "apikey": { "key": "k", "value": "v", "in": "query" } },
@@ -471,7 +547,14 @@ mod tests {
             [Variable::new("base", "a.io"), Variable::new("old", "5")]
         );
         let text = bundle.to_json();
-        assert_eq!(text.matches("\"username\": \"u\"").count(), 2);
+        assert_eq!(text.matches("\"username\": \"u\"").count(), 1);
+        assert!(matches!(
+            &bundle.items[0],
+            Item::Folder {
+                auth: Auth::Basic { .. },
+                ..
+            }
+        ));
         assert_eq!(bundle.count_requests(), 4);
     }
 
@@ -500,6 +583,56 @@ mod tests {
                 "OAuth 2 settings (the current token was kept): b",
             ]
         );
+    }
+
+    #[test]
+    fn oauth2_settings_are_kept() {
+        // As Postman writes it, with the parts that askpad does not have.
+        let list = json!([
+            { "key": "grant_type", "value": "authorization_code_with_pkce", "type": "string" },
+            { "key": "accessToken", "value": "old", "type": "string" },
+            { "key": "accessTokenUrl", "value": "https://a.io/token", "type": "string" },
+            { "key": "authUrl", "value": "https://a.io/authorize", "type": "string" },
+            { "key": "redirect_uri", "value": "https://oauth.pstmn.io/v1/callback" },
+            { "key": "clientId", "value": "{{client_id}}", "type": "string" },
+            { "key": "clientSecret", "value": "{{client_secret}}", "type": "string" },
+            { "key": "scope", "value": "read", "type": "string" },
+            { "key": "client_authentication", "value": "body", "type": "string" },
+            { "key": "addTokenTo", "value": "queryParams", "type": "string" },
+            { "key": "useBrowser", "value": false, "type": "boolean" },
+            { "key": "authRequestParams", "type": "any", "value": [
+                { "key": "audience", "value": "x", "enabled": true, "send_as": "request_url" }] },
+            { "key": "tokenRequestParams", "type": "any", "value": [
+                { "key": "audience", "value": "x", "enabled": true, "send_as": "request_body" },
+                { "key": "off", "value": "x", "enabled": false, "send_as": "request_body" },
+                { "key": "h", "value": "x", "enabled": true, "send_as": "request_header" }] },
+        ]);
+        let with = |list: Value| {
+            json!([{ "name": "a", "request": { "url": "a.io",
+                "auth": { "type": "oauth2", "oauth2": list } } }])
+        };
+        let (requests, notes) = self::requests(&with(list));
+        let expected = OAuth2 {
+            grant: Grant::AuthorizationCode,
+            token_url: "https://a.io/token".into(),
+            authorization_url: "https://a.io/authorize".into(),
+            client_id: "{{client_id}}".into(),
+            client_secret: "{{client_secret}}".into(),
+            scope: "read".into(),
+            client_auth: ClientAuth::Body,
+            redirect_url: "https://oauth.pstmn.io/v1/callback".into(),
+            extra: vec![KeyValue::new("audience", "x")],
+        };
+        assert_eq!(requests[0].auth, Auth::OAuth2(Box::new(expected)));
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes[2].contains("must be on this computer"), "{notes:?}");
+
+        let (requests, notes) = self::requests(&with(json!([
+            { "key": "grant_type", "value": "implicit" },
+            { "key": "accessTokenUrl", "value": "https://a.io/token" },
+        ])));
+        assert_eq!(requests[0].auth, Auth::None);
+        assert_eq!(notes, ["OAuth 2 with the grant implicit: a"]);
     }
 
     #[test]

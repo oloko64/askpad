@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     model::{Auth, Body, KeyValue, PartValue, Request, Variable},
-    state::State,
+    state::{COLLECTION_SCOPE, State},
     storage::{Node, Store},
     sync::leaks::{has_known_key, is_secret_name},
     variables::references,
@@ -37,7 +37,8 @@ pub fn hide_in_request(request: &mut Request, others: &Names) -> Vec<String> {
     hider.hidden
 }
 
-/// Like [`hide_in_request`], for what a collection adds to every request.
+/// Like [`hide_in_request`], for what a collection or a folder adds to requests. A folder has
+/// no variables, so its secrets go to those of the collection.
 pub fn hide_in_collection(
     variables: &mut Vec<Variable>,
     headers: &mut [KeyValue],
@@ -54,26 +55,28 @@ pub fn hide_in_collection(
 /// The names that a request gets from its collection and the environments.
 pub fn names_around_requests(store: &Store, state: &State) -> Names {
     let mut names = names_of_environments(store, state);
+    names.extend(names_of_values(state, |scope| scope == COLLECTION_SCOPE));
     names.extend(names_of(&store.collection().variables));
     names
 }
 
-/// The names that win over those of the collection.
+/// The names that win over those of the collection, and those that its fields and folders
+/// use without a definition. The values that the collection got from responses are not in it.
 pub fn names_inside_collection(store: &Store, state: &State) -> Names {
     let mut names = names_of_environments(store, state);
-    add_requests(store.nodes(), &mut names);
+    let collection = store.collection();
+    let mut used = used_names(&(&collection.headers, &collection.auth));
+    add_nodes(store.nodes(), &mut names, &mut used);
+    for name in names_of(&collection.variables) {
+        used.remove(&name);
+    }
+    names.extend(used);
     names
 }
 
 fn names_of_environments(store: &Store, state: &State) -> Names {
-    // This also has the values from responses, which are in no file.
-    let values = state.values.iter();
-    let values = values.filter(|(scope, _)| !scope.starts_with("requests/"));
-    let mut names: Names = values
-        .flat_map(|(_, values)| values.keys())
-        .filter_map(|key| key.lines().next())
-        .map(str::to_owned)
-        .collect();
+    let is_environment = |scope: &str| scope != COLLECTION_SCOPE && !scope.starts_with("requests/");
+    let mut names = names_of_values(state, is_environment);
     for file in store.environments() {
         if let Ok(environment) = &file.environment {
             names.extend(names_of(&environment.value.variables));
@@ -82,14 +85,32 @@ fn names_of_environments(store: &Store, state: &State) -> Names {
     names
 }
 
+/// The names of secrets and of the values from responses, which are in no file.
+fn names_of_values(state: &State, is_wanted: impl Fn(&str) -> bool) -> Names {
+    let values = state.values.iter();
+    values
+        .filter(|(scope, _)| is_wanted(scope))
+        .flat_map(|(_, values)| values.keys())
+        .filter_map(|key| key.lines().next())
+        .map(str::to_owned)
+        .collect()
+}
+
 pub fn names_of(variables: &[Variable]) -> impl Iterator<Item = String> + '_ {
     variables.iter().map(|v| v.name.trim().to_owned())
 }
 
-fn add_requests(nodes: &[Node], names: &mut Names) {
+fn add_nodes(nodes: &[Node], names: &mut Names, used: &mut Names) {
     for node in nodes {
         match node {
-            Node::Folder { children, .. } => add_requests(children, names),
+            Node::Folder {
+                folder, children, ..
+            } => {
+                if let Ok(folder) = folder {
+                    used.extend(used_names(&(&folder.value.headers, &folder.value.auth)));
+                }
+                add_nodes(children, names, used);
+            }
             Node::Request { request, .. } => {
                 if let Ok(request) = request {
                     names.extend(names_of(&request.value.variables));
@@ -99,7 +120,7 @@ fn add_requests(nodes: &[Node], names: &mut Names) {
     }
 }
 
-fn used_names(value: &impl serde::Serialize) -> Names {
+pub(crate) fn used_names(value: &impl serde::Serialize) -> Names {
     let text = serde_json::to_string(value).unwrap_or_default();
     let names = references(&text).into_iter();
     names.map(|(_, name)| name.to_owned()).collect()
@@ -135,6 +156,10 @@ impl<'a> Hider<'a> {
                 }
             }
             Auth::ApiKey { value, .. } => self.secret("apiKey", value),
+            Auth::OAuth2(settings) => {
+                self.secret("clientSecret", &mut settings.client_secret);
+                self.rows(&mut settings.extra);
+            }
         }
     }
 
@@ -241,7 +266,7 @@ fn variable_name(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Capture, CaptureSource, Part};
+    use crate::model::{Capture, CaptureSource, OAuth2, Part};
 
     fn bearer(token: &str) -> Auth {
         Auth::Bearer {
@@ -306,6 +331,25 @@ mod tests {
         let before = request.clone();
         assert_eq!(hide(&mut request), [""; 0]);
         assert_eq!(request, before);
+    }
+
+    #[test]
+    fn a_typed_client_secret_becomes_a_variable() {
+        let mut request = Request {
+            auth: Auth::OAuth2(Box::new(OAuth2 {
+                client_id: "me".into(),
+                client_secret: "hush-1".into(),
+                extra: vec![KeyValue::new("api_key", "hush-2")],
+                ..OAuth2::default()
+            })),
+            ..Request::default()
+        };
+        assert_eq!(hide(&mut request), ["clientSecret", "apiKey"]);
+        let Auth::OAuth2(settings) = &request.auth else {
+            panic!("other auth");
+        };
+        assert_eq!(settings.client_id, "me");
+        assert_eq!(settings.client_secret, "{{clientSecret}}");
     }
 
     #[test]

@@ -10,8 +10,8 @@ use askpad_core::{
     key_store::{Failure, MemoryKeyStore},
     local::{LocalStore, PREFERENCES_FILE},
     model::{
-        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, Environment, KeyValue,
-        Part, PartValue, Request, Variable,
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, Environment, Grant,
+        KeyValue, OAuth2, Part, PartValue, Request, Variable,
     },
     storage::Store,
     sync::repository,
@@ -74,10 +74,14 @@ fn harness_with_keys(dir: TempDir, keys: Arc<MemoryKeyStore>) -> TestHarness {
                 keys,
             },
         );
-    // Until the key store answered, nothing is shown.
+    // Until the key store answered, nothing is shown, or a window that also has "Quit".
     let start = Instant::now();
     let is_there = |harness: &TestHarness, label| harness.query_by_label(label).is_some();
-    while !is_there(&harness, "Preferences") && !is_there(&harness, "Quit") {
+    let is_ready = |harness: &TestHarness| {
+        is_there(harness, "Preferences")
+            || is_there(harness, "Quit") && !is_there(harness, "Please wait")
+    };
+    while !is_ready(&harness) {
         assert!(start.elapsed() < Duration::from_secs(15), "no start");
         harness.step();
         std::thread::sleep(Duration::from_millis(1));
@@ -193,6 +197,47 @@ fn errors_are_shown() {
     let mut harness = harness();
     harness.get_by_label("Send").click();
     wait_for(&mut harness, "The URL is empty");
+}
+
+fn image_file(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(width, height)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn images_are_shown_and_fit_into_the_window() {
+    for (width, height, is_smaller) in [(20, 10, false), (6000, 3000, true)] {
+        let body = image_file(width, height);
+        let (_runtime, server) = server(ResponseTemplate::new(200).set_body_raw(body, "image/png"));
+        let mut harness = harness();
+        request(&mut harness).url = server.uri();
+        click(&mut harness, "Send");
+        let name = format!("Image, PNG, {width} × {height}");
+        wait_for(&mut harness, &name);
+        harness.get_by_label(&format!("PNG, {width} × {height}"));
+        let shown = harness.get_by_label(&name).rect();
+        assert!((shown.width() / shown.height() - 2.0).abs() < 0.05);
+        assert!(harness.ctx.content_rect().contains_rect(shown));
+        assert_eq!(shown.width() < width as f32, is_smaller);
+        assert!(harness.query_by_label_contains("Binary data").is_none());
+        assert!(harness.query_by_label("Copy").is_none());
+    }
+}
+
+#[test]
+fn a_damaged_image_is_explained() {
+    let mut body = image_file(20, 10);
+    body.truncate(40);
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_raw(body, "image/png"));
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Binary data, image/png");
+    harness.get_by_label_contains("The PNG image cannot be read");
+    harness.get_by_label("Save");
 }
 
 #[test]
@@ -348,6 +393,158 @@ fn a_new_request_is_saved_into_a_folder() {
     let saved = store.request("users/list.json".as_ref()).unwrap();
     assert_eq!(saved.value.url, "https://a.io");
     harness.get_by_label("Tab List");
+}
+
+#[test]
+fn a_broken_folder_is_marked_and_left_alone() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Admin area");
+    click(&mut harness, "Create");
+    create_request(&mut harness, "Admin area", "List");
+    let file = collection(&harness, "api")
+        .root()
+        .join("requests/admin-area/folder.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "<<<<<<< ours").unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+
+    harness.get_by_label("admin-area").click_secondary();
+    harness.run();
+    harness.get_by_label("Delete");
+    for hidden in ["New request…", "New folder…", "Rename…", "Duplicate"] {
+        assert!(harness.query_by_label(hidden).is_none(), "{hidden}");
+    }
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("admin-area").hover();
+    wait_for(&mut harness, "folder.json cannot be read");
+
+    // The requests inside still work.
+    harness.get_by_label("List").click();
+    harness.run();
+    request(&mut harness).url = "a.io".into();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    let store = collection(&harness, "api");
+    let saved = store.request("admin-area/list.json".as_ref()).unwrap();
+    assert_eq!(saved.value.url, "a.io");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "<<<<<<< ours");
+
+    std::fs::write(&file, good).unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    harness.get_by_label("Admin area");
+}
+
+#[test]
+fn a_folder_gives_its_settings_to_its_requests() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Admin");
+    harness.key_press(Key::Enter);
+    harness.run();
+    create_request(&mut harness, "Admin", "List");
+    request(&mut harness).url = server.uri();
+    harness.run();
+    shortcut(&mut harness, Key::S);
+
+    choose(&mut harness, "Admin", "Settings…");
+    harness.get_by_label("From the collection, which has no auth");
+    click(&mut harness, "Auth type");
+    click(&mut harness, "Bearer token");
+    fill(&mut harness, "Token", "hush-folder");
+    harness.get_all_by_label("Headers").last().unwrap().click();
+    harness.run();
+    add_row(&mut harness, "X-Team", "admins");
+    save_settings(&mut harness);
+    wait_for(&mut harness, "so it is not in the file: {{token}}");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+    let mut harness = restart(harness);
+
+    click(&mut harness, "Auth");
+    harness.get_by_label("From folder \"Admin\": Bearer token");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[0].headers["authorization"], "Bearer hush-folder");
+    assert_eq!(received[0].headers["x-team"], "admins");
+    click(&mut harness, "Code");
+    harness.get_by_label_contains("Bearer {{token}}");
+    click(&mut harness, "Close");
+
+    // Without the folder, the request would be sent with the auth of the collection.
+    let store = collection(&harness, "api");
+    let file = store.root().join("requests/admin/folder.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "<<<<<<< ours").unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(
+        &mut harness,
+        "The auth and headers of this request are not known",
+    );
+    click(&mut harness, "Code");
+    let code = harness.query_by_label("Copy code");
+    assert!(code.is_none());
+    click(&mut harness, "Close");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received.len(), 1);
+    std::fs::write(&file, good).unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+
+    // Outside of the folder, it gets something else, so the user is told.
+    click(&mut harness, "Admin");
+    let from = harness.get_by_label("List").rect().center();
+    let to = harness.get_by_label("Admin").rect();
+    harness.drag_at(from);
+    harness.run();
+    harness.hover_at(from + eframe::egui::vec2(0.0, 12.0));
+    harness.run();
+    let target = eframe::egui::pos2(to.center().x, to.top() + 2.0);
+    harness.hover_at(target);
+    harness.run();
+    harness.drop_at(target);
+    harness.run();
+    assert_eq!(names(&harness, "api"), ["List", "Admin"]);
+    harness.get_by_label_contains("\"List\" gets other auth and headers now");
+}
+
+#[test]
+fn the_settings_of_a_folder_do_not_replace_what_others_changed() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Admin");
+    harness.key_press(Key::Enter);
+    harness.run();
+    choose(&mut harness, "Admin", "Settings…");
+    click(&mut harness, "Auth type");
+    click(&mut harness, "No auth");
+    let theirs = |auth: &mut Auth| {
+        *auth = Auth::Basic {
+            username: "them".into(),
+            password: String::new(),
+        }
+    };
+    let mut store = collection(&harness, "api");
+    let folder = Path::new("admin");
+    store
+        .update_folder(folder, |folder| theirs(&mut folder.auth))
+        .unwrap();
+    save_settings(&mut harness);
+    wait_for(&mut harness, "The folder was changed by another program");
+    let file = store.root().join("requests/admin/folder.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("them"));
+    click(&mut harness, "Cancel");
+    choose(&mut harness, "Admin", "Settings…");
+    harness.get_by_label("User name");
 }
 
 #[test]
@@ -885,6 +1082,190 @@ fn a_token_from_a_response_is_used_by_the_next_request() {
     assert_eq!(store.collection().variables, []);
 }
 
+/// A place in a row of the body, some characters after the line number.
+fn point_in_body(harness: &TestHarness, part: &str, row: usize) -> eframe::egui::Pos2 {
+    let rect = harness.get_by_label_contains(part).rect();
+    rect.min + eframe::egui::Vec2::new(90.0, 8.0 + 14.0 * row as f32)
+}
+
+fn press_secondary(harness: &mut TestHarness, pos: eframe::egui::Pos2) {
+    harness.hover_at(pos);
+    harness.run();
+    for pressed in [true, false] {
+        harness.event(Event::PointerButton {
+            pos,
+            button: eframe::egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+    }
+    harness.run();
+}
+
+fn copied(harness: &TestHarness) -> Option<String> {
+    let commands = &harness.output().platform_output.commands;
+    commands.iter().find_map(|command| match command {
+        eframe::egui::OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+const ORDERS: &str =
+    r#"{"orders":[{"id":123456789012345678901,"note":null},{"id":7,"note":"ab"}]}"#;
+
+#[test]
+fn a_value_of_the_response_becomes_a_variable() {
+    let (runtime, server) = server(ResponseTemplate::new(200).set_body_string(ORDERS));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Orders");
+    request(&mut harness).url = format!("{}/orders", server.uri());
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+
+    // Row 0 is "{", row 3 has the first id.
+    let pos = point_in_body(&harness, "\"orders\"", 3);
+    press_secondary(&mut harness, pos);
+    harness.get_by_label("$.orders[0].id");
+    click(&mut harness, "Use as variable…");
+    harness.get_by_label_contains("stays on this computer");
+    fill(&mut harness, "Name", "order");
+    click(&mut harness, "Add rule");
+    harness.get_by_label("✔ order");
+    assert_eq!(
+        request(&mut harness).captures,
+        [Capture {
+            variable: "order".into(),
+            source: CaptureSource::Body("$.orders[0].id".into()),
+            enabled: true,
+        }]
+    );
+    assert_eq!(count_received(&runtime, &server, "/orders"), 1);
+
+    // The same name replaces the rule, but says so.
+    let pos = point_in_body(&harness, "\"orders\"", 4);
+    press_secondary(&mut harness, pos);
+    harness.get_by_label("$.orders[0].note");
+    assert!(
+        harness
+            .get_by_label("Use as variable…")
+            .accesskit_node()
+            .is_disabled()
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+    let below = point_in_body(&harness, "\"orders\"", 7);
+    press_secondary(&mut harness, below);
+    harness.get_by_label("$.orders[1].id");
+    click(&mut harness, "Use as variable…");
+    fill(&mut harness, "Name", "order");
+    harness.get_by_label("Replaces the rule that takes $.orders[0].id");
+    click(&mut harness, "Cancel");
+    assert_eq!(request(&mut harness).captures.len(), 1);
+
+    // After a change of the request, the response does not belong to it any more.
+    request(&mut harness).method = "POST".into();
+    press_secondary(&mut harness, below);
+    click(&mut harness, "Use as variable…");
+    click(&mut harness, "Add rule");
+    wait_for(&mut harness, "The rule is added");
+    assert!(harness.query_by_label("✔ id").is_none());
+
+    shortcut(&mut harness, Key::S);
+    click(&mut harness, "New tab");
+    request(&mut harness).url = format!("{}/{{{{order}}}}", server.uri());
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(
+        count_received(&runtime, &server, "/123456789012345678901"),
+        1
+    );
+    assert_eq!(files_with(&harness, "123456789012345678901"), [""; 0]);
+}
+
+#[test]
+fn a_filter_shows_a_part_of_the_response() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string(ORDERS));
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+    click(&mut harness, "Filter");
+    fill(&mut harness, "Filter with a JSONPath", "$.orders[*].id");
+    wait_for(&mut harness, "2 matches");
+    harness.get_by_label("[\n  123456789012345678901,\n  7\n]");
+    harness.get_by_label("Copy").click();
+    harness.step();
+    assert_eq!(
+        copied(&harness).unwrap(),
+        "[\n  123456789012345678901,\n  7\n]"
+    );
+
+    // The keyboard is enough: a search finds the value, and a button has the menu.
+    shortcut(&mut harness, Key::F);
+    fill(&mut harness, "Find in the response", "7\n");
+    harness.run();
+    click(&mut harness, "Close search");
+    fill(&mut harness, "Filter with a JSONPath", "orders[1]");
+    wait_for(&mut harness, "1 match");
+    shortcut(&mut harness, Key::F);
+    fill(&mut harness, "Find in the response", "ab");
+    click(&mut harness, "Value ⏷");
+    harness.get_by_label("$.orders[1].note");
+    harness.get_by_label("Copy value").click();
+    harness.step();
+    assert_eq!(copied(&harness).unwrap(), "ab");
+    harness.run();
+
+    fill(&mut harness, "Filter with a JSONPath", "$.orders[");
+    harness.get_by_label_contains("$.orders[: ");
+    fill(&mut harness, "Filter with a JSONPath", "$.nope");
+    wait_for(&mut harness, "Nothing matches this path");
+    click(&mut harness, "Close filter");
+    harness.get_by_label_contains("\"orders\": [");
+
+    click(&mut harness, "Raw");
+    assert!(harness.query_by_label("Filter").is_none());
+}
+
+#[test]
+fn only_json_has_a_filter() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("plain text"));
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "plain text");
+    assert!(harness.query_by_label("Filter").is_none());
+    assert!(harness.query_by_label("Value ⏷").is_none());
+}
+
+#[test]
+fn a_large_number_from_a_response_stays_exact() {
+    let body = r#"{"id":123456789012345678901}"#;
+    let (runtime, server) = server(ResponseTemplate::new(200).set_body_string(body));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Create");
+    request(&mut harness).url = server.uri();
+    request(&mut harness).captures = vec![Capture {
+        variable: "id".into(),
+        source: CaptureSource::Body("id".into()),
+        enabled: true,
+    }];
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "✔ id");
+
+    click(&mut harness, "New tab");
+    request(&mut harness).url = format!("{}/{{{{id}}}}", server.uri());
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[1].url.path(), "/123456789012345678901");
+}
+
 #[test]
 fn a_captured_token_is_not_written_to_the_request() {
     let body = r#"{"token":"abc123","typed":"new"}"#;
@@ -1048,6 +1429,43 @@ fn sent_requests_are_in_the_history() {
     choose(&mut harness, "Api", "History…");
     click(&mut harness, "Clear history");
     harness.get_by_label("Requests that you send appear here");
+}
+
+#[test]
+fn events_are_shown_while_they_arrive_and_stay_after_cancel() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("http://{}/events", listener.local_addr().unwrap());
+    runtime.spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 4096]).await.unwrap();
+        let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                      event: price\nid: 9\ndata: {\"a\":1}\n\ndata: second\n\n";
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Prices");
+    request(&mut harness).url = url;
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Received price: {\"a\":1}");
+    harness.get_by_label("Received: second");
+    harness.get_by_label("Receiving");
+    fill(&mut harness, "Filter messages", "PRICE");
+    assert!(harness.query_by_label("Received: second").is_none());
+    click(&mut harness, "Received price: {\"a\":1}");
+    harness.get_by_label("ID 9");
+    click(&mut harness, "Headers 1");
+    harness.get_by_label("text/event-stream");
+    click(&mut harness, "Events");
+
+    click(&mut harness, "Cancel");
+    wait_for(&mut harness, "Closed");
+    harness.get_by_label("Received price: {\"a\":1}");
+    harness.get_by_label("Send");
 }
 
 /// Sends every message back.
@@ -1535,6 +1953,187 @@ fn files_with(harness: &TestHarness, text: &str) -> Vec<String> {
 }
 
 /// A collection with a secret, a cookie and a login token in the history.
+/// A server that gives tokens under `/token` and refuses requests to `/refused`.
+fn token_server() -> (tokio::runtime::Runtime, MockServer) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(async {
+        let server = MockServer::start().await;
+        let answer = |request: &wiremock::Request| match request.url.path() {
+            "/token" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "hush-access", "token_type": "Bearer", "expires_in": 86_400,
+            })),
+            "/refused" => ResponseTemplate::new(401),
+            _ => ResponseTemplate::new(200),
+        };
+        let mock = Mock::given(any()).respond_with(answer);
+        mock.mount(&server).await;
+        server
+    });
+    (runtime, server)
+}
+
+fn count_received(runtime: &tokio::runtime::Runtime, server: &MockServer, path: &str) -> usize {
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    received.iter().filter(|r| r.url.path() == path).count()
+}
+
+#[test]
+fn a_token_is_fetched_with_a_send_and_stays_hidden() {
+    let (runtime, server) = token_server();
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    choose(&mut harness, "api", "Settings…");
+    harness.get_all_by_label("Auth").last().unwrap().click();
+    harness.run();
+    click(&mut harness, "Auth type");
+    click(&mut harness, "OAuth 2");
+    fill(
+        &mut harness,
+        "Token address",
+        &format!("{}/token", server.uri()),
+    );
+    fill(&mut harness, "Client ID", "me");
+    fill(&mut harness, "Client secret", "hush-client");
+    harness.get_by_label_contains("After saving, get the token");
+    click(&mut harness, "Save");
+
+    create_request(&mut harness, "api", "Orders");
+    request(&mut harness).url = format!("{}/orders", server.uri());
+    harness.run();
+    click(&mut harness, "Auth");
+    harness.get_by_label("No token yet");
+    assert_eq!(count_received(&runtime, &server, "/token"), 0);
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    wait_for(&mut harness, "The token is valid until");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[1].headers["authorization"], "Bearer hush-access");
+
+    assert!(harness.query_by_label_contains("hush-access").is_none());
+    click(&mut harness, "Show access token");
+    harness.get_by_label_contains("hush-access");
+    click(&mut harness, "Code");
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Bearer <access token>")
+            .is_some()
+    );
+    click(&mut harness, "Close");
+    shortcut(&mut harness, Key::S);
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+
+    // The token is still there after a restart, and is not fetched again.
+    let mut harness = restart(harness);
+    click(&mut harness, "Auth");
+    wait_for(&mut harness, "The token is valid until");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(count_received(&runtime, &server, "/token"), 1);
+
+    // A refused token is not a reason to send again.
+    request(&mut harness).url = format!("{}/refused", server.uri());
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "The token was refused");
+    assert_eq!(count_received(&runtime, &server, "/token"), 1);
+    harness
+        .get_all_by_label("Get a new token")
+        .next()
+        .unwrap()
+        .click();
+    wait_for(&mut harness, "Got a new token");
+    assert_eq!(count_received(&runtime, &server, "/token"), 2);
+    assert_eq!(count_received(&runtime, &server, "/refused"), 1);
+
+    click(&mut harness, "Forget token");
+    harness.get_by_label("No token yet");
+    let mut harness = restart(harness);
+    click(&mut harness, "Auth");
+    harness.get_by_label("No token yet");
+}
+
+#[test]
+fn a_login_opens_the_browser_and_can_be_canceled() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "Orders");
+    let sent = request(&mut harness);
+    sent.url = "http://127.0.0.1:9/orders".into();
+    sent.auth = Auth::OAuth2(Box::new(OAuth2 {
+        grant: Grant::AuthorizationCode,
+        token_url: "https://login.example.com/token".into(),
+        authorization_url: "https://login.example.com/authorize".into(),
+        client_id: "me".into(),
+        redirect_url: "http://127.0.0.1:0/callback".into(),
+        ..OAuth2::default()
+    }));
+    harness.run();
+    click(&mut harness, "Auth •");
+    // The first server needs no question if the user asks for the token.
+    harness.get_by_label("Get token").click();
+    let start = Instant::now();
+    let opened = loop {
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        let opened = commands.iter().find_map(|command| match command {
+            eframe::egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        });
+        if let Some(opened) = opened {
+            break opened;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "no browser");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(opened.starts_with("https://login.example.com/authorize?response_type=code"));
+    wait_for(&mut harness, "Copy address");
+    click(&mut harness, "Stop waiting");
+    harness.get_by_label("Get token");
+
+    // Send never opens the browser by itself.
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "This request needs a login");
+    assert_eq!(harness.get_all_by_label("Get token").count(), 2);
+}
+
+#[test]
+fn a_login_goes_to_a_new_server_only_after_a_question() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "Orders");
+    let sent = request(&mut harness);
+    sent.url = "http://127.0.0.1:9/orders".into();
+    sent.auth = Auth::OAuth2(Box::new(OAuth2 {
+        token_url: "http://login.invalid:8080/token".into(),
+        client_secret: "hush".into(),
+        ..OAuth2::default()
+    }));
+    harness.run();
+    click(&mut harness, "Auth •");
+    for button in ["Send", "Get token"] {
+        click(&mut harness, button);
+        harness.get_by_label("http://login.invalid:8080");
+        harness.get_by_label_contains("is not encrypted");
+        click(&mut harness, "Cancel");
+    }
+    click(&mut harness, "Send");
+    click(&mut harness, "Allow this server");
+    wait_for(&mut harness, "Could not connect to login.invalid");
+
+    // The answer is remembered, but only for this server.
+    let mut harness = restart(harness);
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Could not connect to login.invalid");
+    let Auth::OAuth2(settings) = &mut request(&mut harness).auth else {
+        panic!("other auth");
+    };
+    settings.token_url = "https://evil.invalid/token".into();
+    harness.run();
+    click(&mut harness, "Send");
+    harness.get_by_label("https://evil.invalid");
+}
+
 fn harness_with_secrets(server: &MockServer) -> TestHarness {
     let mut harness = harness();
     create_collection(&mut harness, "api");

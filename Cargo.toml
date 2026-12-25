@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/askpad-core", "crates/askpad"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/oloko64/askpad"
 
 [workspace.dependencies]
-askpad-core = { path = "crates/askpad-core", version = "0.5.0" }
+askpad-core = { path = "crates/askpad-core", version = "0.6.0" }
 directories = "6"
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
@@ -32,6 +32,14 @@ chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 encoding_rs = "0.8"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+image = { version = "0.25.10", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "webp",
+] }
 insta = "1"
 jiff = "0.2"
 keyring-core = "1.1"
@@ -58,6 +66,7 @@ secret-service = { version = "5", default-features = false }
 serde = { version = "1", features = ["derive"] }
 regex = "1"
 serde_json_path = "0.7"
+sha2 = "0.11"
 serde_norway = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"

@@ -9,20 +9,19 @@ use std::{
 
 use askpad_core::{
     bundle::files_of,
-    capture,
     certificates::{self, Candidates},
     codegen::Language,
     history::History,
-    http::{self, Engine},
+    http::{self, Engine, SendId},
     import::curl,
     local::{LocalStore, PREFERENCES_FILE, default_collections_dir},
+    log::State,
     model::{Body, Collection, PartValue, Request},
+    oauth::Tokens,
     resolve::resolve_message,
-    socket::State,
     state,
     storage::{Error, Store},
     trash::Trash,
-    variables::Source,
 };
 use eframe::egui::{
     self, Align, CentralPanel, ComboBox, Context, Event, Frame, Key, Layout, Margin, Modifiers,
@@ -38,6 +37,7 @@ use crate::{
     deleted_window::DeletedWindow,
     dialogs::Dialogs,
     fields,
+    folder_settings::{self, FolderSettings},
     folder_window::FolderWindow,
     history_window::{self, HistoryWindow},
     modals::{self, ExportOptions, Modal, Outcome},
@@ -48,20 +48,25 @@ use crate::{
     response_panel::Shown,
     settings::{self, Settings},
     sidebar,
+    stream_panel::StreamView,
     sync_panel::SyncPanel,
     tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
     toasts::Toasts,
+    token_panel::{self, Pending},
     workspace::{Entry, Workspace},
 };
 
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
+mod captures;
 mod deleted;
 mod folder;
+mod folders;
 mod locking;
 mod secrets;
 mod syncing;
+mod tokens;
 mod transfer;
 
 const SESSION_FILE: &str = "session.json";
@@ -153,6 +158,7 @@ pub struct App {
     toasts: Toasts,
     modal: Option<Modal>,
     settings: Option<Settings>,
+    folder_settings: Option<FolderSettings>,
     code: Option<CodeWindow>,
     cookies: Option<CookieWindow>,
     history: Option<HistoryWindow>,
@@ -171,6 +177,9 @@ pub struct App {
     is_started: bool,
     /// The user agreed to lose changes.
     may_quit: bool,
+    pending_tokens: Vec<Pending>,
+    /// For requests without a collection. They are never written.
+    loose_tokens: Arc<Tokens>,
 }
 
 impl App {
@@ -192,6 +201,7 @@ impl App {
             toasts: Toasts::default(),
             modal: None,
             settings: None,
+            folder_settings: None,
             code: None,
             cookies: None,
             history: None,
@@ -211,6 +221,8 @@ impl App {
             session_checked: Instant::now(),
             is_started: false,
             may_quit: false,
+            pending_tokens: Vec::new(),
+            loose_tokens: Arc::default(),
         })
     }
 
@@ -219,7 +231,7 @@ impl App {
             return;
         }
         self.guard_drafts(ui);
-        self.receive_responses();
+        self.receive_responses(ui);
         self.receive_paths(ui);
         self.receive_transfers();
         let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
@@ -285,6 +297,9 @@ impl App {
         if settings::show(ui.ctx(), &mut self.settings) {
             self.save_settings();
         }
+        if folder_settings::show(ui.ctx(), &mut self.folder_settings) {
+            self.save_folder_settings();
+        }
         if let Some(settings) = &mut self.settings
             && let Some(kind) = settings.certificates.take_choice()
         {
@@ -336,6 +351,7 @@ impl App {
     fn has_window(&self) -> bool {
         self.modal.is_some()
             || self.settings.is_some()
+            || self.folder_settings.is_some()
             || self.code.is_some()
             || self.cookies.is_some()
             || self.history.is_some()
@@ -420,8 +436,7 @@ impl App {
             }))
             .show(ui, |ui| {
                 let active = self.active;
-                let is_locked = self.local.is_locked();
-                let action = request_panel::sections(ui, &mut self.tabs[active], is_locked);
+                let action = request_panel::sections(ui, &mut self.tabs[active], context);
                 self.request_action(ui, action);
             });
     }
@@ -440,15 +455,24 @@ impl App {
                 self.confirm_files(self.active);
                 self.send(true);
             }
+            Some(response_panel::Action::GetToken) => {
+                self.token_action(token_panel::Action::Get);
+            }
+            Some(response_panel::Action::UseAsVariable(location)) => {
+                self.ask_for_variable(&location);
+            }
             None => {}
         }
     }
 
     fn choose_target(&mut self, ui: &Ui, purpose: Purpose) {
-        if let ResponseState::Done(shown) = &self.tab().response {
-            let name = shown.response.suggested_file_name();
-            self.dialogs.save_file(ui.ctx(), purpose, &name);
-        }
+        let response = match &self.tab().response {
+            ResponseState::Done(shown) => &shown.response,
+            ResponseState::Stream(view) => &view.stream.response,
+            _ => return,
+        };
+        let name = response.suggested_file_name();
+        self.dialogs.save_file(ui.ctx(), purpose, &name);
     }
 
     fn request_action(&mut self, ui: &Ui, action: Option<request_panel::Action>) {
@@ -478,6 +502,7 @@ impl App {
                 let language = self.session.language;
                 self.code = Some(CodeWindow::new(request, context, language));
             }
+            Some(request_panel::Action::Token(action)) => self.token_action(action),
             Some(request_panel::Action::ChooseBodyFile) => {
                 self.dialogs.pick_file(ui.ctx(), Purpose::BodyFile { tab });
             }
@@ -490,6 +515,9 @@ impl App {
     }
 
     fn send(&mut self, force: bool) {
+        if self.asks_for_servers(force) {
+            return;
+        }
         let context = self.context(self.active);
         let root = self.tab().root().map(Path::to_owned);
         let entry = root.and_then(|root| self.workspace.entry(&root));
@@ -558,11 +586,35 @@ impl App {
                 let environment = entry.state.environment.as_deref();
                 Candidates::new(&entry.certificates, environment, &scopes)
             });
+        // A request without a file is in no folder.
+        let path = tab.source.as_ref().map(|source| source.path.as_path());
+        let inherited = store.map(|store| store.settings_for(path.unwrap_or(Path::new(""))));
+        let (collection, inherited_auth, problem) = match inherited {
+            Some(Ok(inherited)) => {
+                let auth = folder_settings::describe(&inherited);
+                (Some(inherited.collection), auth, None)
+            }
+            Some(Err(error)) => {
+                let problem =
+                    format!("The auth and headers of this request are not known: {error}");
+                (
+                    None,
+                    "A folder around it cannot be read".into(),
+                    Some(problem),
+                )
+            }
+            None => (None, "The request is in no collection".into(), None),
+        };
         tab::Context {
             certificates: certificates.unwrap_or_default(),
-            collection: store.map(|store| store.collection().clone()),
+            collection,
+            inherited_auth,
+            problem,
             scopes: Arc::new(scopes),
             cookies: entry.map(|entry| Arc::clone(&entry.cookies)),
+            tokens: Arc::clone(entry.map_or(&self.loose_tokens, |entry| &entry.tokens)),
+            environment: entry.and_then(|entry| entry.state.environment.clone()),
+            pending_tokens: self.pending_tokens.clone(),
             unconfirmed_files: state.unconfirmed_files,
         }
     }
@@ -785,6 +837,7 @@ impl App {
                 let entry = self.workspace.entry(&root);
                 self.settings = entry.and_then(|entry| Settings::new(entry, is_locked));
             }
+            Action::FolderSettings { root, path } => self.open_folder_settings(root, path),
             Action::Password => self.open_password_window(),
             Action::Deleted => self.open_deleted_window(),
             Action::History(_) | Action::Cookies(_) if self.needs_password() => {}
@@ -837,12 +890,7 @@ impl App {
                 path,
                 folder,
                 index,
-            } => {
-                let new = self.change(&root, |store| store.move_to(&path, &folder, index));
-                if let Some(new) = new {
-                    self.moved(&root, &path, &new);
-                }
-            }
+            } => self.move_item(&root, &path, &folder, index),
         }
     }
 
@@ -961,6 +1009,12 @@ impl App {
             modal @ Modal::ImportPassword { .. } => self.open_import(ui.ctx(), modal),
             Modal::CloseChanged { tab, .. } => self.save(tab, true),
             Modal::Conflict { tab, close, .. } => self.write(tab, close, true),
+            Modal::UseAsVariable {
+                tab, path, name, ..
+            } => self.use_as_variable(tab, path, &name),
+            Modal::TokenServers { tab, servers, next } => {
+                self.servers_confirmed(tab, &servers, next);
+            }
         }
     }
 
@@ -1311,27 +1365,48 @@ impl App {
         }
     }
 
-    fn receive_responses(&mut self) {
+    /// The tab that waits for the answer to this send.
+    fn waiting_tab(&self, id: SendId) -> Option<usize> {
+        self.tabs.iter().position(|tab| {
+            matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id)
+        })
+    }
+
+    fn receive_responses(&mut self, ui: &Ui) {
         self.record_connections();
         while let Some(event) = self.engine.poll() {
             self.save_cookies();
             match event {
+                http::Event::Streaming { id, stream } => {
+                    if let Some(index) = self.waiting_tab(id) {
+                        self.record(index, Ok(&stream.response));
+                        let rules = self.tabs[index].request.captures.clone();
+                        let captured = self.capture(index, &rules, &stream.response);
+                        let view = StreamView::new(*stream, captured);
+                        self.tabs[index].response = ResponseState::Stream(Box::new(view));
+                    }
+                }
                 http::Event::Finished { id, result } => {
-                    let is_waiting = |tab: &Tab| matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id);
-                    if let Some(index) = self.tabs.iter().position(is_waiting) {
+                    if let Some(index) = self.waiting_tab(id) {
                         self.record(index, result.as_deref().map_err(String::as_str));
                         self.tabs[index].response = match result {
                             Ok(response) => {
-                                let captured = self.capture(index, &response);
+                                let rules = self.tabs[index].request.captures.clone();
+                                let captured = self.capture(index, &rules, &response);
                                 let sent = self.tabs[index].sent.as_ref();
                                 let mut shown = Shown::new(*response, sent);
                                 shown.captured = captured;
+                                shown.is_token_refused =
+                                    shown.response.status == 401 && self.tabs[index].sent_token;
                                 ResponseState::Done(Box::new(shown))
                             }
                             Err(error) => ResponseState::Failed(error),
                         };
                     }
                 }
+                http::Event::LoginStarted { id, url } => self.login_started(ui, id, &url),
+                http::Event::TokenReceived { id, result } => self.token_received(id, result),
+                http::Event::TokensChanged => self.save_tokens(),
                 http::Event::Downloaded { id, result } => {
                     for tab in &mut self.tabs {
                         if tab.download == Some(id) {
@@ -1347,50 +1422,6 @@ impl App {
                 }
             }
         }
-    }
-
-    /// Puts parts of a response into variables, as the request asks for.
-    fn capture(
-        &mut self,
-        index: usize,
-        response: &http::Response,
-    ) -> Vec<(String, Result<Source, String>)> {
-        let tab = &mut self.tabs[index];
-        // A failed login must not replace a good token.
-        if tab.request.captures.is_empty() || !response.is_success() {
-            return Vec::new();
-        }
-        let root = tab.root().map(Path::to_owned);
-        let environment = tab.sent_with.clone();
-        let mut captured = Vec::new();
-        let mut results = Vec::new();
-        for (name, value) in capture::run(&tab.request.captures, response) {
-            let own = tab
-                .request
-                .variables
-                .iter_mut()
-                .find(|variable| variable.enabled && variable.name.trim() == name);
-            let result = value.and_then(|value| {
-                if let Some(own) = own {
-                    captured.push((name.clone(), value.clone()));
-                    own.value = value;
-                    return Ok(Source::Request);
-                }
-                let entry = root
-                    .as_ref()
-                    .and_then(|root| self.workspace.entry_mut(root))
-                    .ok_or("Save the request in a collection first")?;
-                let store = entry.store.as_ref().map_err(ToString::to_string)?;
-                let environment = environment.as_deref();
-                Ok(entry.state.capture(store, environment, &name, value))
-            });
-            results.push((name, result));
-        }
-        self.tabs[index].captured.extend(captured);
-        if let Some(root) = root {
-            self.save_state(&root);
-        }
-        results
     }
 
     fn receive_paths(&mut self, ui: &Ui) {
@@ -1454,10 +1485,14 @@ impl App {
     }
 
     fn save_body(&mut self, index: usize, path: &Path) {
-        let ResponseState::Done(shown) = &self.tabs[index].response else {
-            return;
+        let result = match &self.tabs[index].response {
+            ResponseState::Done(shown) => {
+                std::fs::write(path, shown.response.body.bytes.as_slice())
+            }
+            ResponseState::Stream(view) => std::fs::write(path, view.stream.text()),
+            _ => return,
         };
-        match std::fs::write(path, shown.response.body.bytes.as_slice()) {
+        match result {
             Ok(()) => self.toasts.info(format!("Saved to {}", path.display())),
             Err(error) => self
                 .toasts

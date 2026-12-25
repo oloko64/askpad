@@ -3,11 +3,14 @@
 use std::collections::HashSet;
 
 use serde_json::Value;
+use url::Url;
 
 use crate::{
     built_ins::is_built_in,
     bundle::Item,
-    model::{Auth, Body, KeyValue, PartValue, Request, Variable},
+    model::{Auth, Body, Grant, KeyValue, OAuth2, PartValue, Request, Variable},
+    oauth::is_loopback,
+    resolve::{active_rows, add_headers},
 };
 
 /// Names after this one are only counted.
@@ -90,8 +93,8 @@ pub fn percent_decoded(row: &KeyValue) -> KeyValue {
     }
 }
 
-/// What requests get from the folders around them. Folders of askpad have no
-/// settings, so these are copied into each request.
+/// What requests get from the folders around them. Folders of askpad have no variables,
+/// so these are copied into each request that needs them.
 #[derive(Debug, Clone, Default)]
 pub struct Parent {
     pub auth: Option<Auth>,
@@ -104,12 +107,12 @@ impl Parent {
     pub fn child(
         &self,
         auth: Option<Auth>,
-        headers: Vec<KeyValue>,
+        headers: &[KeyValue],
         variables: Vec<Variable>,
     ) -> Self {
         let mut child = Self {
             auth: auth.or_else(|| self.auth.clone()),
-            headers,
+            headers: active_rows(headers).cloned().collect(),
             variables,
         };
         add_headers(&mut child.headers, &self.headers);
@@ -121,33 +124,37 @@ impl Parent {
         child
     }
 
-    /// Adds the settings that the request does not have. `convert` changes the
-    /// texts, including the added ones, before variables are looked for.
-    pub fn apply(&self, request: &mut Request, convert: impl FnOnce(&mut Request)) {
-        if request.auth == Auth::Inherit
-            && let Some(auth) = &self.auth
-        {
-            request.auth = auth.clone();
-        }
-        add_headers(&mut request.headers, &self.headers);
-        convert(request);
-        self.add_variables(request);
-    }
-
     pub fn apply_to_items(&self, items: &mut [Item]) {
         for item in items {
             match item {
-                Item::Folder { items, .. } => self.apply_to_items(items),
-                Item::Request(request) => self.apply(request, |_| {}),
+                Item::Folder {
+                    headers,
+                    auth,
+                    items,
+                    ..
+                } => {
+                    let auth = Some(auth.clone()).filter(|auth| !auth.is_inherited());
+                    let inside = self.child(auth, headers, Vec::new());
+                    inside.apply_to_items(items);
+                }
+                Item::Request(request) => self.add_variables(request),
             }
         }
     }
 
-    /// Copies only variables that the request uses, also through other variables.
-    fn add_variables(&self, request: &mut Request) {
+    /// Copies only variables that the request uses, also through other variables or the
+    /// settings of the folders.
+    pub fn add_variables(&self, request: &mut Request) {
+        let mut full = request.clone();
+        if full.auth == Auth::Inherit
+            && let Some(auth) = &self.auth
+        {
+            full.auth = auth.clone();
+        }
+        add_headers(&mut full.headers, &self.headers);
         loop {
             let mut used = HashSet::new();
-            map_request(request, &mut |text| {
+            map_request(&mut full, &mut |text| {
                 map_variables(text, |name| {
                     used.insert(name.to_owned());
                     None
@@ -155,29 +162,29 @@ impl Parent {
             });
             let is_new = |variable: &&Variable| {
                 used.contains(&variable.name)
-                    && !request
-                        .variables
-                        .iter()
-                        .any(|own| own.name == variable.name)
+                    && !full.variables.iter().any(|own| own.name == variable.name)
             };
             let missing: Vec<_> = self.variables.iter().filter(is_new).cloned().collect();
             if missing.is_empty() {
-                return;
+                break;
             }
-            request.variables.splice(0..0, missing);
+            full.variables.splice(0..0, missing);
         }
+        request.variables = full.variables;
     }
 }
 
-fn add_headers(headers: &mut Vec<KeyValue>, outer: &[KeyValue]) {
-    let is_missing = |outer: &&KeyValue| {
-        let name = outer.name.trim();
-        !headers
-            .iter()
-            .any(|own| own.name.trim().eq_ignore_ascii_case(name))
-    };
-    let missing: Vec<_> = outer.iter().filter(is_missing).cloned().collect();
-    headers.splice(0..0, missing);
+/// Changes the texts that a folder or collection adds to requests.
+pub fn map_settings(
+    headers: &mut [KeyValue],
+    auth: &mut Auth,
+    change: &mut dyn FnMut(&mut String),
+) {
+    for header in headers {
+        change(&mut header.name);
+        change(&mut header.value);
+    }
+    map_auth(auth, change);
 }
 
 /// Changes every text of a request in which variables can be used.
@@ -243,6 +250,38 @@ pub fn map_auth(auth: &mut Auth, change: &mut dyn FnMut(&mut String)) {
             change(name);
             change(value);
         }
+        Auth::OAuth2(settings) => {
+            for text in [
+                &mut settings.token_url,
+                &mut settings.authorization_url,
+                &mut settings.client_id,
+                &mut settings.client_secret,
+                &mut settings.scope,
+                &mut settings.redirect_url,
+            ] {
+                change(text);
+            }
+            for row in &mut settings.extra {
+                change(&mut row.name);
+                change(&mut row.value);
+            }
+        }
+    }
+}
+
+/// Fills in what other programs leave out, and says what must be changed for a login.
+pub fn finish_oauth2(settings: &mut OAuth2, place: &str, notes: &mut Notes) {
+    let default = OAuth2::default().redirect_url;
+    if settings.redirect_url.trim().is_empty() || settings.grant == Grant::ClientCredentials {
+        settings.redirect_url = default;
+    } else if Url::parse(&settings.redirect_url).is_ok_and(|url| !is_loopback(&url)) {
+        notes.add(
+            format!(
+                "The redirect address of the login must be on this computer, such as {default}. \
+                 Change it here and at the provider"
+            ),
+            place,
+        );
     }
 }
 

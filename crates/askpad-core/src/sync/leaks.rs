@@ -7,8 +7,8 @@ use zeroize::Zeroizing;
 
 use super::files::is_private;
 use crate::{
-    model::{Auth, Body, Collection, Environment, KeyValue, PartValue, Request, Variable},
-    storage::{COLLECTION_FILE, ENVIRONMENTS, REQUESTS},
+    model::{Auth, Body, Collection, Environment, Folder, KeyValue, PartValue, Request, Variable},
+    storage::{COLLECTION_FILE, ENVIRONMENTS, FOLDER_FILE, REQUESTS},
     variables::references,
 };
 
@@ -65,6 +65,8 @@ pub enum Place {
     },
     /// Path of a request below `requests`.
     Request(String),
+    /// Path of a folder below `requests`.
+    Folder(String),
     Elsewhere,
 }
 
@@ -131,6 +133,11 @@ pub fn scan(path: &str, text: &str) -> Vec<Finding> {
     let is_known = match parts[..] {
         [_, COLLECTION_FILE] => scan.read(text, Scan::collection),
         [_, ENVIRONMENTS, file] => scan.read(text, |scan, value| scan.environment(file, value)),
+        [_, REQUESTS, file] if name == FOLDER_FILE && file != name => {
+            let folder = file.trim_end_matches(FOLDER_FILE).trim_end_matches('/');
+            scan.place = Place::Folder(folder.to_owned());
+            scan.read(text, Scan::folder)
+        }
         [_, REQUESTS, request] => {
             scan.place = Place::Request(request.to_owned());
             scan.read(text, Scan::request)
@@ -232,6 +239,12 @@ impl Scan {
             Auth::Bearer { token } => self.secret("Bearer token", token),
             Auth::Basic { password, .. } => self.secret("Password", password),
             Auth::ApiKey { value, .. } => self.secret("API key", value),
+            Auth::OAuth2(settings) => {
+                self.secret("Client secret", &settings.client_secret);
+                self.text("Token address", &settings.token_url);
+                self.text("Login address", &settings.authorization_url);
+                self.rows("Token parameter", &settings.extra);
+            }
         }
     }
 
@@ -256,6 +269,12 @@ impl Scan {
         self.variables(None, &collection.variables);
         self.rows("Header", &collection.headers);
         self.auth(&collection.auth);
+    }
+
+    fn folder(&mut self, folder: &Folder) {
+        self.item.clone_from(&folder.name);
+        self.rows("Header", &folder.headers);
+        self.auth(&folder.auth);
     }
 
     fn environment(&mut self, file: &str, environment: &Environment) {
@@ -360,7 +379,7 @@ fn is_literal(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Capture, CaptureSource, Message, Part};
+    use crate::model::{Capture, CaptureSource, Message, OAuth2, Part};
 
     fn fields(path: &str, value: &impl serde::Serialize) -> Vec<String> {
         let text = serde_json::to_string_pretty(value).unwrap();
@@ -375,6 +394,26 @@ mod tests {
 
     fn json(text: &str) -> Vec<String> {
         in_request(|request| request.body = Body::Json { text: text.into() })
+    }
+
+    #[test]
+    fn secrets_of_a_folder_are_found() {
+        let folder = Folder {
+            headers: vec![
+                KeyValue::new("X-Api-Key", "abc"),
+                KeyValue::new("X-Team", "a"),
+            ],
+            auth: Auth::Bearer {
+                token: "abc".into(),
+            },
+            ..Folder::new("Admin")
+        };
+        let text = serde_json::to_string_pretty(&folder).unwrap();
+        let found = scan("api/requests/users/admin/folder.json", &text);
+        let fields: Vec<_> = found.iter().map(|f| f.field.as_str()).collect();
+        assert_eq!(fields, ["Header \"X-Api-Key\"", "Bearer token"]);
+        assert_eq!(found[0].place, Place::Folder("users/admin".into()));
+        assert_eq!(found[0].item, "Admin");
     }
 
     #[test]
@@ -570,6 +609,22 @@ mod tests {
             password: "hunter2".into(),
         };
         assert_eq!(fields("api/collection.json", &collection), ["Password"]);
+    }
+
+    #[test]
+    fn a_client_secret_is_found() {
+        let auth = |secret: &str, key: &str| {
+            in_request(|request| {
+                request.auth = Auth::OAuth2(Box::new(OAuth2 {
+                    client_secret: secret.into(),
+                    extra: vec![KeyValue::new("api_key", key)],
+                    ..OAuth2::default()
+                }));
+            })
+        };
+        assert_eq!(auth("{{secret}}", "{{key}}"), [""; 0]);
+        let found = ["Client secret", "Token parameter \"api_key\""];
+        assert_eq!(auth("hunter2", "hunter3"), found);
     }
 
     #[test]

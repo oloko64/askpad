@@ -133,10 +133,8 @@ impl QuickOpen {
 fn collect(root: &Path, place: &str, nodes: &[Node], candidates: &mut Vec<Candidate>) {
     for node in nodes {
         match node {
-            Node::Folder {
-                folder, children, ..
-            } => {
-                let place = format!("{place} / {}", folder.name);
+            Node::Folder { children, .. } => {
+                let place = format!("{place} / {}", node.name());
                 collect(root, &place, children, candidates);
             }
             Node::Request { path, request } => {

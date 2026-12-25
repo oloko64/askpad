@@ -37,6 +37,10 @@ pub enum Action {
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
+    FolderSettings {
+        root: PathBuf,
+        path: PathBuf,
+    },
     Cookies(PathBuf),
     History(PathBuf),
     Open {
@@ -293,7 +297,15 @@ impl Tree<'_> {
         let path = node.path();
         let is_open = self.open_folders.contains(path);
         let (marker, problem) = match node {
-            Node::Folder { .. } => (Marker::Arrow(is_open), None),
+            Node::Folder { folder, .. } => {
+                let problem = folder.as_ref().err().map(|error| {
+                    format!(
+                        "folder.json cannot be read: {error}\n\
+                         Correct the file, and askpad reads it again."
+                    )
+                });
+                (Marker::Arrow(is_open), problem)
+            }
             Node::Request {
                 request: Ok(request),
                 ..
@@ -301,7 +313,7 @@ impl Tree<'_> {
             Node::Request {
                 request: Err(error),
                 ..
-            } => (Marker::None, Some(error)),
+            } => (Marker::None, Some(error.clone())),
         };
         let row = Row {
             id: ui.scope_id().with((self.root, path)),
@@ -314,7 +326,7 @@ impl Tree<'_> {
             broken: problem.is_some(),
         };
         let (mut response, menu) = row.show(ui);
-        if let Some(problem) = problem {
+        if let Some(problem) = &problem {
             response = response.on_hover_text(problem);
         }
 
@@ -355,8 +367,16 @@ impl Tree<'_> {
         let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) else {
             return;
         };
-        let is_folder = matches!(node, Node::Folder { .. });
-        if dragged.root != self.root || node.path().starts_with(&dragged.path) {
+        let parent = node.path().parent().unwrap_or(Path::new(""));
+        let is_in_broken_folder = matches!(
+            self.store.node(parent),
+            Some(Node::Folder { folder: Err(_), .. })
+        );
+        let is_folder = matches!(node, Node::Folder { folder: Ok(_), .. });
+        if dragged.root != self.root
+            || node.path().starts_with(&dragged.path)
+            || is_in_broken_folder
+        {
             ui.ctx().set_cursor_icon(CursorIcon::NoDrop);
             return;
         }
@@ -378,7 +398,6 @@ impl Tree<'_> {
             return;
         }
 
-        let parent = node.path().parent().unwrap_or(Path::new(""));
         let (folder, index) = if into {
             self.open_folders.insert(node.path().to_owned());
             (node.path().to_owned(), usize::MAX)
@@ -413,7 +432,7 @@ fn node_menu(
 ) -> Option<Action> {
     let mut action = None;
     let (root, path) = (root.to_owned(), path.to_owned());
-    if is_folder {
+    if is_folder && !is_broken {
         if ui.button("New request…").clicked() {
             action = Some(Action::NewRequest {
                 root: root.clone(),
@@ -427,6 +446,12 @@ fn node_menu(
             });
         }
         ui.separator();
+        if ui.button("Settings…").clicked() {
+            action = Some(Action::FolderSettings {
+                root: root.clone(),
+                path: path.clone(),
+            });
+        }
     }
     if !is_broken {
         if ui.button("Rename…").clicked() {

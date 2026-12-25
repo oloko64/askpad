@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use askpad_core::{bundle::Encrypted, export::Format, import::curl, storage::Node};
+use askpad_core::{bundle::Encrypted, export::Format, import::curl, oauth::Server, storage::Node};
 use eframe::egui::{
     self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
 };
@@ -73,12 +73,33 @@ pub enum Modal {
     QuitLocked {
         changed: usize,
     },
+    /// A login would go to servers that the user has not confirmed.
+    TokenServers {
+        tab: u64,
+        servers: Vec<Server>,
+        next: NextStep,
+    },
+    /// Adds a rule that takes a value from the response.
+    UseAsVariable {
+        tab: u64,
+        path: String,
+        name: String,
+        /// The variables that rules fill already, and what they take.
+        rules: Vec<(String, String)>,
+    },
     /// The file was changed by another program since it was opened.
     Conflict {
         tab: u64,
         name: String,
         close: bool,
     },
+}
+
+/// What goes on after the servers are confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStep {
+    Send { force: bool },
+    GetToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +166,8 @@ impl Modal {
             Self::SaveAs { .. } => "Save request",
             Self::CloseChanged { .. } | Self::QuitLocked { .. } => "Unsaved changes",
             Self::Conflict { .. } => "Changed on disk",
+            Self::TokenServers { .. } => "Not sent yet",
+            Self::UseAsVariable { .. } => "Use as variable",
         }
     }
 
@@ -160,7 +183,20 @@ impl Modal {
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::Conflict { .. } => "Keep mine",
             Self::QuitLocked { .. } => "Quit without saving",
+            Self::TokenServers { servers, .. } if servers.len() > 1 => "Allow these servers",
+            Self::TokenServers { .. } => "Allow this server",
+            Self::UseAsVariable { .. } if self.replaced_rule().is_some() => "Replace rule",
+            Self::UseAsVariable { .. } => "Add rule",
         }
+    }
+
+    /// What the rule takes that would be replaced.
+    fn replaced_rule(&self) -> Option<&str> {
+        let Self::UseAsVariable { name, rules, .. } = self else {
+            return None;
+        };
+        let known = rules.iter().find(|(known, _)| known == name.trim());
+        known.map(|(_, source)| source.as_str())
     }
 
     fn name_mut(&mut self) -> Option<&mut String> {
@@ -170,13 +206,15 @@ impl Modal {
             | Self::NewRequest { name, .. }
             | Self::NewFolder { name, .. }
             | Self::Rename { name, .. }
-            | Self::SaveAs { name, .. } => Some(name),
+            | Self::SaveAs { name, .. }
+            | Self::UseAsVariable { name, .. } => Some(name),
             Self::Export { .. }
             | Self::Imported(_)
             | Self::ImportPassword { .. }
             | Self::ImportCurl { .. }
             | Self::CloseChanged { .. }
             | Self::QuitLocked { .. }
+            | Self::TokenServers { .. }
             | Self::Conflict { .. } => None,
         }
     }
@@ -229,7 +267,20 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         if let Some(name) = current.name_mut() {
             submitted |= name_field(ui, name);
         }
+        if let Some(source) = current.replaced_rule() {
+            ui.colored_label(
+                theme::warning(ui.visuals().dark_mode),
+                format!("Replaces the rule that takes {source}"),
+            );
+        }
         match current {
+            Modal::UseAsVariable { path, .. } => {
+                ui.add(egui::Label::new(RichText::new(&*path).monospace()).truncate());
+                ui.weak(
+                    "Every successful response puts its value into this variable. \
+                     The value is secret and stays on this computer.",
+                );
+            }
             Modal::NewCollection { folder, .. } => {
                 ui.weak(format!("Gets its own folder in {folder}"));
             }
@@ -268,12 +319,17 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
                 }
             }
             Modal::SaveAs { target, .. } => target_field(ui, target, workspace),
+            Modal::TokenServers { servers, .. } => token_servers(ui, servers),
             _ => {}
         }
         ui.add_space(10.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let label = RichText::new(current.confirm_label()).strong();
-            let button = Button::new(label).fill(ui.visuals().selection.bg_fill);
+            let mut button = Button::new(label);
+            // The highlighted button is always the safe choice.
+            if !matches!(current, Modal::TokenServers { .. }) {
+                button = button.fill(ui.visuals().selection.bg_fill);
+            }
             let is_complete = current.is_complete();
             confirmed = ui.add_enabled(is_complete, button).clicked() || (is_complete && submitted);
             if !matches!(current, Modal::Imported(_)) {
@@ -302,6 +358,26 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         *modal = None;
     }
     None
+}
+
+fn token_servers(ui: &mut Ui, servers: &[Server]) {
+    ui.label("To get an access token, askpad would send your login to:");
+    ui.add_space(4.0);
+    for server in servers {
+        ui.monospace(&server.origin);
+    }
+    ui.add_space(4.0);
+    if servers.iter().any(|server| !server.is_encrypted) {
+        ui.colored_label(
+            theme::warning(ui.visuals().dark_mode),
+            "http:// is not encrypted. Others on the network can read the client secret and \
+             the token.",
+        );
+    }
+    ui.weak(
+        "askpad asks once for each server of a collection, because others who share it can \
+         change the address.",
+    );
 }
 
 fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
@@ -454,8 +530,15 @@ fn target_field(ui: &mut Ui, target: &mut Option<(PathBuf, PathBuf)>, workspace:
 
 fn collect_folders(nodes: &[Node], folders: &mut Vec<PathBuf>) {
     for node in nodes {
-        if let Node::Folder { path, children, .. } = node {
-            folders.push(path.clone());
+        if let Node::Folder {
+            path,
+            folder,
+            children,
+        } = node
+        {
+            if folder.is_ok() {
+                folders.push(path.clone());
+            }
             collect_folders(children, folders);
         }
     }

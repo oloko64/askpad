@@ -6,14 +6,14 @@ use std::{ffi::OsStr, fs, path::Path};
 use serde_json::{Value, json};
 
 use super::common::{
-    Notes, Parent, as_text, convert_generated, decoded, drop_content_type, is_set, list, map_auth,
-    map_request, path_params, text,
+    Notes, Parent, as_text, convert_generated, decoded, drop_content_type, finish_oauth2, is_set,
+    list, map_request, map_settings, path_params, text,
 };
 use crate::{
     bundle::{Bundle, Converted, Item, Settings, or_untitled},
     model::{
-        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Environment, KeyValue, Message, Part,
-        PartValue, Request, Variable,
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, ClientAuth, Environment, Grant,
+        KeyValue, Message, OAuth2, Part, PartValue, Request, Variable,
     },
     url::split_query,
 };
@@ -145,11 +145,7 @@ fn convert(json: &Value, root: Option<&Path>, mut notes: Notes) -> Converted {
     for variable in &mut settings.variables {
         change(&mut variable.value);
     }
-    for header in &mut settings.headers {
-        change(&mut header.name);
-        change(&mut header.value);
-    }
-    map_auth(&mut settings.auth, &mut change);
+    map_settings(&mut settings.headers, &mut settings.auth, &mut change);
 
     let mut importer = Importer { root, notes };
     let bundle = Bundle {
@@ -226,18 +222,24 @@ impl Importer<'_> {
                 let defaults = &node["request"];
                 note_extras(defaults, &place, &mut self.notes);
                 // Settings without auth mean that there is none.
-                let own_auth = match defaults {
+                let mut auth = match defaults {
                     Value::Object(_) => auth(&defaults["auth"], &place, &mut self.notes),
                     _ => Auth::Inherit,
                 };
+                let mut headers = rows(&defaults["headers"]);
+                map_settings(&mut headers, &mut auth, &mut |text| {
+                    *text = convert_text(text, &place, &mut self.notes);
+                });
                 let parent = parent.child(
-                    Some(own_auth).filter(|auth| *auth != Auth::Inherit),
-                    rows(&defaults["headers"]),
+                    Some(auth.clone()).filter(|auth| !auth.is_inherited()),
+                    &headers,
                     variables(&defaults["variables"]),
                 );
                 let inside = self.items(&node["items"], &format!("{place}/"), &parent, depth + 1);
                 items.push(Item::Folder {
                     name,
+                    headers,
+                    auth,
                     items: inside,
                 });
                 continue;
@@ -245,11 +247,10 @@ impl Importer<'_> {
             let Some(mut request) = self.request(node, name, &place) else {
                 continue;
             };
-            parent.apply(&mut request, |request| {
-                map_request(request, &mut |text| {
-                    convert_text(text, &place, &mut self.notes)
-                });
+            map_request(&mut request, &mut |text| {
+                convert_text(text, &place, &mut self.notes)
             });
+            parent.add_variables(&mut request);
             items.push(Item::Request(Box::new(request)));
         }
         items
@@ -569,11 +570,60 @@ fn auth(json: &Value, place: &str, notes: &mut Notes) -> Auth {
                 ApiKeyPlacement::Header
             },
         },
+        Some("oauth2") => oauth2(json, place, notes).map_or(Auth::None, Auth::OAuth2),
         Some(other) => {
             notes.add(format!("Auth of the type {other}"), place);
             Auth::None
         }
     }
+}
+
+/// `None` for a way to get a token that askpad does not have.
+fn oauth2(json: &Value, place: &str, notes: &mut Notes) -> Option<Box<OAuth2>> {
+    let grant = match &*text(json, "flow") {
+        "client_credentials" => Grant::ClientCredentials,
+        "authorization_code" => Grant::AuthorizationCode,
+        other => {
+            notes.add(format!("OAuth 2 with the grant {other}"), place);
+            return None;
+        }
+    };
+    let mut extra: Vec<KeyValue> = Vec::new();
+    for step in ["authorizationRequest", "accessTokenRequest"] {
+        let rows = json["additionalParameters"][step].as_array();
+        for row in rows.into_iter().flatten() {
+            let name = text(row, "name");
+            if row["placement"] == "header" {
+                notes.add("Headers for the token server of OAuth 2", place);
+            } else if !name.is_empty() && !extra.iter().any(|other| other.name == name) {
+                extra.push(KeyValue::new(name, text(row, "value")));
+            }
+        }
+    }
+    if !json["tokenConfig"]["placement"]["query"].is_null() {
+        notes.add(
+            "The OAuth 2 token in the address (it is sent in a header)",
+            place,
+        );
+    }
+    let client = &json["credentials"];
+    let mut settings = OAuth2 {
+        grant,
+        token_url: text(json, "accessTokenUrl"),
+        authorization_url: text(json, "authorizationUrl"),
+        client_id: text(client, "clientId"),
+        client_secret: text(client, "clientSecret"),
+        scope: text(json, "scope"),
+        client_auth: if client["placement"] == "basic_auth_header" {
+            ClientAuth::Basic
+        } else {
+            ClientAuth::Body
+        },
+        redirect_url: text(json, "callbackUrl"),
+        extra,
+    };
+    finish_oauth2(&mut settings, place, notes);
+    Some(Box::new(settings))
 }
 
 fn convert_text(text: &str, place: &str, notes: &mut Notes) -> String {
@@ -704,9 +754,15 @@ settings: { timeout: 1500, followRedirects: false }
         );
 
         let [
-            Item::Folder { items: open, .. },
+            Item::Folder {
+                items: open,
+                auth: open_auth,
+                ..
+            },
             Item::Folder {
                 name,
+                headers,
+                auth,
                 items: orders,
             },
             Item::Request(ping),
@@ -724,7 +780,9 @@ settings: { timeout: 1500, followRedirects: false }
         );
         assert_eq!(create.params.len(), 2);
         assert_eq!(create.auth, Auth::Inherit);
-        assert_eq!(create.headers, [KeyValue::new("X-F", "f")]);
+        assert_eq!(create.headers, []);
+        assert_eq!(*headers, [KeyValue::new("X-F", "f")]);
+        assert_eq!(*auth, Auth::Inherit);
         assert_eq!(
             create.variables,
             [Variable::new("n", "5"), Variable::new("id", "7")]
@@ -749,7 +807,7 @@ settings: { timeout: 1500, followRedirects: false }
         let live = request_at(open, 1);
         assert!(live.is_websocket());
         // The folder has settings without auth, which turns it off.
-        assert_eq!(live.auth, Auth::None);
+        assert_eq!((&live.auth, open_auth), (&Auth::Inherit, &Auth::None));
 
         let names: Vec<_> = bundle
             .environments
@@ -789,6 +847,41 @@ settings: { timeout: 1500, followRedirects: false }
         std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
         std::os::unix::fs::symlink(dir.path().join("secret.yml"), root.join("s.yml")).unwrap();
         assert_eq!(import::read_plain(&root).unwrap().bundle.items, []);
+    }
+
+    #[test]
+    fn oauth2_settings_are_kept() {
+        let text = format!(
+            "{ROOT}{}",
+            r#"items:
+  - info: { name: R, type: http }
+    http:
+      url: a.io
+      auth:
+        type: oauth2
+        flow: client_credentials
+        accessTokenUrl: "{{base}}/token"
+        credentials: { clientId: me, clientSecret: "{{s}}", placement: basic_auth_header }
+        scope: read
+        additionalParameters:
+          accessTokenRequest: [{ name: audience, value: x, placement: body }]
+  - info: { name: P, type: http }
+    http: { url: a.io, auth: { type: oauth2, flow: implicit } }
+"#
+        );
+        let Converted { bundle, notes } = import::read(&text).unwrap();
+        let expected = OAuth2 {
+            token_url: "{{base}}/token".into(),
+            client_id: "me".into(),
+            client_secret: "{{s}}".into(),
+            scope: "read".into(),
+            extra: vec![KeyValue::new("audience", "x")],
+            ..OAuth2::default()
+        };
+        let auth = &request_at(&bundle.items, 0).auth;
+        assert_eq!(*auth, Auth::OAuth2(Box::new(expected)));
+        assert_eq!(request_at(&bundle.items, 1).auth, Auth::None);
+        assert_eq!(notes, ["OAuth 2 with the grant implicit: P"]);
     }
 
     #[test]

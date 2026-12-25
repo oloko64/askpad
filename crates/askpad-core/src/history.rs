@@ -156,6 +156,7 @@ impl SavedResponse {
                 bytes: Arc::new(text.clone().into_bytes()),
                 received: self.received,
                 truncated: false,
+                image: None,
                 problem: (!is_kept)
                     .then(|| "The history keeps only text bodies up to 256 KB".to_owned()),
                 text: is_kept.then(|| body_text(text)),

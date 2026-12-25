@@ -139,6 +139,7 @@ impl App {
     pub(super) fn open_password_window(&mut self) {
         // Everything must be on disk before the files are converted.
         self.save_cookies();
+        self.save_tokens();
         self.save_session();
         self.password = Some(PasswordWindow::new(&self.local, false));
     }

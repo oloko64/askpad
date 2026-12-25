@@ -4,15 +4,19 @@ Please report a vulnerability in private, through "Report a vulnerability" in th
 
 ## What askpad does with your data
 
-- It has no accounts, no telemetry and no update check. It only connects to the addresses in your requests and, if you connect your collections folder to a Git remote, to that remote.
-- Values that are marked as secret, client certificates with their keys, cookies, the history, deleted items and your open tabs are stored in your user data folder, outside of the collection. They are always encrypted (XChaCha20-Poly1305). See "How secrets are encrypted" below.
+- It has no accounts, no telemetry and no update check. It only connects to the addresses in your requests, to the token server of a request that uses OAuth 2 and, if you connect your collections folder to a Git remote, to that remote.
+- Values that are marked as secret, client certificates with their keys, access tokens, cookies, the history, deleted items and your open tabs are stored in your user data folder, outside of the collection. They are always encrypted (XChaCha20-Poly1305). See "How secrets are encrypted" below.
 - The decrypted data is only in memory while askpad runs.
 - Not encrypted are the files of your collections, and backups from the time when askpad did not encrypt everything yet. Memory that your system writes to the disk, such as swap or hibernation, can also hold secrets.
-- Files of a collection hold the names of secrets, never their values. A token or password that you type into the auth, a header, a parameter or a form field becomes a secret variable when you save. askpad cannot recognize every secret in an address or a body, so use a variable there.
+- Files of a collection hold the names of secrets, never their values. A token or password that you type into the auth, a header, a parameter or a form field becomes a secret variable when you save. This includes the settings of folders and collections. askpad cannot recognize every secret in an address or a body, so use a variable there.
 - Secrets are hidden on the screen until you click "Show". This includes cookies, headers of responses and values taken from responses. The body of a response is shown as it is.
 - An export never has the values of secrets, unless you ask for them each time. The file is then encrypted with a password that you choose (Argon2id and XChaCha20-Poly1305).
 - Git runs only for your collections folder. In the background, askpad looks for changes and asks the remote for news, at most every five minutes. It pulls and pushes only when you click.
 - A push contains only the files of collections and `.gitignore`. Before it, askpad looks for values that look like secrets in the changed files and in all commits that are not pushed yet. This finds many mistakes, but not every secret, so read the list before you push.
+- A request can get its auth from the folder or collection around it. askpad shows from which one, says so when a move changes it, and sends nothing if a folder on the way cannot be read.
+- With OAuth 2, askpad contacts the token server only when you send a request or click "Get token". Tokens are encrypted, hidden, and never part of a collection, an export or the history. Copied code only has the token if you turn on "Fill in variables".
+- askpad asks before your login goes to a new token server, because others who share the collection can change the address. It warns if the connection is not encrypted. It never follows a redirect with your login.
+- A login in the browser always uses PKCE. askpad waits for its end only on your own computer, for at most five minutes.
 - Imported requests that send a file from your computer ask before the first time.
 - Certificates of servers are checked, unless a request turns that off in its options.
 - A client certificate is sent only over an encrypted connection, only to the hosts that you enter, and only if the server asks for it. After a redirect, askpad chooses again for the new host. The key never leaves your computer: the server gets the certificate and a signature. askpad cannot show, copy or export the key, and it does not save the passphrase of the file.

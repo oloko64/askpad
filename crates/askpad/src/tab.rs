@@ -14,17 +14,22 @@ use askpad_core::{
     cookies::Jar,
     http::{Engine, SendId},
     json,
+    log::State,
     model::{Auth, Body, Collection, KeyValue, Request},
+    oauth::{TokenSource, Tokens},
     prepare::{PreparedRequest, prepare},
-    resolve::{preview, resolve},
-    socket::{Socket, State},
+    resolve::{oauth2, preview, resolve},
+    socket::Socket,
     url::split_query,
     variables::{HIDDEN, Problem, Scopes, references, with_dots},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{request_panel::Section, response_panel::Shown, socket_panel::SocketView};
+use crate::{
+    request_panel::Section, response_panel::Shown, socket_panel::SocketView,
+    stream_panel::StreamView, token_panel::Pending,
+};
 
 pub enum ResponseState {
     Empty,
@@ -37,15 +42,25 @@ pub enum ResponseState {
     Blocked(Vec<Problem>),
     Done(Box<Shown>),
     Socket(Box<SocketView>),
+    Stream(Box<StreamView>),
 }
 
 /// What surrounds a request: its collection and the variables it can use.
 #[derive(Default)]
 pub struct Context {
+    /// With the headers and auth of the folders around the request.
     pub collection: Option<Collection>,
+    /// Says where the auth comes from.
+    pub inherited_auth: String,
+    /// Why nothing can be sent, for example because a folder cannot be read.
+    pub problem: Option<String>,
     pub scopes: Arc<Scopes>,
     pub cookies: Option<Arc<Jar>>,
     pub certificates: Candidates,
+    pub tokens: Arc<Tokens>,
+    /// File name of the selected environment.
+    pub environment: Option<String>,
+    pub pending_tokens: Vec<Pending>,
     /// Files that must not be sent before the user agreed.
     pub unconfirmed_files: BTreeSet<String>,
 }
@@ -58,8 +73,20 @@ impl Context {
             .is_ok_and(|request| self.certificates.choose(&request.url).is_some())
     }
 
+    /// Where the token of a request comes from, if it uses OAuth 2, and the problems with
+    /// the variables of its settings.
+    pub fn token_source(&self, request: &Request) -> Option<(TokenSource, Vec<Problem>)> {
+        let (settings, problems) = oauth2(request, self.collection.as_ref(), &self.scopes)?;
+        let environment = self.environment.as_deref();
+        let source = TokenSource::new(settings, environment, Arc::clone(&self.tokens));
+        Some((source, problems))
+    }
+
     /// The address that is sent, for showing it while it is typed. It has no secrets.
     pub fn preview_url(&self, request: &Request) -> Option<String> {
+        if self.problem.is_some() {
+            return None;
+        }
         let mut auth = match (&request.auth, &self.collection) {
             (Auth::Inherit, Some(collection)) => collection.auth.clone(),
             (auth, _) => auth.clone(),
@@ -163,6 +190,8 @@ pub struct Tab {
     pub sent_with: Option<String>,
     /// The request that the response belongs to.
     pub sent: Option<Request>,
+    /// Whether the last request had a token of OAuth 2.
+    pub sent_token: bool,
     /// Why the JSON body is not valid. Updated when the body changes.
     pub json_problem: Option<String>,
 }
@@ -182,6 +211,7 @@ impl Tab {
             download: None,
             sent_with: None,
             sent: None,
+            sent_token: false,
             json_problem: None,
         };
         tab.check_json();
@@ -262,7 +292,9 @@ impl Tab {
         self.move_query_to_params();
         self.cancel(engine);
         self.sent = Some(self.request.clone());
-        self.response = match self.prepare(context, force) {
+        let prepared = self.prepare(context, force);
+        self.sent_token = prepared.as_ref().is_ok_and(|sent| sent.token.is_some());
+        self.response = match prepared {
             Ok(request) if self.request.is_websocket() => {
                 let socket = engine.connect(request, context.cookies.as_ref());
                 ResponseState::Socket(Box::new(SocketView::new(socket)))
@@ -280,6 +312,9 @@ impl Tab {
         context: &Context,
         force: bool,
     ) -> Result<PreparedRequest, ResponseState> {
+        if let Some(problem) = &context.problem {
+            return Err(ResponseState::Failed(problem.clone()));
+        }
         let mut resolved = resolve(&self.request, context.collection.as_ref(), &context.scopes);
         let files = files_of(&self.request).into_iter();
         let unconfirmed = files.filter(|file| context.unconfirmed_files.contains(*file));
@@ -291,16 +326,26 @@ impl Tab {
         }
         let mut prepared = prepare(&resolved.request).map_err(ResponseState::Failed)?;
         prepared.certificates = context.certificates.clone();
+        if prepared.token.is_some() {
+            if context.scopes.is_locked {
+                let problem = "This request needs an access token. Unlock your secrets first";
+                return Err(ResponseState::Failed(problem.into()));
+            }
+            let source = context.token_source(&self.request);
+            prepared.token = source.map(|(source, _)| source);
+        }
         Ok(prepared)
     }
 
     pub fn cancel(&mut self, engine: &mut Engine) {
-        if let ResponseState::Loading { id, .. } = self.response {
-            engine.cancel(id);
-            self.response = ResponseState::Empty;
-        }
-        if let ResponseState::Socket(view) = &self.response {
-            view.socket.close(1000, "");
+        match &mut self.response {
+            ResponseState::Loading { id, .. } => {
+                engine.cancel(*id);
+                self.response = ResponseState::Empty;
+            }
+            ResponseState::Socket(view) => view.socket.close(1000, ""),
+            ResponseState::Stream(view) => view.stream.stop(),
+            _ => {}
         }
     }
 
@@ -309,6 +354,7 @@ impl Tab {
         match &self.response {
             ResponseState::Loading { .. } => true,
             ResponseState::Socket(view) => view.socket.log().is_running(),
+            ResponseState::Stream(view) => view.stream.log().is_running(),
             _ => false,
         }
     }

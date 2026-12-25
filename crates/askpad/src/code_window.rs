@@ -33,12 +33,20 @@ impl CodeWindow {
     }
 
     fn update(&mut self) {
+        if let Some(problem) = &self.context.problem {
+            self.code = Err(problem.clone());
+            return;
+        }
+        let source = self.context.token_source(&self.request);
+        let token = source.and_then(|(source, _)| source.token());
+        let token = token.filter(|token| !token.is_expired());
         let code = export(
             self.language,
             &self.request,
             self.context.collection.as_ref(),
             &self.context.scopes,
             self.with_values,
+            token.as_ref().map(|token| token.access.as_str()),
         );
         let needs_certificate = self.context.needs_certificate(&self.request);
         let code = code.map(|code| {
@@ -95,7 +103,9 @@ pub fn show(ctx: &Context, window: &mut CodeWindow) -> bool {
                     .fill(ui.visuals().extreme_bg_color)
                     .corner_radius(4)
                     .inner_margin(egui::Margin::symmetric(0, 6))
-                    .show(ui, |ui| viewer.ui(ui));
+                    .show(ui, |ui| {
+                        viewer.ui(ui);
+                    });
             }
             Err(error) => {
                 ui.add_space(12.0);

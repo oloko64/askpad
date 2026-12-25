@@ -83,6 +83,11 @@ impl App {
             self.open(root, path);
             return;
         }
+        if let Place::Folder(path) = &finding.place {
+            self.workspace.reveal(&root, Path::new(path));
+            self.open_folder_settings(root, path.into());
+            return;
+        }
         let is_locked = self.local.is_locked();
         let entry = self.workspace.entry(&root);
         let settings = entry.and_then(|entry| Settings::new(entry, is_locked));

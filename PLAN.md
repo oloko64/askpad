@@ -54,7 +54,7 @@ This is too large for one change. Each milestone ends with an app that works and
   collection.json              name, id, version, variables, headers, auth, item order
   environments/dev.json
   requests/login.json
-  requests/users/folder.json   folder name and item order
+  requests/users/folder.json   folder name, headers, auth and item order
   requests/users/list.json
 ```
 
@@ -68,7 +68,7 @@ This is too large for one change. Each milestone ends with an app that works and
 
 ### Variables
 
-- **Priority**: request, then active environment, then collection. Folders only group requests and hold no variables.
+- **Priority**: request, then active environment, then collection. Folders have headers and auth, but no variables: a fourth place would make it hard to see where a value comes from.
 - **Where they work**: URL, query parameters, header names and values, auth fields, every body type, multipart file paths, and inside other variables.
 - **Secrets**: a variable can be marked secret. Its name is saved in the collection and its value only in local state, readable by the current user only. With an optional password, all local state is encrypted (Argon2id, XChaCha20-Poly1305) and decrypted only in memory. Without one, it is not encrypted. (Rejected for v1: the OS keyring, because Linux machines without a Secret Service would need a second path anyway.)
 - **Missing variables**: Send is blocked with the list of missing names, plus a "Send anyway" button that sends the literal text. A body may legitimately contain `{{...}}`, for example a Handlebars template.
@@ -190,7 +190,7 @@ This is too large for one change. Each milestone ends with an app that works and
 ### M6 Interchange
 
 19. **JSON export and import**: a whole collection, folder or single request as one JSON file with its own extension. Import always creates a new collection id.
-20. **Postman**: import v2.0 and v2.1 collections and environment files, export v2.1. A path parameter `:id` becomes `{{id}}` with a request variable. Folder auth is copied into its requests. GraphQL bodies map both ways. WebSocket requests are left out of the export and listed in its summary.
+20. **Postman**: import v2.0 and v2.1 collections and environment files, export v2.1. A path parameter `:id` becomes `{{id}}` with a request variable. Folder auth stays in the folder. Postman has no headers for folders, so the export copies them into the requests. GraphQL bodies map both ways. WebSocket requests are left out of the export and listed in its summary.
 21. **Insomnia**: import v5 YAML (the current default) and v4 JSON, including GraphQL and WebSocket requests. `{{ _.name }}` becomes `{{name}}`.
 22. **Bruno**: import a folder of OpenCollection YAML, including GraphQL and WebSocket requests.
 23. **Import summary**: every importer reports what it could not convert (scripts, OAuth 2, template tags, gRPC) instead of dropping it silently.
@@ -204,8 +204,8 @@ This is too large for one change. Each milestone ends with an app that works and
 ## Out of scope
 
 - Scripts, assertions and a collection runner. Response-to-variable covers the common login case.
-- OAuth 2 flows, client certificates, AWS signatures, and a custom proxy setting. The system proxy works.
-- gRPC, server-sent events, GraphQL schema browsing and completion, and GraphQL subscriptions.
+- AWS signatures and a custom proxy setting. The system proxy works. Client certificates and OAuth 2 came after version 1, but without the password and implicit grants, which are not safe enough.
+- gRPC, GraphQL schema browsing and completion, and GraphQL subscriptions.
 - Accounts, cloud sync and team features. Git covers sharing, only with a click.
 - OpenAPI import. It is the best candidate for after v1.
 - Package formats such as AppImage, `.deb` and Flatpak, publishing to crates.io, and Linux on ARM.

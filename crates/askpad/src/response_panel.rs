@@ -6,7 +6,9 @@ use askpad_core::{
     http::{
         MAX_BODY_BYTES, MAY_NEED_CERTIFICATE, NEEDS_CERTIFICATE, REFUSES_CERTIFICATE, Response,
     },
+    locate::Location,
     model::{Body, Request},
+    oauth::NEEDS_LOGIN,
     sync::leaks::is_secret_header,
     variables::Source,
 };
@@ -16,7 +18,9 @@ use eframe::egui::{
 
 use crate::{
     fields::{self, DOTS, reveal_button},
-    socket_panel,
+    json_filter::{self, FilterBar, TargetCache},
+    picture_view::PictureView,
+    socket_panel, stream_panel,
     tab::{ResponseState, Tab},
     theme,
     viewer::Viewer,
@@ -35,19 +39,26 @@ pub struct Shown {
     raw: bool,
     /// The formatted and the raw body. `None` for binary data.
     viewers: Option<(Viewer, Viewer)>,
+    image: Option<Result<PictureView, String>>,
     /// What happened to the variables that are taken from the response.
     pub captured: Vec<(String, Result<Source, String>)>,
+    /// The server did not accept the token of OAuth 2.
+    pub is_token_refused: bool,
     /// Servers report the errors of GraphQL with the status 200.
     graphql_errors: usize,
     /// The text that is searched, while the search bar is open.
     search: Option<String>,
     focus_search: bool,
+    /// Works only on the formatted body.
+    filter: Option<FilterBar>,
+    target: TargetCache,
     /// When it arrived, for a response from the history.
     pub from_history: Option<String>,
 }
 
 impl Shown {
-    pub fn new(response: Response, request: Option<&Request>) -> Self {
+    pub fn new(mut response: Response, request: Option<&Request>) -> Self {
+        let image = response.body.image.take();
         let viewers = response.body.text.as_ref().map(|text| {
             (
                 Viewer::new(text.pretty.clone()),
@@ -65,10 +76,14 @@ impl Shown {
             section: Section::Body,
             raw: false,
             viewers,
+            image: image.map(|image| image.map(PictureView::new)),
             captured: Vec::new(),
+            is_token_refused: false,
             graphql_errors,
             search: None,
             focus_search: false,
+            filter: None,
+            target: TargetCache::default(),
             from_history: None,
         }
     }
@@ -87,14 +102,45 @@ impl Shown {
             pretty.find("");
             raw.find("");
         }
+        if let Some((viewer, _)) = self.filter.as_mut().and_then(FilterBar::matches) {
+            viewer.find("");
+        }
+    }
+
+    fn can_filter(&self) -> bool {
+        let is_whole = !self.response.body.truncated && !self.response.body.bytes.is_empty();
+        let is_json = |(pretty, _): &(Viewer, Viewer)| json_filter::has_paths(pretty.document());
+        is_whole && self.viewers.as_ref().is_some_and(is_json)
+    }
+
+    fn open_filter(&mut self, ui: &Ui, path: String) {
+        match (&mut self.filter, &self.viewers) {
+            (Some(filter), _) => filter.set_path(path),
+            (None, Some((pretty, _))) => {
+                self.filter = Some(FilterBar::new(ui, pretty.document(), path));
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Adds results of rules that ran again.
+    pub fn update_captured(&mut self, results: Vec<(String, Result<Source, String>)>) {
+        for (name, result) in results {
+            match self.captured.iter_mut().find(|(known, _)| *known == name) {
+                Some(known) => known.1 = result,
+                None => self.captured.push((name, result)),
+            }
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Save,
     Download,
     SendAnyway,
+    GetToken,
+    UseAsVariable(Location),
 }
 
 /// Shows why there is no response, and what can help.
@@ -142,7 +188,16 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         }
         ResponseState::Failed(error) => {
             failure(ui, error);
-            None
+            let mut action = None;
+            if error.contains(NEEDS_LOGIN) {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    if ui.button("Get token").clicked() {
+                        action = Some(Action::GetToken);
+                    }
+                });
+            }
+            action
         }
         ResponseState::Blocked(problems) => {
             let mut action = None;
@@ -167,6 +222,7 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             socket_panel::ui(ui, view);
             None
         }
+        ResponseState::Stream(view) => stream_panel::ui(ui, view),
         ResponseState::Done(shown) => done(ui, shown, tab.download.is_some()),
     }
 }
@@ -178,16 +234,40 @@ pub fn message(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     });
 }
 
+pub fn status(ui: &mut Ui, response: &Response) {
+    let text = format!("{} {}", response.status, response.reason);
+    let color = theme::status_color(response.status, ui.visuals().dark_mode);
+    ui.label(RichText::new(text.trim_end()).strong().color(color));
+}
+
+/// Shows what happened to the variables that are taken from a response.
+pub fn captures(ui: &mut Ui, captured: &[(String, Result<Source, String>)]) {
+    if captured.is_empty() {
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    ui.horizontal_wrapped(|ui| {
+        for (name, result) in captured {
+            match result {
+                Ok(source) => ui
+                    .label(RichText::new(format!("✔ {name}")).color(theme::success(dark)))
+                    .on_hover_text(format!("Saved in: {source}")),
+                Err(problem) => {
+                    ui.colored_label(theme::warning(dark), format!("⚠ {name}: {problem}"))
+                }
+            };
+        }
+    });
+}
+
 fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
     let mut action = None;
+    let can_filter = shown.can_filter() && !shown.raw;
     let response = &shown.response;
+    let is_filtered = can_filter && shown.filter.as_mut().is_some_and(|f| f.matches().is_some());
     let dark = ui.visuals().dark_mode;
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("{} {}", response.status, response.reason).trim_end())
-                .strong()
-                .color(theme::status_color(response.status, dark)),
-        );
+        status(ui, response);
         if shown.graphql_errors > 0 {
             let count = shown.graphql_errors;
             let end = if count == 1 { "" } else { "s" };
@@ -209,21 +289,29 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
             ui.weak(format!("From {time}"));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Save").on_hover_text("Save the body").clicked() {
+            let (save, copy) = if is_filtered {
+                ("Save the whole body", "Copy what the filter shows")
+            } else {
+                ("Save the body", "Copy the body")
+            };
+            if ui.button("Save").on_hover_text(save).clicked() {
                 action = Some(Action::Save);
             }
-            if let Some((_, raw)) = &shown.viewers
-                && ui.button("Copy").on_hover_text("Copy the body").clicked()
+            if let Some((pretty, raw)) = &shown.viewers
+                && ui.button("Copy").on_hover_text(copy).clicked()
             {
-                let viewer = if shown.raw {
-                    raw
-                } else {
-                    &shown.viewers.as_ref().expect("checked above").0
+                let filtered = shown.filter.as_mut().and_then(FilterBar::matches);
+                let viewer = match filtered {
+                    Some((viewer, _)) if is_filtered => viewer,
+                    _ if shown.raw => raw,
+                    _ => pretty,
                 };
                 ui.copy_text(viewer.document().text().to_owned());
             }
         });
     });
+    let mut toggle_filter = false;
+    let mut chosen = None;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut shown.section, Section::Body, "Body");
         let headers = format!("Headers {}", response.headers.len());
@@ -233,29 +321,48 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
             .text
             .as_ref()
             .is_some_and(|text| !std::sync::Arc::ptr_eq(&text.pretty, &text.raw));
-        if shown.section == Section::Body && formatted {
+        if shown.section == Section::Body {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.selectable_value(&mut shown.raw, true, "Raw");
-                ui.selectable_value(&mut shown.raw, false, "Pretty");
+                if formatted {
+                    ui.selectable_value(&mut shown.raw, true, "Raw");
+                    ui.selectable_value(&mut shown.raw, false, "Pretty");
+                }
+                let Some((pretty, _)) = shown.viewers.as_ref().filter(|_| can_filter) else {
+                    return;
+                };
+                toggle_filter = ui
+                    .selectable_label(shown.filter.is_some(), "Filter")
+                    .on_hover_text("Show only what a JSONPath matches")
+                    .clicked();
+                let filtered = shown.filter.as_mut().and_then(FilterBar::matches);
+                let (viewer, matches) = match filtered {
+                    Some((viewer, matches)) => (&*viewer, Some(&*matches)),
+                    None => (pretty, None),
+                };
+                ui.add_enabled_ui(viewer.place().is_some(), |ui| {
+                    ui.menu_button("Value ⏷", |ui| {
+                        chosen = json_filter::menu(ui, viewer, matches, &mut shown.target);
+                    })
+                    .response
+                    .on_hover_text("Use the value that you clicked or found")
+                    .on_disabled_hover_text("Click or find a value in the body first");
+                });
             });
         }
     });
 
-    if !shown.captured.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for (name, result) in &shown.captured {
-                match result {
-                    Ok(source) => ui
-                        .label(RichText::new(format!("✔ {name}")).color(theme::success(dark)))
-                        .on_hover_text(format!("Saved in: {source}")),
-                    Err(problem) => {
-                        ui.colored_label(theme::warning(dark), format!("⚠ {name}: {problem}"))
-                    }
-                };
+    if shown.is_token_refused {
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::warning(dark), "The token was refused");
+            // Sending again is left to the user, because it can change something twice.
+            if ui.button("Get a new token").clicked() {
+                action = Some(Action::GetToken);
             }
         });
     }
+    captures(ui, &shown.captured);
     let mut close_search = false;
+    let mut close_filter = false;
     match shown.section {
         Section::Headers => headers(ui, response),
         Section::Body => {
@@ -284,26 +391,67 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
                     ui.weak("The body is empty");
                 }),
                 Some((pretty, raw)) => {
-                    let viewer = if shown.raw { raw } else { pretty };
+                    let mut filtered = None;
+                    if can_filter && let Some(filter) = &mut shown.filter {
+                        close_filter = !filter.ui(ui);
+                        filtered = filter.matches();
+                    }
+                    let (viewer, matches) = match filtered {
+                        Some((viewer, matches)) => (viewer, Some(&*matches)),
+                        None if shown.raw => (raw, None),
+                        None => (pretty, None),
+                    };
                     if let Some(text) = &mut shown.search {
                         let focus = std::mem::take(&mut shown.focus_search);
                         close_search = !search_bar(ui, text, viewer, focus);
                     }
-                    egui::Frame::new()
-                        .fill(ui.visuals().extreme_bg_color)
-                        .corner_radius(4)
-                        .inner_margin(egui::Margin::symmetric(0, 6))
-                        .show(ui, |ui| viewer.ui(ui));
+                    if matches.is_some_and(|matches| matches.total == 0) {
+                        message(ui, |ui| {
+                            ui.weak("Nothing matches this path");
+                        });
+                    } else {
+                        let text = egui::Frame::new()
+                            .fill(ui.visuals().extreme_bg_color)
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(0, 6))
+                            .show(ui, |ui| viewer.ui(ui))
+                            .inner;
+                        if can_filter {
+                            text.context_menu(|ui| {
+                                let target = &mut shown.target;
+                                chosen = json_filter::menu(ui, viewer, matches, target);
+                            });
+                        }
+                    }
                 }
-                None => message(ui, |ui| {
-                    let kind = response.header("content-type").unwrap_or("unknown type");
-                    ui.weak(format!("Binary data, {kind}"));
-                }),
+                None => match &mut shown.image {
+                    Some(Ok(picture)) => picture.ui(ui),
+                    image => message(ui, |ui| {
+                        let kind = response.header("content-type").unwrap_or("unknown type");
+                        ui.weak(format!("Binary data, {kind}"));
+                        if let Some(Err(problem)) = image {
+                            ui.add(Label::new(RichText::new(problem.as_str()).weak()).wrap());
+                        }
+                    }),
+                },
             }
         }
     }
     if close_search {
         shown.close_search();
+    }
+    match (toggle_filter, shown.filter.is_some()) {
+        (true, false) => shown.open_filter(ui, String::new()),
+        (true, true) => shown.filter = None,
+        (false, _) if close_filter => shown.filter = None,
+        _ => {}
+    }
+    match chosen {
+        Some(json_filter::Action::Filter(path)) => shown.open_filter(ui, path),
+        Some(json_filter::Action::UseAsVariable(location)) => {
+            action = Some(Action::UseAsVariable(location));
+        }
+        None => {}
     }
     action
 }
@@ -354,7 +502,7 @@ fn search_bar(ui: &mut Ui, text: &mut String, viewer: &mut Viewer, focus: bool) 
     is_open
 }
 
-fn headers(ui: &mut Ui, response: &Response) {
+pub fn headers(ui: &mut Ui, response: &Response) {
     ScrollArea::vertical()
         .id_salt("response-headers")
         .auto_shrink(false)

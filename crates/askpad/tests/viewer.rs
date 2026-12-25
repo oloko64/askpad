@@ -1,7 +1,11 @@
 use std::{fmt::Write, sync::Arc, time::Instant};
 
 use askpad::viewer::Viewer;
-use askpad_core::document::{Document, Syntax};
+use askpad_core::{
+    document::{Document, Syntax},
+    filter::Filter,
+    locate::location_at,
+};
 use eframe::egui::{
     Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, Pos2, TouchPhase, Vec2,
 };
@@ -13,7 +17,9 @@ fn harness(document: Document) -> Harness<'static, Viewer> {
         .with_step_dt(1.0 / 60.0)
         .allow_missing_glyphs()
         .build_ui_state(
-            |ui, viewer: &mut Viewer| viewer.ui(ui),
+            |ui, viewer: &mut Viewer| {
+                viewer.ui(ui);
+            },
             Viewer::new(Arc::new(document)),
         );
     harness.run();
@@ -147,4 +153,32 @@ fn large_documents_stay_smooth() {
         );
         assert!(slow.as_millis() < 16, "{name} is too slow: {slow:?}");
     }
+}
+
+/// Run with: `cargo test --release --test viewer -- --ignored --nocapture`
+#[test]
+#[ignore = "measures time, needs a release build"]
+fn places_in_large_documents_are_found_quickly() {
+    let document = Arc::new(Document::pretty(large_json(50_000_000, ",")));
+    let text = document.text();
+    let size = text.len() as f64 / 1e6;
+    let start = Instant::now();
+    let (location, _) = location_at(text, text.len() - 30).unwrap();
+    let located = start.elapsed();
+
+    let (sender, woken) = std::sync::mpsc::channel();
+    let filter = Filter::new(Arc::clone(&document), move || sender.send(()).unwrap());
+    let mut times = Vec::new();
+    for path in ["$[*].id", "$[7].name"] {
+        let start = Instant::now();
+        filter.ask(path.into());
+        woken
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(filter.poll().unwrap().result.is_ok());
+        times.push(start.elapsed());
+    }
+    println!("{size:.0} MB: found {location} in {located:?}, filtered in {times:?}");
+    // The app does this in the background for large texts.
+    assert!(located.as_millis() < 500, "too slow: {located:?}");
 }

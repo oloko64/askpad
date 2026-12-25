@@ -10,8 +10,8 @@ use askpad_core::{
     json::{self, Token},
 };
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Galley, Id, Key, Pos2, Rect,
-    Sense, TextFormat, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
+    self, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Galley, Id, Key, PointerButton,
+    Pos2, Rect, Response, Sense, TextFormat, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
     accesskit::Role,
     text::{CCursor, LayoutJob},
 };
@@ -30,6 +30,8 @@ pub struct Viewer {
     left: f32,
     /// Byte offsets where the selection started and where it ends.
     selection: Option<(usize, usize)>,
+    /// Byte offset of the last click or of the last match of a search.
+    place: Option<usize>,
     needle: String,
     matches: Vec<Range<usize>>,
     current: usize,
@@ -44,6 +46,7 @@ impl Viewer {
             top: 0.0,
             left: 0.0,
             selection: None,
+            place: None,
             needle: String::new(),
             matches: Vec::new(),
             current: 0,
@@ -63,6 +66,7 @@ impl Viewer {
         let next = self.matches.partition_point(|found| found.start < top);
         self.current = if next < self.matches.len() { next } else { 0 };
         self.reveal = !self.matches.is_empty();
+        self.mark_match();
     }
 
     /// Goes to another match, and from the last one to the first.
@@ -72,7 +76,19 @@ impl Viewer {
             let step = if forward { 1 } else { count - 1 };
             self.current = (self.current + step) % count;
             self.reveal = true;
+            self.mark_match();
         }
+    }
+
+    fn mark_match(&mut self) {
+        if let Some(found) = self.matches.get(self.current) {
+            self.place = Some(found.start);
+        }
+    }
+
+    /// Where the user is in the text, if they clicked or searched.
+    pub fn place(&self) -> Option<usize> {
+        self.place
     }
 
     /// Such as "2 of 7".
@@ -116,12 +132,13 @@ impl Viewer {
         (a != b).then(|| a.min(b)..a.max(b))
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
+    /// The response is for menus. [`Self::place`] says where they were opened.
+    pub fn ui(&mut self, ui: &mut Ui) -> Response {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let id = response.id;
         if !ui.is_rect_visible(rect) {
-            return;
+            return response;
         }
 
         let font = TextStyle::Monospace.resolve(ui.style());
@@ -146,7 +163,7 @@ impl Viewer {
                 ui.set_cursor_icon(CursorIcon::Text);
             }
         }
-        if response.clicked() || response.drag_started() {
+        if response.clicked() || response.secondary_clicked() || response.drag_started() {
             response.request_focus();
         }
         if response.has_focus() {
@@ -162,7 +179,7 @@ impl Viewer {
         self.vertical_bar(ui, id, rect, visible_rows, max_top);
         self.horizontal_bar(ui, id, text_rect, content_width, max_left);
 
-        if response.dragged()
+        if response.dragged_by(PointerButton::Primary)
             && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
         {
             // Dragging past an edge scrolls in that direction.
@@ -242,6 +259,7 @@ impl Viewer {
                 );
             }
         }
+        response
     }
 
     fn layout_row(&self, ui: &Ui, row: usize, font: &FontId) -> Arc<Galley> {
@@ -272,7 +290,10 @@ impl Viewer {
         self.document.row_range(row).start + index
     }
 
-    fn select(&mut self, ui: &Ui, response: &egui::Response, offset: usize) {
+    fn select(&mut self, ui: &Ui, response: &Response, offset: usize) {
+        if ui.input(|i| i.pointer.any_pressed()) {
+            self.place = Some(offset);
+        }
         if response.triple_clicked() {
             let range = self.document.row_range(self.document.row_at(offset));
             self.selection = Some((range.start, range.end));
@@ -285,7 +306,7 @@ impl Viewer {
                 _ => offset,
             };
             self.selection = Some((anchor, offset));
-        } else if response.dragged()
+        } else if response.dragged_by(PointerButton::Primary)
             && let Some((_, end)) = &mut self.selection
         {
             *end = offset;
@@ -423,7 +444,7 @@ impl Viewer {
     }
 }
 
-fn paint_handle(ui: &Ui, response: &egui::Response, rect: Rect) {
+fn paint_handle(ui: &Ui, response: &Response, rect: Rect) {
     let strength = if response.dragged() {
         0.6
     } else if response.hovered() {

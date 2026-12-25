@@ -11,7 +11,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
     let mut viewer = Viewer::new(Arc::new(Document::pretty(text)));
     eframe::run_ui_native("viewer", eframe::NativeOptions::default(), move |ui, _| {
-        egui::CentralPanel::default().show(ui, |ui| viewer.ui(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            viewer.ui(ui);
+        });
     })?;
     Ok(())
 }

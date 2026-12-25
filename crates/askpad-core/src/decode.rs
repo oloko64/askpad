@@ -3,12 +3,14 @@
 //! The app does this itself, because reqwest removes the `Content-Encoding`
 //! and `Content-Length` headers when it decompresses, and hides them from the user.
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use encoding_rs::{Encoding, UTF_8};
 
 /// Sent as `Accept-Encoding`. Must match what [`decompress`] supports.
 pub const ACCEPT_ENCODING: &str = "gzip, deflate, br";
+
+const MAX_PART_BYTES: usize = 50 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Decompressed {
@@ -41,6 +43,105 @@ pub fn decompress(bytes: Vec<u8>, encoding: &str, limit: usize) -> Result<Decomp
         result.truncated |= truncated;
     }
     Ok(result)
+}
+
+/// Collects what a decoder writes for one part of a body.
+#[derive(Default)]
+struct Sink(Vec<u8>);
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // A few bytes can decompress to an enormous part.
+        if self.0.len() + bytes.len() > MAX_PART_BYTES {
+            return Err(std::io::Error::other("a part is too large"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum Decoder {
+    Gzip(flate2::write::MultiGzDecoder<Sink>),
+    /// It is not clear yet which kind of deflate it is.
+    Deflate(Vec<u8>),
+    Zlib(flate2::write::ZlibDecoder<Sink>),
+    RawDeflate(flate2::write::DeflateDecoder<Sink>),
+    Brotli(Box<brotli::DecompressorWriter<Sink>>),
+}
+
+impl Decoder {
+    fn feed(&mut self, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        if let Self::Deflate(start) = self {
+            start.extend_from_slice(bytes);
+            let [first, second, ..] = start[..] else {
+                return Ok(Vec::new());
+            };
+            let is_zlib =
+                first & 0x0f == 8 && u16::from_be_bytes([first, second]).is_multiple_of(31);
+            let start = std::mem::take(start);
+            *self = if is_zlib {
+                Self::Zlib(flate2::write::ZlibDecoder::new(Sink::default()))
+            } else {
+                Self::RawDeflate(flate2::write::DeflateDecoder::new(Sink::default()))
+            };
+            return self.feed(&start);
+        }
+        // Without the flush, events would appear late.
+        macro_rules! feed {
+            ($decoder:expr) => {{
+                $decoder.write_all(bytes)?;
+                $decoder.flush()?;
+                std::mem::take(&mut $decoder.get_mut().0)
+            }};
+        }
+        Ok(match self {
+            Self::Gzip(decoder) => feed!(decoder),
+            Self::Zlib(decoder) => feed!(decoder),
+            Self::RawDeflate(decoder) => feed!(decoder),
+            Self::Brotli(decoder) => feed!(decoder),
+            Self::Deflate(_) => unreachable!("replaced above"),
+        })
+    }
+}
+
+/// Undoes `Content-Encoding` while the body arrives.
+pub struct StreamDecoder(Vec<(String, Decoder)>);
+
+impl StreamDecoder {
+    pub fn new(encoding: &str) -> Result<Self, String> {
+        let mut decoders = Vec::new();
+        for name in encoding.split(',').rev() {
+            let name = name.trim().to_ascii_lowercase();
+            let decoder = match name.as_str() {
+                "" | "identity" => continue,
+                "gzip" | "x-gzip" => {
+                    Decoder::Gzip(flate2::write::MultiGzDecoder::new(Sink::default()))
+                }
+                "deflate" => Decoder::Deflate(Vec::new()),
+                "br" => Decoder::Brotli(Box::new(brotli::DecompressorWriter::new(
+                    Sink::default(),
+                    8192,
+                ))),
+                _ => return Err(format!("Unsupported content encoding \"{name}\"")),
+            };
+            decoders.push((name, decoder));
+        }
+        Ok(Self(decoders))
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let mut bytes = bytes.to_vec();
+        for (name, decoder) in &mut self.0 {
+            bytes = decoder
+                .feed(&bytes)
+                .map_err(|error| format!("The {name} data is damaged: {error}"))?;
+        }
+        Ok(bytes)
+    }
 }
 
 fn read(reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
@@ -163,6 +264,66 @@ mod tests {
             text(b"bad \xff", Some("application/problem+json"), false).unwrap(),
             "bad \u{fffd}"
         );
+    }
+
+    #[test]
+    fn parts_are_decompressed_as_they_arrive() {
+        fn parts<W: Write>(mut encoder: W, take: impl Fn(&mut W) -> Vec<u8>) -> Vec<Vec<u8>> {
+            let mut parts = Vec::new();
+            for text in ["first", "second"] {
+                encoder.write_all(text.as_bytes()).unwrap();
+                encoder.flush().unwrap();
+                parts.push(take(&mut encoder));
+            }
+            parts
+        }
+        let fast = Compression::fast();
+        for (encoding, parts) in [
+            ("", vec![b"first".to_vec(), b"second".to_vec()]),
+            (
+                "gzip",
+                parts(GzEncoder::new(Vec::new(), fast), |e| {
+                    std::mem::take(e.get_mut())
+                }),
+            ),
+            (
+                "Deflate",
+                parts(ZlibEncoder::new(Vec::new(), fast), |e| {
+                    std::mem::take(e.get_mut())
+                }),
+            ),
+            (
+                "deflate",
+                parts(DeflateEncoder::new(Vec::new(), fast), |e| {
+                    std::mem::take(e.get_mut())
+                }),
+            ),
+            (
+                "br",
+                parts(
+                    brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22),
+                    |e| std::mem::take(e.get_mut()),
+                ),
+            ),
+        ] {
+            let mut decoder = StreamDecoder::new(encoding).unwrap();
+            assert_eq!(decoder.feed(&parts[0]).unwrap(), b"first", "{encoding}");
+            let second: Vec<_> = parts[1]
+                .chunks(1)
+                .flat_map(|byte| decoder.feed(byte).unwrap())
+                .collect();
+            assert_eq!(second, b"second", "{encoding}");
+        }
+        assert!(StreamDecoder::new("zstd").is_err());
+        let mut damaged = StreamDecoder::new("gzip").unwrap();
+        assert!(damaged.feed(b"this is no gzip data").is_err());
+    }
+
+    #[test]
+    fn a_part_cannot_fill_the_memory() {
+        let bomb = brotli(&vec![0; MAX_PART_BYTES + 1]);
+        let mut decoder = StreamDecoder::new("br").unwrap();
+        assert!(decoder.feed(&bomb).is_err());
     }
 
     #[test]

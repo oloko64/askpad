@@ -5,6 +5,8 @@ use serde_json_path::JsonPath;
 
 use crate::{
     http::Response,
+    json,
+    locate::ranges_of,
     model::{Capture, CaptureSource},
 };
 
@@ -20,6 +22,9 @@ pub fn run(captures: &[Capture], response: &Response) -> Vec<(String, Result<Str
                     .header(name.trim())
                     .map(str::to_owned)
                     .ok_or_else(|| format!("The response has no header {name}")),
+                CaptureSource::Body(_) if response.is_event_stream() => {
+                    Err("The response is a stream of events. Only its headers can be used".into())
+                }
                 CaptureSource::Body(path) => json
                     .get_or_insert_with(|| {
                         serde_json::from_slice(&response.body.bytes)
@@ -27,14 +32,15 @@ pub fn run(captures: &[Capture], response: &Response) -> Vec<(String, Result<Str
                     })
                     .as_ref()
                     .map_err(Clone::clone)
-                    .and_then(|json| find(json, path)),
+                    .and_then(|json| find(json, &response.body.bytes, path)),
             };
             (capture.variable.trim().to_owned(), value)
         })
         .collect()
 }
 
-fn find(json: &Value, path: &str) -> Result<String, String> {
+/// Reads a `JSONPath`. The `$` at the start can be left out. Also returns the whole path.
+pub(crate) fn parse(path: &str) -> Result<(JsonPath, String), String> {
     let path = path.trim();
     let full = if path.starts_with('$') {
         path.to_owned()
@@ -44,25 +50,44 @@ fn find(json: &Value, path: &str) -> Result<String, String> {
         format!("$.{path}")
     };
     let parsed = JsonPath::parse(&full).map_err(|error| format!("{path}: {error}"))?;
-    match parsed.query(json).first() {
-        None => Err(format!("The body has nothing at {full}")),
-        Some(Value::Null) => Err(format!("The value at {full} is null")),
-        Some(Value::String(text)) => Ok(text.clone()),
-        Some(value) => Ok(value.to_string()),
+    Ok((parsed, full))
+}
+
+/// `text` is what `json` was read from.
+fn find(json: &Value, text: &[u8], path: &str) -> Result<String, String> {
+    let (parsed, full) = parse(path)?;
+    let found = parsed.query_located(json);
+    let Some(found) = found.first() else {
+        return Err(format!("The body has nothing at {full}"));
+    };
+    match found.node() {
+        Value::Null => Err(format!("The value at {full} is null")),
+        Value::String(text) => Ok(text.clone()),
+        Value::Bool(value) => Ok(value.to_string()),
+        // `Value` rounds large and exact numbers.
+        Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            let range = ranges_of(text, &[found.location().into()]).pop().flatten();
+            range
+                .and_then(|range| std::str::from_utf8(&text[range]).ok())
+                .map(json::compact)
+                .ok_or_else(|| format!("The value at {full} cannot be read"))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    fn find(text: &str, path: &str) -> Result<String, String> {
+        super::find(&serde_json::from_str(text).unwrap(), text.as_bytes(), path)
+    }
 
     #[test]
     fn finds_values_by_path() {
-        let json = serde_json::json!({
+        let json = r#"{
             "token": "a\"b",
             "data": { "items": [{ "id": 1 }, { "id": 2, "ok": true }], "none": null },
-            "with-dash": 1.50,
-        });
+            "with-dash": 1.50
+        }"#;
         for (path, expected) in [
             ("$.token", Some("a\"b")),
             ("token", Some("a\"b")),
@@ -70,14 +95,47 @@ mod tests {
             ("data.items[-1].ok", Some("true")),
             ("$.data.items[?@.ok].id", Some("2")),
             ("$..id", Some("1")),
-            ("['with-dash']", Some("1.5")),
+            ("['with-dash']", Some("1.50")),
             ("data.items[0]", Some("{\"id\":1}")),
             ("data.none", None),
             ("data.nope", None),
             ("$.[", None),
         ] {
-            assert_eq!(find(&json, path).ok().as_deref(), expected, "{path}");
+            assert_eq!(find(json, path).ok().as_deref(), expected, "{path}");
         }
-        assert_eq!(find(&serde_json::json!(["x"]), "[0]").unwrap(), "x");
+        assert_eq!(find(r#"["x"]"#, "[0]").unwrap(), "x");
+    }
+
+    #[test]
+    fn numbers_stay_as_they_are_written() {
+        for number in [
+            "0",
+            "18446744073709551615",
+            "18446744073709551616",
+            "123456789012345678901",
+            "-9223372036854775809",
+            "0.12345678901234567890",
+            "1.50",
+            "1e3",
+        ] {
+            let json = format!("{{ \"a\": [ {{ \"n\": {number} }} ] }}");
+            assert_eq!(find(&json, "a[0].n").unwrap(), number);
+            assert_eq!(find(&json, "a").unwrap(), format!("[{{\"n\":{number}}}]"));
+            assert_eq!(find(number, "$").unwrap(), number);
+        }
+    }
+
+    #[test]
+    fn unusual_names_are_found() {
+        let json = r#"{ "a/~b": 1e3, "": 2e3, "\u00e9 '": 3e3, "n": 4e3, "n": 5e3 }"#;
+        for (path, expected) in [
+            ("['a/~b']", "1e3"),
+            ("['']", "2e3"),
+            ("[\"é '\"]", "3e3"),
+            // The last one wins, as in most programs.
+            ("n", "5e3"),
+        ] {
+            assert_eq!(find(json, path).unwrap(), expected, "{path}");
+        }
     }
 }
