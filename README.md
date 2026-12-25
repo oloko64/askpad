@@ -198,4 +198,10 @@ On macOS, use Cmd instead of Ctrl, except for Ctrl+Tab.
 
 ## More
 
-[How to contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Plan for version 1](PLAN.md) · [MIT license](LICENSE)
+[How to contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Plan for version 1](PLAN.md)
+
+## License
+
+Copyright (C) 2026 OLoKo64
+
+askpad is free software under the [GNU General Public License, version 3](LICENSE). It comes without any warranty. Versions up to 0.6.3 were released under the MIT license.

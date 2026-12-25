@@ -25,7 +25,7 @@ This is too large for one change. Each milestone ends with an app that works and
 - The project started from an empty directory. There is no existing code to reuse.
 - Local toolchain: Rust 1.100.1, Go, Node 26 and curl are installed, so generated code can be tested for real. eframe 0.38.1 needs Rust 1.95 or newer.
 - Repository: https://github.com/oloko64/askpad, currently private.
-- Confirmed with you: the name askpad (free on crates.io), the MIT license, a release for every merge to `main`, egui, one folder per collection with one JSON file per request, environments per collection, and in v1: curl import, Postman/Insomnia import, export, response-to-variable, GraphQL and WebSocket. No scripting. The project will be open source.
+- Confirmed with you: the name askpad (free on crates.io), the MIT license (GPL-3.0 since the versions after 0.6.3), a release for every merge to `main`, egui, one folder per collection with one JSON file per request, environments per collection, and in v1: curl import, Postman/Insomnia import, export, response-to-variable, GraphQL and WebSocket. No scripting. The project will be open source.
 
 ## Assumptions & open questions
 
