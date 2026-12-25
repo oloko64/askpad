@@ -74,10 +74,14 @@ fn harness_with_keys(dir: TempDir, keys: Arc<MemoryKeyStore>) -> TestHarness {
                 keys,
             },
         );
-    // Until the key store answered, nothing is shown.
+    // Until the key store answered, nothing is shown, or a window that also has "Quit".
     let start = Instant::now();
     let is_there = |harness: &TestHarness, label| harness.query_by_label(label).is_some();
-    while !is_there(&harness, "Preferences") && !is_there(&harness, "Quit") {
+    let is_ready = |harness: &TestHarness| {
+        is_there(harness, "Preferences")
+            || is_there(harness, "Quit") && !is_there(harness, "Please wait")
+    };
+    while !is_ready(&harness) {
         assert!(start.elapsed() < Duration::from_secs(15), "no start");
         harness.step();
         std::thread::sleep(Duration::from_millis(1));

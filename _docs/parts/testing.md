@@ -34,5 +34,5 @@ Things that cost time before:
 - Tests that use Git must not depend on the settings of the person who runs them, such as signing. See `set_up_repository`.
 - Tests and trials never use `SystemKeyStore`, because that is the key store of the person who runs them. Use `MemoryKeyStore`. `fail` makes it missing or locked. `restart` keeps it, like a computer does.
 - An `App` with a `LocalStore` in a temporary folder still opens the real collections of the person who runs it, unless `collections_dir` is in its preferences. `harness_with_keys` sets it.
-- The app opens its data on a thread. `harness_in` waits until it is there.
+- The app opens its data on a thread. `harness_with_keys` waits until it is there. On a slow computer, a window with "Quit" and "Please wait" is shown until then, so "Quit" alone does not mean that the app is ready.
 - The password function is slow without optimization. `Cargo.toml` therefore optimizes `argon2` and `blake2` in development.
