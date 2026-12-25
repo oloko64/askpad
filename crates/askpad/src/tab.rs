@@ -70,6 +70,8 @@ impl Source {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedTab {
     source: Option<Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection: Option<PathBuf>,
     /// The edited request and the version on disk that it is based on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<Box<(Request, Request)>>,
@@ -90,7 +92,10 @@ impl SavedTab {
                 tab.refresh(&current);
                 Some(tab)
             }
-            (_, Some(draft), _) => Some(Tab::new(id, draft.0)),
+            (source, Some(draft), _) => Some(Tab {
+                collection: source.map(|source| source.root).or(self.collection),
+                ..Tab::new(id, draft.0)
+            }),
             (_, None, _) => None,
         }
     }
@@ -99,6 +104,8 @@ impl SavedTab {
 pub struct Tab {
     pub id: u64,
     pub source: Option<Source>,
+    /// The collection whose variables are used until there is a source.
+    pub collection: Option<PathBuf>,
     /// The request as it is on disk.
     pub saved: Request,
     pub request: Request,
@@ -106,6 +113,8 @@ pub struct Tab {
     pub response: ResponseState,
     /// A body that is being written to a file.
     pub download: Option<SendId>,
+    /// The environment that was selected when the request was sent.
+    pub sent_with: Option<String>,
     /// Why the JSON body is not valid. Updated when the body changes.
     pub json_problem: Option<String>,
 }
@@ -115,11 +124,13 @@ impl Tab {
         let mut tab = Self {
             id,
             source: None,
+            collection: None,
             saved: Request::default(),
             request,
             section: Section::Params,
             response: ResponseState::Empty,
             download: None,
+            sent_with: None,
             json_problem: None,
         };
         tab.check_json();
@@ -134,9 +145,16 @@ impl Tab {
         }
     }
 
+    /// The folder of the collection that the request belongs to.
+    pub fn root(&self) -> Option<&Path> {
+        let source = self.source.as_ref().map(|source| &source.root);
+        source.or(self.collection.as_ref()).map(PathBuf::as_path)
+    }
+
     pub fn to_saved(&self) -> SavedTab {
         SavedTab {
             source: self.source.clone(),
+            collection: self.collection.clone(),
             draft: self
                 .is_changed()
                 .then(|| Box::new((self.request.clone(), self.saved.clone()))),

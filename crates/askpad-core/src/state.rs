@@ -72,6 +72,39 @@ impl State {
         scopes
     }
 
+    /// Keeps a value from a response in the scope that has the name now. New names
+    /// go to the environment, or to the collection if none is selected.
+    /// Returns the scope for showing it.
+    pub fn capture(
+        &mut self,
+        store: &Store,
+        environment: Option<&str>,
+        name: &str,
+        value: String,
+    ) -> Source {
+        let has = |state: &Self, scope: &str, variables: &[Variable]| {
+            let is_same = |v: &Variable| v.enabled && v.name.trim() == name;
+            state
+                .values
+                .get(scope)
+                .is_some_and(|v| v.contains_key(name))
+                || variables.iter().any(is_same)
+        };
+        let is_in_collection = has(self, COLLECTION_SCOPE, &store.collection().variables);
+        let environment = environment
+            .and_then(|file| Some((environment_scope(file), store.environment(file)?)))
+            .filter(|(scope, environment)| {
+                has(self, scope, &environment.variables) || !is_in_collection
+            });
+        let (scope, source) = match environment {
+            Some((scope, environment)) => (scope, Source::Environment(environment.name.clone())),
+            None => (COLLECTION_SCOPE.to_owned(), Source::Collection),
+        };
+        let values = self.values.entry(scope).or_default();
+        values.insert(name.to_owned(), value);
+        source
+    }
+
     /// Splits edited variables into what goes to the file and what stays here.
     /// `captured` are the values that replace others only on this computer.
     pub fn store(
@@ -150,6 +183,33 @@ mod tests {
             shared
         );
         assert_eq!(state, State::default());
+    }
+
+    #[test]
+    fn captured_values_go_where_the_name_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path(), &Collection::new("c")).unwrap();
+        store
+            .update_collection(|c| c.variables = vec![Variable::new("shared", "")])
+            .unwrap();
+        let mut dev = Environment::new("Dev");
+        dev.variables = vec![Variable::new("own", "")];
+        let file = store.create_environment(&dev).unwrap();
+        let mut state = State::default();
+        let environment = Source::Environment("Dev".into());
+        for (selected, name, expected) in [
+            (Some(file.as_str()), "own", environment.clone()),
+            (Some(file.as_str()), "shared", Source::Collection),
+            (Some(file.as_str()), "new", environment),
+            (None, "own", Source::Collection),
+            (Some("gone.json"), "other", Source::Collection),
+        ] {
+            let source = state.capture(&store, selected, name, "v".into());
+            assert_eq!(source, expected, "{name}");
+        }
+        state.environment = Some(file);
+        let scopes = state.scopes(&Request::default(), Some(&store));
+        assert_eq!(scopes.info("shared").unwrap().value, "v");
     }
 
     #[test]

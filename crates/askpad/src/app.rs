@@ -7,6 +7,7 @@ use std::{
 };
 
 use askpad_core::{
+    capture,
     codegen::Language,
     http::{self, Engine},
     import::curl,
@@ -14,6 +15,7 @@ use askpad_core::{
     model::{Body, Collection, PartValue, Request},
     state,
     storage::{Error, Store},
+    variables::Source,
 };
 use eframe::egui::{
     self, Align, CentralPanel, ComboBox, Context, Event, Frame, Key, Layout, Margin, Modifiers,
@@ -30,7 +32,7 @@ use crate::{
     response_panel::Shown,
     settings::{self, Settings},
     sidebar,
-    tab::{self, ResponseState, SavedTab, Source, Tab},
+    tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
     toasts::{Toasts, Undo},
     workspace::{Entry, Workspace},
@@ -101,7 +103,7 @@ impl App {
         let roots = session.collections.iter().cloned();
         let entries: Vec<_> = roots.map(|root| Entry::load(root, &local)).collect();
         let workspace = Workspace { entries };
-        let find = |source: &Source| {
+        let find = |source: &FileSource| {
             let stored = workspace.store(&source.root)?.request(&source.path)?;
             Some(stored.value.clone())
         };
@@ -290,6 +292,7 @@ impl App {
                     let has_name = tab.source.is_some();
                     let old = std::mem::replace(&mut tab.request, imported);
                     tab.request.variables = old.variables;
+                    tab.request.captures = old.captures;
                     if has_name {
                         tab.request.name = old.name;
                     }
@@ -316,7 +319,12 @@ impl App {
 
     fn send(&mut self, force: bool) {
         let context = self.context(self.active);
-        self.tabs[self.active].send(&mut self.engine, &context, force);
+        let root = self.tab().root().map(Path::to_owned);
+        let entry = root.and_then(|root| self.workspace.entry(&root));
+        let environment = entry.and_then(|entry| entry.state.environment.clone());
+        let tab = &mut self.tabs[self.active];
+        tab.sent_with = environment;
+        tab.send(&mut self.engine, &context, force);
     }
 
     fn read_curl(&mut self, text: &str) -> Option<Request> {
@@ -336,10 +344,7 @@ impl App {
 
     fn context(&self, index: usize) -> tab::Context {
         let tab = &self.tabs[index];
-        let entry = tab
-            .source
-            .as_ref()
-            .and_then(|source| self.workspace.entry(&source.root));
+        let entry = tab.root().and_then(|root| self.workspace.entry(root));
         let store = entry.and_then(|entry| entry.store.as_ref().ok());
         let state = entry.map(|entry| entry.state.clone()).unwrap_or_default();
         tab::Context {
@@ -350,7 +355,7 @@ impl App {
 
     /// Selects the environment of the collection of the open request.
     fn environment_menu(&mut self, ui: &mut Ui) {
-        let Some(root) = self.tab().source.as_ref().map(|s| s.root.clone()) else {
+        let Some(root) = self.tab().root().map(Path::to_owned) else {
             return;
         };
         let Some(entry) = self.workspace.entry(&root) else {
@@ -524,7 +529,10 @@ impl App {
                     }
                     let id = self.tab().id;
                     // Different from an empty request, so it counts as not saved.
-                    self.tabs[self.active] = Tab::new(id, request);
+                    self.tabs[self.active] = Tab {
+                        collection: self.tab().collection.clone(),
+                        ..Tab::new(id, request)
+                    };
                 }
             }
             Modal::NewCollection { name, parent } => {
@@ -592,7 +600,7 @@ impl App {
                     let tab = &mut self.tabs[index];
                     tab.request = request.clone();
                     tab.saved = request;
-                    tab.source = Some(Source { root, path });
+                    tab.source = Some(FileSource { root, path });
                     if close {
                         let id = tab.id;
                         self.close(id);
@@ -628,8 +636,10 @@ impl App {
         tab.move_query_to_params();
         let Some(source) = tab.source.clone() else {
             let mut stores = self.workspace.entries.iter().filter(|e| e.store.is_ok());
-            let first = stores
-                .next()
+            let is_own = |entry: &&Entry| tab.collection.as_ref() == Some(&entry.root);
+            let own = stores.clone().find(is_own);
+            let first = own
+                .or_else(|| stores.next())
                 .map(|entry| (entry.root.clone(), PathBuf::new()));
             if first.is_none() {
                 self.toasts.error("Create a collection first");
@@ -782,6 +792,7 @@ impl App {
                 continue;
             }
             if tab.is_changed() {
+                tab.collection = Some(root.to_owned());
                 tab.source = None;
                 tab.saved = Request::default();
             } else {
@@ -830,7 +841,7 @@ impl App {
             return;
         };
         let request = stored.value.clone();
-        let tab = Tab::open(self.next_tab, Source { root, path }, request);
+        let tab = Tab::open(self.next_tab, FileSource { root, path }, request);
         self.next_tab += 1;
         if self.tab().is_blank() {
             self.tabs[self.active] = tab;
@@ -889,7 +900,17 @@ impl App {
     }
 
     fn new_tab(&mut self) {
-        self.tabs.push(Tab::new(self.next_tab, Request::default()));
+        let first = self.workspace.entries.first();
+        let collection = self
+            .tabs
+            .get(self.active)
+            .and_then(Tab::root)
+            .or(first.map(|entry| entry.root.as_path()))
+            .map(Path::to_owned);
+        self.tabs.push(Tab {
+            collection,
+            ..Tab::new(self.next_tab, Request::default())
+        });
         self.next_tab += 1;
         self.active = self.tabs.len() - 1;
     }
@@ -928,10 +949,15 @@ impl App {
         while let Some(event) = self.engine.poll() {
             match event {
                 http::Event::Finished { id, result } => {
-                    let is_waiting = |tab: &&mut Tab| matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id);
-                    if let Some(tab) = self.tabs.iter_mut().find(is_waiting) {
-                        tab.response = match result {
-                            Ok(response) => ResponseState::Done(Box::new(Shown::new(*response))),
+                    let is_waiting = |tab: &Tab| matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id);
+                    if let Some(index) = self.tabs.iter().position(is_waiting) {
+                        self.tabs[index].response = match result {
+                            Ok(response) => {
+                                let captured = self.capture(index, &response);
+                                let mut shown = Shown::new(*response);
+                                shown.captured = captured;
+                                ResponseState::Done(Box::new(shown))
+                            }
                             Err(error) => ResponseState::Failed(error),
                         };
                     }
@@ -951,6 +977,47 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Puts parts of a response into variables, as the request asks for.
+    fn capture(
+        &mut self,
+        index: usize,
+        response: &http::Response,
+    ) -> Vec<(String, Result<Source, String>)> {
+        let tab = &mut self.tabs[index];
+        // A failed login must not replace a good token.
+        if tab.request.captures.is_empty() || !response.is_success() {
+            return Vec::new();
+        }
+        let root = tab.root().map(Path::to_owned);
+        let environment = tab.sent_with.clone();
+        let mut results = Vec::new();
+        for (name, value) in capture::run(&tab.request.captures, response) {
+            let own = tab
+                .request
+                .variables
+                .iter_mut()
+                .find(|variable| variable.enabled && variable.name.trim() == name);
+            let result = value.and_then(|value| {
+                if let Some(own) = own {
+                    own.value = value;
+                    return Ok(Source::Request);
+                }
+                let entry = root
+                    .as_ref()
+                    .and_then(|root| self.workspace.entry_mut(root))
+                    .ok_or("Save the request in a collection first")?;
+                let store = entry.store.as_ref().map_err(ToString::to_string)?;
+                let environment = environment.as_deref();
+                Ok(entry.state.capture(store, environment, &name, value))
+            });
+            results.push((name, result));
+        }
+        if let Some(root) = root {
+            self.save_state(&root);
+        }
+        results
     }
 
     fn receive_paths(&mut self, ui: &Ui) {

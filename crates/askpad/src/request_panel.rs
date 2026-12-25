@@ -3,7 +3,7 @@
 use askpad_core::{
     import::curl,
     json,
-    model::{ApiKeyPlacement, Auth, Body, Part, PartValue, Request},
+    model::{ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Part, PartValue, Request},
 };
 use eframe::egui::{self, Button, ComboBox, DragValue, RichText, ScrollArea, TextStyle, Ui};
 
@@ -22,6 +22,7 @@ pub enum Section {
     Auth,
     Body,
     Variables,
+    Extract,
     Options,
 }
 
@@ -178,6 +179,7 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             Section::Variables,
             count("Variables", request.variables.len()),
         ),
+        (Section::Extract, count("Extract", request.captures.len())),
         (
             Section::Options,
             marked(
@@ -207,6 +209,10 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         Section::Variables => scrolled(ui, "variables", |ui| {
             ui.weak("Only for this request. They win over the environment and the collection.");
             table(ui, "variables", &mut tab.request.variables, "Value", false);
+        }),
+        Section::Extract => scrolled(ui, "extract", |ui| {
+            ui.weak("Puts parts of a successful response into variables, such as a token.");
+            capture_editor(ui, &mut tab.request.captures);
         }),
         Section::Options => scrolled(ui, "options", |ui| options_editor(ui, &mut tab.request)),
     }
@@ -512,6 +518,59 @@ fn multipart_editor(ui: &mut Ui, parts: &mut Vec<Part>) -> Option<Action> {
         parts.remove(index);
     }
     action
+}
+
+fn capture_editor(ui: &mut Ui, captures: &mut Vec<Capture>) {
+    let mut removed = None;
+    let count = captures.len();
+    for index in 0..=count {
+        let is_blank = index == count;
+        let mut blank = Capture::default();
+        let capture = if is_blank {
+            &mut blank
+        } else {
+            &mut captures[index]
+        };
+        ui.push_id(index, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!is_blank, |ui| {
+                    ui.checkbox(&mut capture.enabled, "")
+                        .accessible_name("Use this rule")
+                });
+                let space = ui.available_width() - 34.0;
+                let name_width = (space * 0.32).floor();
+                text_field(ui, &mut capture.variable, "Variable", name_width);
+                let is_header = matches!(capture.source, CaptureSource::Header(_));
+                ComboBox::from_id_salt("source")
+                    .width(66.0)
+                    .selected_text(if is_header { "Header" } else { "Body" })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(!is_header, "Body").clicked() && is_header {
+                            capture.source = CaptureSource::Body(String::new());
+                        }
+                        if ui.selectable_label(is_header, "Header").clicked() && !is_header {
+                            capture.source = CaptureSource::Header(String::new());
+                        }
+                    })
+                    .response
+                    .accessible_name("Taken from");
+                let rest = ui.available_width() - 28.0;
+                match &mut capture.source {
+                    CaptureSource::Body(path) => text_field(ui, path, "$.data.token", rest),
+                    CaptureSource::Header(name) => text_field(ui, name, "X-Token", rest),
+                };
+                if !is_blank && remove_button(ui, "Remove rule") {
+                    removed = Some(index);
+                }
+            });
+        });
+        if is_blank && blank != Capture::default() {
+            captures.push(blank);
+        }
+    }
+    if let Some(index) = removed {
+        captures.remove(index);
+    }
 }
 
 fn options_editor(ui: &mut Ui, request: &mut Request) {

@@ -19,6 +19,7 @@ percent-encoding.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_json_path.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true

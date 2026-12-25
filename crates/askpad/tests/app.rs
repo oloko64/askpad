@@ -3,7 +3,10 @@ use std::time::{Duration, Instant};
 use askpad::app::App;
 use askpad_core::{
     local::LocalStore,
-    model::{ApiKeyPlacement, Auth, Body, KeyValue, Part, PartValue, Request, Variable},
+    model::{
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, KeyValue, Part, PartValue, Request,
+        Variable,
+    },
     storage::Store,
 };
 use eframe::egui::{Event, Key, Modifiers, accesskit::Role};
@@ -167,7 +170,7 @@ fn a_running_request_can_be_canceled() {
 fn every_editor_is_accessible() {
     let mut harness = harness();
     harness.run();
-    for section in ["Params", "Headers", "Variables", "Options"] {
+    for section in ["Params", "Headers", "Variables", "Extract", "Options"] {
         harness.get_by_label(section).click();
         harness.run();
     }
@@ -535,4 +538,37 @@ fn a_curl_command_becomes_a_request() {
     click(&mut harness, "Import");
     assert_eq!(request(&mut harness).url, "http://a.io/second");
     harness.get_by_label("Tab users");
+}
+
+#[test]
+fn a_token_from_a_response_is_used_by_the_next_request() {
+    let body = r#"{"data":{"token":"abc123"}}"#;
+    let (runtime, server) = server(ResponseTemplate::new(200).set_body_string(body));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Login");
+    request(&mut harness).url = server.uri();
+    let rule = |variable: &str, path: &str| Capture {
+        variable: variable.into(),
+        source: CaptureSource::Body(path.into()),
+        enabled: true,
+    };
+    request(&mut harness).captures = vec![rule("bearer", "data.token"), rule("no", "nope")];
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "✔ bearer");
+    harness.get_by_label_contains("⚠ no: The body has nothing at $.nope");
+
+    // A tab that was never saved uses the same collection.
+    click(&mut harness, "New tab");
+    request(&mut harness).url = server.uri();
+    request(&mut harness).auth = Auth::Bearer {
+        token: "{{bearer}}".into(),
+    };
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[1].headers["authorization"], "Bearer abc123");
+    // The value is not in the files that are shared.
+    let store = collection(&harness, "api");
+    assert_eq!(store.collection().variables, []);
 }

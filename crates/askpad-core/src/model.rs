@@ -197,6 +197,34 @@ impl Default for Options {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureSource {
+    /// A `JSONPath`, with or without `$.` at the start.
+    Body(String),
+    Header(String),
+}
+
+/// Puts a part of a successful response into a variable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capture {
+    pub variable: String,
+    #[serde(flatten)]
+    pub source: CaptureSource,
+    #[serde(default = "enabled", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Self {
+            variable: String::new(),
+            source: CaptureSource::Body(String::new()),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub version: u32,
     pub name: String,
@@ -213,6 +241,8 @@ pub struct Request {
     pub body: Body,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<Variable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<Capture>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub options: Options,
 }
@@ -229,6 +259,7 @@ impl Default for Request {
             auth: Auth::default(),
             body: Body::default(),
             variables: Vec::new(),
+            captures: Vec::new(),
             options: Options::default(),
         }
     }

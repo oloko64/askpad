@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use askpad_core::http::{MAX_BODY_BYTES, Response};
+use askpad_core::{
+    http::{MAX_BODY_BYTES, Response},
+    variables::Source,
+};
 use eframe::egui::{self, Align, Label, Layout, RichText, ScrollArea, Sense, TextStyle, Ui};
 
 use crate::{
@@ -24,6 +27,8 @@ pub struct Shown {
     raw: bool,
     /// The formatted and the raw body. `None` for binary data.
     viewers: Option<(Viewer, Viewer)>,
+    /// What happened to the variables that are taken from the response.
+    pub captured: Vec<(String, Result<Source, String>)>,
 }
 
 impl Shown {
@@ -39,6 +44,7 @@ impl Shown {
             section: Section::Body,
             raw: false,
             viewers,
+            captured: Vec::new(),
         }
     }
 }
@@ -159,6 +165,20 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
         }
     });
 
+    if !shown.captured.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for (name, result) in &shown.captured {
+                match result {
+                    Ok(source) => ui
+                        .label(RichText::new(format!("✔ {name}")).color(theme::success(dark)))
+                        .on_hover_text(format!("Saved in: {source}")),
+                    Err(problem) => {
+                        ui.colored_label(theme::warning(dark), format!("⚠ {name}: {problem}"))
+                    }
+                };
+            }
+        });
+    }
     match shown.section {
         Section::Headers => headers(ui, response),
         Section::Body => {
