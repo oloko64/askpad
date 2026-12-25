@@ -1,7 +1,9 @@
 //! Requests, collections, variables and HTTP for askpad. Contains no UI code.
 
+pub mod built_ins;
 pub mod bundle;
 pub mod capture;
+pub mod certificates;
 pub mod codegen;
 pub mod cookies;
 pub mod decode;
@@ -12,6 +14,7 @@ pub mod history;
 pub mod http;
 pub mod import;
 pub mod json;
+pub mod key_store;
 pub mod library;
 pub mod local;
 pub mod model;
@@ -21,6 +24,8 @@ pub mod socket;
 pub mod state;
 pub mod storage;
 pub mod sync;
+pub mod trash;
+pub mod typed;
 pub mod url;
 pub mod variables;
 pub mod vault;

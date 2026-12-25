@@ -4,6 +4,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{
     model::{
@@ -11,6 +12,8 @@ use crate::{
     },
     state::{COLLECTION_SCOPE, State, Values, environment_scope},
     storage::{Error, Node, Store},
+    typed::{hide_in_collection, hide_in_request, names_around_requests, names_of},
+    vault::{self, Sealed},
 };
 
 /// The end of the name of exported files.
@@ -65,37 +68,122 @@ pub struct Converted {
     pub notes: Vec<String>,
 }
 
+/// The version of a file whose content is encrypted. Older versions of askpad would
+/// otherwise take it for an empty collection.
+const ENCRYPTED_VERSION: u32 = 2;
+
+/// An export with secrets. It has its own password, so that it opens on every computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Encrypted {
+    askpad: u32,
+    encrypted: Sealed,
+}
+
+impl Encrypted {
+    /// Slow on purpose, like [`Encrypted::open`].
+    pub fn new(bundle: &Bundle, password: &str) -> Result<Self, vault::Error> {
+        let text = Zeroizing::new(bundle.to_json());
+        Ok(Self {
+            askpad: ENCRYPTED_VERSION,
+            encrypted: Sealed::new(password, text.as_bytes())?,
+        })
+    }
+
+    pub fn open(&self, password: &str) -> Result<Bundle, vault::Error> {
+        let text = self.encrypted.open(password)?;
+        serde_json::from_slice(&text).map_err(|_| vault::Error::Damaged)
+    }
+
+    /// `None` for every other kind of file.
+    pub fn read(text: &str) -> Option<Self> {
+        let file: Self = serde_json::from_str(text).ok()?;
+        (file.askpad == ENCRYPTED_VERSION).then_some(file)
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut text = serde_json::to_string_pretty(self).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+}
+
 impl Bundle {
+    /// The bundle as others may see it. Secrets that are written out in a field become
+    /// variables first.
+    #[must_use]
+    pub fn without_secrets(mut self) -> Self {
+        self.hide_typed_secrets(&BTreeSet::new());
+        let settings = self.collection.iter_mut().map(|s| &mut s.variables);
+        let environments = self.environments.iter_mut().map(|e| &mut e.variables);
+        for variable in settings.chain(environments).flatten() {
+            *variable = variable.without_secret();
+        }
+        change_requests(&mut self.items, &mut |request| {
+            *request = request.without_secrets();
+        });
+        self
+    }
+
+    /// `others` are the names of the collection that this is added to.
+    fn hide_typed_secrets(&mut self, others: &BTreeSet<String>) {
+        let mut others = others.clone();
+        for environment in &self.environments {
+            others.extend(names_of(&environment.variables));
+        }
+        if let Some(settings) = &mut self.collection {
+            let mut others = others.clone();
+            for request in requests(&self.items) {
+                others.extend(names_of(&request.variables));
+            }
+            hide_in_collection(
+                &mut settings.variables,
+                &mut settings.headers,
+                &mut settings.auth,
+                &others,
+            );
+        }
+        if let Some(settings) = &self.collection {
+            others.extend(names_of(&settings.variables));
+        }
+        change_requests(&mut self.items, &mut |request| {
+            hide_in_request(request, &others);
+        });
+    }
+
     /// Collects a whole collection, or one item for a path that is not empty.
     /// Without `with_secrets`, secrets keep only their names.
     pub fn collect(store: &Store, state: &State, path: &Path, with_secrets: bool) -> Converted {
+        let mut converted = Self::collect_all(store, state, path);
+        if !with_secrets {
+            converted.bundle = converted.bundle.without_secrets();
+        }
+        converted
+    }
+
+    fn collect_all(store: &Store, state: &State, path: &Path) -> Converted {
         let mut notes = Vec::new();
+        let read = |path: &Path, request: &Request| state.load_request(path, request);
         if !path.as_os_str().is_empty() {
-            let items = store.node(path).and_then(|node| item(node, &mut notes));
+            let node = store.node(path);
+            let items = node.and_then(|node| item(node, &read, &mut notes));
             let bundle = Self {
                 items: items.into_iter().collect(),
                 ..Self::default()
             };
             return Converted { bundle, notes };
         }
-        let variables = |scope: &str, variables: &[Variable]| {
-            if with_secrets {
-                state.load(scope, variables).0
-            } else {
-                variables.iter().map(without_secret).collect()
-            }
-        };
         let collection = store.collection();
         let mut environments = Vec::new();
         for file in store.environments() {
             match &file.environment {
-                Ok(environment) => environments.push(Environment {
-                    variables: variables(
-                        &environment_scope(&file.file),
-                        &environment.value.variables,
-                    ),
-                    ..environment.value.clone()
-                }),
+                Ok(environment) => {
+                    let environment = &environment.value;
+                    let scope = environment_scope(&file.file);
+                    environments.push(Environment {
+                        variables: state.load(&scope, &environment.variables).0,
+                        ..environment.clone()
+                    });
+                }
                 Err(_) => notes.push(format!("{} cannot be read", file.file)),
             }
         }
@@ -103,19 +191,22 @@ impl Bundle {
         let bundle = Self {
             collection: Some(Settings {
                 name: collection.name.clone(),
-                variables: variables(COLLECTION_SCOPE, &collection.variables),
+                variables: state.load(COLLECTION_SCOPE, &collection.variables).0,
                 headers: collection.headers.clone(),
                 auth: collection.auth.clone(),
             }),
             environments,
-            items: items.filter_map(|node| item(node, &mut notes)).collect(),
+            items: items
+                .filter_map(|node| item(node, &read, &mut notes))
+                .collect(),
             ..Self::default()
         };
         Converted { bundle, notes }
     }
 
     /// Creates a new collection inside `parent`.
-    pub fn create(self, parent: &Path) -> Result<(Store, State), Error> {
+    pub fn create(mut self, parent: &Path) -> Result<(Store, State), Error> {
+        self.hide_typed_secrets(&BTreeSet::new());
         let settings = self.collection.clone().unwrap_or_default();
         let name = Some(settings.name.trim()).filter(|name| !name.is_empty());
         let mut store = Store::create(parent, &Collection::new(name.unwrap_or("Imported")))?;
@@ -141,19 +232,34 @@ impl Bundle {
     }
 
     /// Adds the environments and the items to a collection that exists.
-    pub fn add_to(self, store: &mut Store, state: &mut State, folder: &Path) -> Result<(), Error> {
+    /// Secrets that are written out in the fields of a request become variables.
+    pub fn add_to(
+        mut self,
+        store: &mut Store,
+        state: &mut State,
+        folder: &Path,
+    ) -> Result<(), Error> {
+        self.hide_typed_secrets(&names_around_requests(store, state));
         state.unconfirmed_files.extend(self.files());
         for environment in self.environments {
             let name = or_untitled(&environment.name);
             let empty = Environment {
-                variables: environment.variables.iter().map(without_secret).collect(),
+                variables: environment
+                    .variables
+                    .iter()
+                    .map(Variable::without_secret)
+                    .collect(),
                 ..Environment::new(name)
             };
             let file = store.create_environment(&empty)?;
             let scope = environment_scope(&file);
             state.store(&scope, &environment.variables, &Values::new());
         }
-        store.add_items(folder, &self.items)
+        let paths = store.add_items(folder, &self.items)?;
+        for (path, request) in paths.iter().zip(requests(&self.items)) {
+            state.store_request(path, request);
+        }
+        Ok(())
     }
 
     pub fn count_requests(&self) -> usize {
@@ -187,6 +293,15 @@ fn requests(items: &[Item]) -> Vec<&Request> {
     found
 }
 
+fn change_requests(items: &mut [Item], change: &mut impl FnMut(&mut Request)) {
+    for item in items {
+        match item {
+            Item::Request(request) => change(request),
+            Item::Folder { items, .. } => change_requests(items, change),
+        }
+    }
+}
+
 /// The files that the body of a request names.
 pub fn files_of(request: &Request) -> Vec<&str> {
     let paths = match &request.body {
@@ -212,25 +327,24 @@ pub(crate) fn or_untitled(name: &str) -> &str {
         .unwrap_or("Untitled")
 }
 
-fn without_secret(variable: &Variable) -> Variable {
-    let mut variable = variable.clone();
-    if variable.secret {
-        variable.value.clear();
-    }
-    variable
-}
-
-fn item(node: &Node, notes: &mut Vec<String>) -> Option<Item> {
+fn item(
+    node: &Node,
+    read: &impl Fn(&Path, &Request) -> Request,
+    notes: &mut Vec<String>,
+) -> Option<Item> {
     match node {
         Node::Folder {
             folder, children, ..
         } => Some(Item::Folder {
             name: folder.name.clone(),
-            items: children.iter().filter_map(|n| item(n, notes)).collect(),
+            items: children
+                .iter()
+                .filter_map(|node| item(node, read, notes))
+                .collect(),
         }),
         Node::Request { path, request } => {
             if let Ok(request) = request {
-                return Some(Item::Request(Box::new(request.value.clone())));
+                return Some(Item::Request(Box::new(read(path, &request.value))));
             }
             notes.push(format!("{} cannot be read", path.display()));
             None
@@ -302,6 +416,70 @@ mod tests {
         let (copy, _) = copy.create(dir.path()).unwrap();
         assert_ne!(copy.id(), store.id());
         assert_ne!(copy.root(), store.root());
+    }
+
+    #[test]
+    fn typed_secrets_of_an_import_stay_out_of_the_files() {
+        let bearer = |token: &str| Auth::Bearer {
+            token: token.into(),
+        };
+        let mut bundle = bundle();
+        let settings = bundle.collection.as_mut().unwrap();
+        settings.auth = bearer("hush-collection");
+        let Item::Request(request) = &mut bundle.items[0] else {
+            panic!("no request");
+        };
+        request.auth = bearer("hush-request");
+        let dir = tempfile::tempdir().unwrap();
+        let (store, state) = bundle.create(dir.path()).unwrap();
+        let shared = Bundle::collect(&store, &state, Path::new(""), false);
+        assert!(!shared.bundle.to_json().contains("hush"));
+        // "token" is taken by the collection.
+        assert_eq!(store.collection().auth, bearer("{{token2}}"));
+        let request = store.request(Path::new("z.json")).unwrap();
+        assert_eq!(request.value.auth, bearer("{{token3}}"));
+        let request = state.load_request(Path::new("z.json"), &request.value);
+        assert_eq!(request.variables[0].value, "hush-request");
+    }
+
+    #[test]
+    fn secrets_of_requests_stay_out_of_the_files() {
+        let with_token = |name: &str, token: &str| {
+            let Item::Request(mut request) = request(name) else {
+                panic!("no request");
+            };
+            request.variables = vec![Variable {
+                secret: true,
+                ..Variable::new("token", token)
+            }];
+            Item::Request(request)
+        };
+        let bundle = Bundle {
+            collection: Some(Settings {
+                name: "Api".into(),
+                ..Settings::default()
+            }),
+            items: vec![
+                Item::Folder {
+                    name: "Users".into(),
+                    items: vec![with_token("a", "hush-1"), with_token("a", "hush-2")],
+                },
+                with_token("b", "hush-3"),
+            ],
+            ..Bundle::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (store, state) = bundle.clone().create(dir.path()).unwrap();
+        for file in ["users/a.json", "users/a-2.json", "b.json"] {
+            let text = std::fs::read_to_string(store.root().join("requests").join(file)).unwrap();
+            assert!(text.contains("token") && !text.contains("hush"), "{file}");
+        }
+        for path in ["", "users"].map(Path::new) {
+            let shared = Bundle::collect(&store, &state, path, false).bundle;
+            assert!(!shared.to_json().contains("hush"));
+        }
+        let full = Bundle::collect(&store, &state, Path::new(""), true).bundle;
+        assert_eq!(full, bundle);
     }
 
     #[test]

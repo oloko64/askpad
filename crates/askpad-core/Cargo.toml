@@ -18,10 +18,14 @@ encoding_rs.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
+keyring-core.workspace = true
 mime_guess.workspace = true
+p12-keystore.workspace = true
 percent-encoding.workspace = true
+pkcs8.workspace = true
 reqwest.workspace = true
 reqwest-websocket.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
@@ -31,9 +35,23 @@ tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
+x509-parser.workspace = true
 zeroize.workspace = true
+zxcvbn.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store.workspace = true
+
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+secret-service.workspace = true
+zbus.workspace = true
+zbus-secret-service-keyring-store.workspace = true
 
 [dev-dependencies]
+pkcs8 = { workspace = true, features = ["getrandom", "pem"] }
 rcgen.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use askpad_core::storage::Deleted;
+use askpad_core::{state::RequestValues, storage::Deleted};
 use eframe::egui::{Align2, Area, Context, Frame, Id, Order, RichText, Vec2};
 
 use crate::theme;
@@ -16,6 +16,8 @@ const VISIBLE: Duration = Duration::from_secs(5);
 pub struct Undo {
     pub root: PathBuf,
     pub deleted: Deleted,
+    /// They are only kept here, so that they are gone when the message is.
+    pub secrets: RequestValues,
 }
 
 struct Toast {

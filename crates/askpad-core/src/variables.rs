@@ -2,15 +2,24 @@
 
 use std::{collections::BTreeMap, fmt, ops::Range};
 
-use uuid::Uuid;
-
-use crate::model::Variable;
-
-pub const BUILT_INS: [&str; 3] = ["$uuid", "$timestamp", "$isoTimestamp"];
+use crate::{
+    built_ins::{self, BUILT_INS},
+    model::Variable,
+};
 
 /// Stops values that refer to each other so often that the result never ends.
 const MAX_REPLACEMENTS: usize = 10_000;
 const MAX_LENGTH: usize = 50 * 1024 * 1024;
+
+/// Stands for the value of a secret in a preview. It can be a part of an address.
+pub const HIDDEN: &str = "askpadhiddenvalue";
+/// What the user sees instead.
+const DOTS: &str = "•••";
+
+/// Makes a preview readable for the user.
+pub fn with_dots(preview: &str) -> String {
+    preview.replace(HIDDEN, DOTS)
+}
 
 /// Where a value comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +87,16 @@ struct Layer {
     values: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.text.as_deref().filter(|_| !self.secret);
+        f.debug_tuple("Value")
+            .field(&text.unwrap_or("Hidden"))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct Value {
     text: Option<String>,
     secret: bool,
@@ -96,7 +114,7 @@ pub struct Scopes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
     pub source: Source,
-    /// With nested variables replaced.
+    /// With nested variables replaced, and without the values of secrets.
     pub value: String,
     pub secret: bool,
     pub problems: Vec<Problem>,
@@ -132,20 +150,19 @@ impl Scopes {
     }
 
     pub fn info(&self, name: &str) -> Option<Info> {
-        if BUILT_INS.contains(&name) {
+        let Some((source, value)) = self.find(name) else {
             return Some(Info {
                 source: Source::BuiltIn,
-                value: built_in(name, true)?,
+                value: built_ins::value(name, true)?,
                 secret: false,
                 problems: Vec::new(),
             });
-        }
-        let (source, value) = self.find(name)?;
+        };
         let mut resolver = Resolver::preview(self);
         let text = resolver.resolve(&format!("{{{{{name}}}}}"));
         Some(Info {
             source: source.clone(),
-            value: text,
+            value: with_dots(&text),
             secret: value.secret,
             problems: resolver.problems,
         })
@@ -160,7 +177,11 @@ impl Scopes {
             .collect();
         names.sort_by_key(|name| name.to_lowercase());
         names.dedup();
-        names.extend(BUILT_INS.map(str::to_owned));
+        let built_ins = BUILT_INS.map(|(name, _)| name.to_owned());
+        let built_ins = built_ins
+            .into_iter()
+            .filter(|name| self.find(name).is_none());
+        names.extend(built_ins.collect::<Vec<_>>());
         names
     }
 }
@@ -171,6 +192,7 @@ pub struct Resolver<'a> {
     pub problems: Vec<Problem>,
     replacements: usize,
     mode: Mode,
+    hides_secrets: bool,
     /// What was put into the text for each variable in [`Mode::Placeholders`].
     placeholders: Vec<(String, String)>,
 }
@@ -191,13 +213,16 @@ impl<'a> Resolver<'a> {
             problems: Vec::new(),
             replacements: 0,
             mode: Mode::Values,
+            hides_secrets: false,
             placeholders: Vec::new(),
         }
     }
 
+    /// Puts [`HIDDEN`] in the place of secrets.
     pub fn preview(scopes: &'a Scopes) -> Self {
         Self {
             mode: Mode::Preview,
+            hides_secrets: true,
             ..Self::new(scopes)
         }
     }
@@ -230,9 +255,9 @@ impl<'a> Resolver<'a> {
             let is_port = before.ends_with(':')
                 && !before.split("://").last().unwrap_or_default().contains('/');
             let has_scheme = || {
-                Resolver::preview(self.scopes)
-                    .resolve(variable)
-                    .contains("://")
+                let mut values = Resolver::preview(self.scopes);
+                values.hides_secrets = false;
+                values.resolve(variable).contains("://")
             };
             let placeholder = if is_port {
                 format!("{}", 60_000 + index)
@@ -308,7 +333,9 @@ impl<'a> Resolver<'a> {
         if self.replacements > MAX_REPLACEMENTS || out.len() > MAX_LENGTH {
             return Some(Problem::TooLong);
         }
-        if let Some(value) = built_in(name, self.mode == Mode::Preview) {
+        // An own variable wins, but its value can still use the built-in one.
+        let is_own = self.scopes.find(name).is_some() && !open.iter().any(|other| other == name);
+        if !is_own && let Some(value) = built_ins::value(name, self.mode == Mode::Preview) {
             out.push_str(&value);
             return None;
         }
@@ -330,21 +357,24 @@ impl<'a> Resolver<'a> {
             });
         };
         open.push(name.to_owned());
-        self.append(text, open, out);
+        if self.hides_secrets && value.secret {
+            let mut hidden = String::new();
+            self.append(text, open, &mut hidden);
+            // The scheme says nothing, but an address is not valid without it.
+            let scheme = hidden.split_once("://").map(|(scheme, _)| scheme);
+            if let Some(scheme) = scheme
+                .filter(|scheme| out.is_empty() && ["http", "https", "ws", "wss"].contains(scheme))
+            {
+                out.push_str(scheme);
+                out.push_str("://");
+            }
+            out.push_str(HIDDEN);
+        } else {
+            self.append(text, open, out);
+        }
         open.pop();
         None
     }
-}
-
-fn built_in(name: &str, is_preview: bool) -> Option<String> {
-    let now = jiff::Timestamp::now();
-    Some(match name {
-        "$uuid" if is_preview => Uuid::nil().to_string(),
-        "$uuid" => Uuid::new_v4().to_string(),
-        "$timestamp" => now.as_second().to_string(),
-        "$isoTimestamp" => format!("{now:.3}"),
-        _ => return None,
-    })
 }
 
 /// The variables in a text: their place, including the braces, and their name.
@@ -379,6 +409,32 @@ fn is_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_has_no_secrets() {
+        let secret = |name: &str, value: &str| Variable {
+            secret: true,
+            ..Variable::new(name, value)
+        };
+        let mut scopes = Scopes::default();
+        let variables = [
+            secret("host", "https://hush.io"),
+            secret("token", "hush"),
+            Variable::new("nested", "a-{{token}}"),
+            secret("broken", "{{missing}}"),
+        ];
+        scopes.add(Source::Request, &variables);
+        let mut preview = Resolver::preview(&scopes);
+        let text = preview.resolve("{{host}}/x?key={{token}}&n={{nested}}");
+        assert_eq!(with_dots(&text), "https://•••/x?key=•••&n=a-•••");
+        assert_eq!(scopes.info("nested").unwrap().value, "a-•••");
+        assert_eq!(scopes.info("token").unwrap().value, "•••");
+        // Problems inside of a secret are still found.
+        assert_eq!(scopes.info("broken").unwrap().problems.len(), 1);
+        // What is sent does not change.
+        let sent = Resolver::new(&scopes).resolve("{{host}}/{{nested}}");
+        assert_eq!(sent, "https://hush.io/a-hush");
+    }
 
     fn variables(pairs: &[(&str, &str)]) -> Vec<Variable> {
         pairs.iter().map(|(n, v)| Variable::new(*n, *v)).collect()
@@ -474,12 +530,27 @@ mod tests {
         let scopes = Scopes::default();
         let text = Resolver::new(&scopes).resolve("{{$uuid}} {{$uuid}}");
         let (a, b) = text.split_once(' ').unwrap();
-        assert!(Uuid::parse_str(a).is_ok() && a != b);
+        assert!(a.len() == 36 && a != b, "{text}");
         let preview = |text| Resolver::preview(&scopes).resolve(text);
         assert_eq!(preview("{{$uuid}}"), preview("{{$uuid}}"));
-        assert!(preview("{{$timestamp}}").parse::<u64>().unwrap() > 1_700_000_000);
-        let iso = preview("{{$isoTimestamp}}");
-        assert!(iso.len() == 24 && iso.ends_with('Z'), "{iso}");
+    }
+
+    #[test]
+    fn own_variables_win_over_built_ins() {
+        let own = [
+            ("$randomCity", "Atlantis"),
+            ("$randomInt", "0{{$randomInt}}"),
+        ];
+        let mut scopes = Scopes::default();
+        scopes.add(Source::Request, &variables(&own));
+        let mut resolver = Resolver::new(&scopes);
+        assert_eq!(resolver.resolve("{{$randomCity}}"), "Atlantis");
+        let number = resolver.resolve("{{$randomInt}}");
+        assert!(number.starts_with('0') && number.parse::<u32>().is_ok());
+        assert_eq!(resolver.problems, []);
+        assert_eq!(scopes.info("$randomCity").unwrap().source, Source::Request);
+        let names = scopes.names();
+        assert_eq!(names.iter().filter(|n| *n == "$randomCity").count(), 1);
     }
 
     #[test]

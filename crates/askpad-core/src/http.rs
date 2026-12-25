@@ -4,28 +4,33 @@
 use std::{
     collections::HashMap,
     error::Error as _,
-    fmt::Write as _,
+    fmt::{self, Write as _},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         mpsc::{Receiver, Sender, channel},
     },
     time::{Duration, Instant},
 };
 
 use reqwest::{
-    Client, RequestBuilder,
+    Client, RequestBuilder, StatusCode,
     header::{
-        ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName,
-        HeaderValue, SEC_WEBSOCKET_PROTOCOL, TRANSFER_ENCODING, USER_AGENT,
+        ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
+        HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL,
+        TRANSFER_ENCODING, USER_AGENT,
     },
     multipart::{Form, Part},
     redirect::Policy,
 };
 use tokio::{io::AsyncWriteExt, runtime::Runtime, task::AbortHandle};
+use url::Url;
+use uuid::Uuid;
 
 use crate::{
     VERSION,
+    certificates::Identity,
     cookies::Jar,
     decode,
     document::{Document, Syntax},
@@ -36,6 +41,22 @@ use crate::{
 /// Larger bodies are cut here and can be downloaded to a file instead.
 pub const MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
+/// How errors are worded that a client certificate can solve.
+pub const NEEDS_CERTIFICATE: &str = "requires a client certificate";
+pub const MAY_NEED_CERTIFICATE: &str = "may require a client certificate that it accepts";
+pub const REFUSES_CERTIFICATE: &str = "does not accept the client certificate";
+/// A server only sends these about the certificate of the client.
+const CERTIFICATE_ALERTS: [&str; 9] = [
+    "AccessDenied",
+    "DecryptError",
+    "CertificateRequired",
+    "BadCertificate",
+    "UnsupportedCertificate",
+    "CertificateRevoked",
+    "CertificateExpired",
+    "CertificateUnknown",
+    "UnknownCA",
+];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Identifies one send. Every send gets a new one, so a late answer can be told
@@ -55,7 +76,7 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     pub reason: String,
@@ -67,6 +88,15 @@ pub struct Response {
     /// Time until the headers arrived.
     pub first_byte: Duration,
     pub total: Duration,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("size", &self.body.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Response {
@@ -157,6 +187,52 @@ struct ClientOptions {
     verify_certificates: bool,
     /// WebSocket connections do not work over HTTP/2.
     http1_only: bool,
+    /// The address of the cookies. The client keeps them alive, so it stays their own.
+    jar: Option<usize>,
+    certificate: Option<Uuid>,
+}
+
+/// Clients that are kept, because each has its own open connections.
+#[derive(Clone, Default)]
+struct Clients(Arc<Mutex<HashMap<ClientOptions, Client>>>);
+
+impl Clients {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ClientOptions, Client>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(
+        &self,
+        options: ClientOptions,
+        jar: Option<&Arc<Jar>>,
+        certificate: Option<&Identity>,
+    ) -> Result<Client, String> {
+        if let Some(client) = self.lock().get(&options) {
+            return Ok(client.clone());
+        }
+        let mut builder = Client::builder()
+            .redirect(if options.follow_redirects {
+                Policy::limited(MAX_REDIRECTS)
+            } else {
+                Policy::none()
+            })
+            .referer(false)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tls_danger_accept_invalid_certs(!options.verify_certificates);
+        if options.http1_only {
+            builder = builder.http1_only();
+        }
+        if let Some(jar) = jar {
+            builder = builder.cookie_provider(Arc::clone(jar));
+        }
+        if let Some(certificate) = certificate {
+            let tls = certificate.tls().map_err(|error| describe(&error))?;
+            builder = builder.identity(tls);
+        }
+        let client = builder.build().map_err(|error| describe(&error))?;
+        self.lock().insert(options, client.clone());
+        Ok(client)
+    }
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -164,7 +240,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 pub struct Engine {
     /// `None` only while dropping.
     runtime: Option<Runtime>,
-    clients: HashMap<(ClientOptions, Option<usize>), Client>,
+    clients: Clients,
     running: HashMap<SendId, AbortHandle>,
     next_id: u64,
     sender: Sender<Event>,
@@ -183,7 +259,7 @@ impl Engine {
         let (sender, receiver) = channel();
         Ok(Self {
             runtime: Some(runtime),
-            clients: HashMap::new(),
+            clients: Clients::default(),
             running: HashMap::new(),
             next_id: 0,
             sender,
@@ -194,12 +270,10 @@ impl Engine {
 
     /// Cookies are kept in the jar, if there is one.
     pub fn send(&mut self, request: PreparedRequest, jar: Option<&Arc<Jar>>) -> SendId {
-        let client = self.client(&request, jar, false);
+        let accepted = HeaderValue::from_static(decode::ACCEPT_ENCODING);
+        let trip = self.trip(request, jar, accepted, false);
         self.spawn(move |id| async move {
-            let result = match client {
-                Ok(client) => fetch(&client, request).await.map(Box::new),
-                Err(error) => Err(error),
-            };
+            let result = fetch(trip).await.map(Box::new);
             Event::Finished { id, result }
         })
     }
@@ -211,19 +285,15 @@ impl Engine {
         jar: Option<&Arc<Jar>>,
         path: PathBuf,
     ) -> SendId {
-        let client = self.client(&request, jar, false);
+        let trip = self.trip(request, jar, HeaderValue::from_static("identity"), false);
         self.spawn(move |id| async move {
-            let result = match client {
-                Ok(client) => download(&client, request, &path).await,
-                Err(error) => Err(error),
-            };
+            let result = download(trip, &path).await;
             Event::Downloaded { id, result }
         })
     }
 
     /// Opens a WebSocket. The timeout of the request counts until it is open.
     pub fn connect(&mut self, mut request: PreparedRequest, jar: Option<&Arc<Jar>>) -> Socket {
-        let client = self.client(&request, jar, true);
         let seconds = std::mem::take(&mut request.options.timeout_seconds);
         let timeout = (seconds > 0).then(|| Duration::from_secs(seconds));
         let is_protocol = |name: &str| name.eq_ignore_ascii_case(SEC_WEBSOCKET_PROTOCOL.as_str());
@@ -235,14 +305,34 @@ impl Engine {
                 protocols.collect::<Vec<_>>()
             })
             .collect();
-        let request = async move {
-            let accepted = HeaderValue::from_static("identity");
-            build(&client?, request, accepted).await
-        };
-        let (socket, task) = Socket::new(request, protocols, timeout, Arc::clone(&self.wake));
+        let trip = self.trip(request, jar, HeaderValue::from_static("identity"), true);
+        let (socket, task) = Socket::new(trip, protocols, timeout, Arc::clone(&self.wake));
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
         runtime.spawn(task);
         socket
+    }
+
+    /// Closes kept connections and forgets their certificates. Running requests go on.
+    pub fn forget_clients(&mut self) {
+        self.clients = Clients::default();
+    }
+
+    fn trip(
+        &self,
+        request: PreparedRequest,
+        jar: Option<&Arc<Jar>>,
+        accept_encoding: HeaderValue,
+        http1_only: bool,
+    ) -> Trip {
+        Trip {
+            clients: self.clients.clone(),
+            jar: jar.filter(|_| request.options.use_cookies).cloned(),
+            accept_encoding,
+            http1_only,
+            start: Instant::now(),
+            redirects: 0,
+            request,
+        }
     }
 
     /// Stops a send. Its event will not arrive.
@@ -287,43 +377,6 @@ impl Engine {
         self.running.insert(id, handle.abort_handle());
         id
     }
-
-    fn client(
-        &mut self,
-        request: &PreparedRequest,
-        jar: Option<&Arc<Jar>>,
-        http1_only: bool,
-    ) -> Result<Client, String> {
-        let jar = jar.filter(|_| request.options.use_cookies);
-        let options = ClientOptions {
-            follow_redirects: request.options.follow_redirects,
-            verify_certificates: request.options.verify_certificates,
-            http1_only,
-        };
-        // The client keeps the jar alive, so the address stays its own.
-        let key = (options, jar.map(|jar| Arc::as_ptr(jar) as usize));
-        if let Some(client) = self.clients.get(&key) {
-            return Ok(client.clone());
-        }
-        let mut builder = Client::builder()
-            .redirect(if options.follow_redirects {
-                Policy::limited(MAX_REDIRECTS)
-            } else {
-                Policy::none()
-            })
-            .referer(false)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tls_danger_accept_invalid_certs(!options.verify_certificates);
-        if http1_only {
-            builder = builder.http1_only();
-        }
-        if let Some(jar) = jar {
-            builder = builder.cookie_provider(Arc::clone(jar));
-        }
-        let client = builder.build().map_err(|error| describe(&error))?;
-        self.clients.insert(key, client.clone());
-        Ok(client)
-    }
 }
 
 impl Drop for Engine {
@@ -335,11 +388,117 @@ impl Drop for Engine {
     }
 }
 
-async fn fetch(client: &Client, request: PreparedRequest) -> Result<Response, String> {
-    let accepted = HeaderValue::from_static(decode::ACCEPT_ENCODING);
-    let request = build(client, request, accepted).await?;
+/// A request on its way through redirects.
+///
+/// Without client certificates, the HTTP library follows them. It would show a
+/// certificate to every host on the way, so with certificates this does it.
+pub(crate) struct Trip {
+    clients: Clients,
+    jar: Option<Arc<Jar>>,
+    /// Changes with every redirect.
+    request: PreparedRequest,
+    accept_encoding: HeaderValue,
+    http1_only: bool,
+    start: Instant,
+    redirects: usize,
+}
+
+impl Trip {
+    fn is_guided(&self) -> bool {
+        !self.request.certificates.is_empty()
+    }
+
+    /// The request for the current address.
+    pub async fn request(&self) -> Result<RequestBuilder, String> {
+        let options = &self.request.options;
+        let certificate = self.request.certificates.choose(&self.request.url);
+        let options = ClientOptions {
+            follow_redirects: options.follow_redirects && !self.is_guided(),
+            verify_certificates: options.verify_certificates,
+            http1_only: self.http1_only,
+            jar: self.jar.as_ref().map(|jar| Arc::as_ptr(jar) as usize),
+            certificate: certificate.map(Identity::id),
+        };
+        let client = self.clients.get(options, self.jar.as_ref(), certificate)?;
+        let mut request =
+            build(&client, self.request.clone(), self.accept_encoding.clone()).await?;
+        if self.request.options.timeout_seconds > 0 {
+            // All steps share the time.
+            let time = Duration::from_secs(self.request.options.timeout_seconds);
+            request = request.timeout(time.saturating_sub(match self.redirects {
+                0 => Duration::ZERO,
+                _ => self.start.elapsed(),
+            }));
+        }
+        Ok(request)
+    }
+
+    /// Goes to the next address, if the answer is a redirect that must be followed here.
+    /// The rest is what the HTTP library does.
+    pub fn follow(&mut self, status: StatusCode, headers: &HeaderMap) -> Result<bool, String> {
+        let is_redirect = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
+        if !is_redirect || !self.is_guided() || !self.request.options.follow_redirects {
+            return Ok(false);
+        }
+        let next = headers.get(LOCATION).and_then(|location| {
+            let location = str::from_utf8(location.as_bytes()).ok()?;
+            self.request.url.join(location).ok()
+        });
+        let Some(next) = next else { return Ok(false) };
+        if !matches!(next.scheme(), "http" | "https" | "ws" | "wss") {
+            return Err(format!(
+                "askpad cannot follow a redirect to {}:",
+                next.scheme()
+            ));
+        }
+        self.redirects += 1;
+        if self.redirects > MAX_REDIRECTS {
+            return Err(format!("Stopped after {MAX_REDIRECTS} redirects"));
+        }
+        let request = &mut self.request;
+        let drops_body = match status.as_u16() {
+            301 | 302 => request.method == "POST",
+            303 => request.method != "HEAD",
+            _ => false,
+        };
+        let mut dropped: Vec<HeaderName> = Vec::new();
+        if drops_body {
+            request.method = "GET".into();
+            request.body = PreparedBody::Empty;
+            dropped.extend([CONTENT_TYPE, CONTENT_ENCODING]);
+        }
+        let origin = |url: &Url| {
+            let is_encrypted = matches!(url.scheme(), "https" | "wss");
+            let host = url.host_str().map(str::to_owned);
+            (is_encrypted, host, url.port_or_known_default())
+        };
+        if origin(&next) != origin(&request.url) {
+            dropped.extend([AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION]);
+        }
+        let is_dropped = |name: &str| {
+            dropped
+                .iter()
+                .any(|d| name.eq_ignore_ascii_case(d.as_str()))
+        };
+        request.headers.retain(|(name, _)| !is_dropped(name));
+        request.url = next;
+        Ok(true)
+    }
+
+    async fn send(&mut self) -> Result<reqwest::Response, String> {
+        loop {
+            let response = self.request().await?.send().await;
+            let response = response.map_err(|error| describe(&error))?;
+            if !self.follow(response.status(), response.headers())? {
+                return Ok(response);
+            }
+        }
+    }
+}
+
+async fn fetch(mut trip: Trip) -> Result<Response, String> {
     let start = Instant::now();
-    let mut response = request.send().await.map_err(|error| describe(&error))?;
+    let mut response = trip.send().await?;
     let first_byte = start.elapsed();
 
     let mut bytes = Vec::new();
@@ -450,10 +609,9 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> String {
     values.join(",")
 }
 
-async fn download(client: &Client, request: PreparedRequest, path: &Path) -> Result<u64, String> {
+async fn download(mut trip: Trip, path: &Path) -> Result<u64, String> {
     let file_error = |error: std::io::Error| format!("Could not write {}: {error}", path.display());
-    let request = build(client, request, HeaderValue::from_static("identity")).await?;
-    let mut response = request.send().await.map_err(|error| describe(&error))?;
+    let mut response = trip.send().await?;
     let mut file = tokio::fs::File::create(path).await.map_err(file_error)?;
     let mut written = 0;
     while let Some(chunk) = response.chunk().await.map_err(|error| describe(&error))? {
@@ -494,10 +652,7 @@ async fn build(
     }
     headers.entry(ACCEPT_ENCODING).or_insert(accept_encoding);
 
-    let mut builder = client.request(method, request.url).headers(headers);
-    if request.options.timeout_seconds > 0 {
-        builder = builder.timeout(Duration::from_secs(request.options.timeout_seconds));
-    }
+    let builder = client.request(method, request.url).headers(headers);
     Ok(match request.body {
         PreparedBody::Empty => builder,
         PreparedBody::Text(text) => builder.body(text),
@@ -541,29 +696,80 @@ fn read_error(path: &Path, error: &std::io::Error) -> String {
     format!("Could not read {}: {error}", path.display())
 }
 
-/// Explains an error in one line, with the original cause at the end.
-pub(crate) fn describe(error: &reqwest::Error) -> String {
+/// The innermost error, which says the most.
+pub(crate) fn cause(error: &reqwest::Error) -> String {
     let mut cause = error.to_string();
     let mut source = error.source();
     while let Some(error) = source {
         cause = error.to_string();
         source = error.source();
     }
+    cause
+}
+
+/// Whether the server ended the connection instead of answering.
+fn is_cut_off(error: &reqwest::Error) -> bool {
+    let mut source = error.source();
+    while let Some(error) = source {
+        let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+        if matches!(
+            kind,
+            Some(
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            )
+        ) || error
+            .to_string()
+            .contains("closed before message completed")
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
+/// Explains an error in one line, with the original cause at the end.
+pub(crate) fn describe(error: &reqwest::Error) -> String {
+    let mut cause = cause(error);
     let host = error
         .url()
         .and_then(|url| url.host_str())
         .unwrap_or("the server");
     let mut text = if error.is_timeout() {
         return format!("{host} did not answer in time");
+    } else if let Some((_, alert)) = cause.split_once("received fatal alert: ")
+        && CERTIFICATE_ALERTS.contains(&alert)
+    {
+        return match alert {
+            "CertificateRequired" => format!("{host} {NEEDS_CERTIFICATE}"),
+            alert => format!("{host} {REFUSES_CERTIFICATE}: {alert}"),
+        };
     } else if error.is_redirect() {
         format!("Stopped after {MAX_REDIRECTS} redirects")
     } else if error.is_connect() {
         format!("Could not connect to {host}")
     } else if error.is_body() || error.is_decode() {
         format!("The connection to {host} broke while the body was arriving")
+    } else if is_cut_off(error) {
+        // Windows drops the alert about a missing certificate if the server closes the
+        // connection at once, so this can be all that is left of it.
+        let is_encrypted = error.url().is_some_and(|url| url.scheme() == "https");
+        let hint = if is_encrypted {
+            format!(". It {MAY_NEED_CERTIFICATE}")
+        } else {
+            String::new()
+        };
+        return format!("{host} closed the connection without an answer{hint}");
     } else {
         "The request failed".to_owned()
     };
+    // The address can contain a key.
+    if let Some(url) = error.url() {
+        cause = cause.replace(url.as_str(), host);
+    }
     let _ = write!(text, ": {cause}");
     text
 }

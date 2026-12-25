@@ -1,6 +1,9 @@
-//! Starting with a password, and working without it.
+//! Opening the encrypted data at the start, and working without it.
 
-use askpad_core::model::Request;
+use askpad_core::{
+    local::{Note, Protection},
+    model::Request,
+};
 use eframe::egui::{CentralPanel, Panel, Ui, ViewportCommand};
 
 use super::{App, SESSION_FILE, Session};
@@ -30,10 +33,7 @@ impl App {
         let mut active = None;
         for (index, saved) in session.tabs.iter().cloned().enumerate() {
             let workspace = &self.workspace;
-            let find = |source: &crate::tab::Source| {
-                let stored = workspace.store(&source.root)?.request(&source.path)?;
-                Some(stored.value.clone())
-            };
+            let find = |source: &crate::tab::Source| workspace.request(&source.root, &source.path);
             let Some(tab) = saved.restore(self.next_tab, find) else {
                 continue;
             };
@@ -59,7 +59,7 @@ impl App {
         self.session = session;
     }
 
-    /// Shows only the window for the password. Returns whether that is all there is.
+    /// Shows only the window that opens the secrets. Returns whether that is all there is.
     pub(super) fn is_waiting_for_password(&mut self, ui: &mut Ui) -> bool {
         let is_running = self
             .password
@@ -96,12 +96,14 @@ impl App {
                 self.local = store;
                 self.toasts.error(error);
             }
-            Outcome::Unlocked(store) => {
+            Outcome::Unlocked(store, note) => {
                 self.local = store;
+                self.show_note(note);
                 if self.is_started {
                     for entry in &mut self.workspace.entries {
                         entry.load_local(&self.local);
                     }
+                    self.fill_secrets();
                     self.restore_session();
                 } else {
                     self.start();
@@ -109,6 +111,29 @@ impl App {
             }
         }
         self.password = None;
+    }
+
+    fn show_note(&mut self, note: Option<Note>) {
+        let is_bound = self.local.protection() != Protection::Password;
+        match note {
+            None => {}
+            Some(Note::Encrypted) if is_bound => self
+                .toasts
+                .info("Your secrets are encrypted. Only this computer can open them"),
+            Some(Note::Encrypted) => self.toasts.info("Your secrets are encrypted"),
+            Some(Note::KeyStoreAdded) => self.toasts.info(
+                "The key store of your system now protects your secrets too. \
+                 Only this computer can open them",
+            ),
+            Some(Note::KeyStoreFound) => self.toasts.info(
+                "This computer has a key store now. \
+                 Add it under \"⚙\", \"Protection of secrets…\"",
+            ),
+            Some(Note::KeyStoreFailed(error)) => self.toasts.error(format!(
+                "The key store could not be added. askpad tries it again at the next unlock. \
+                 {error}"
+            )),
+        }
     }
 
     pub(super) fn open_password_window(&mut self) {

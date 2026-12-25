@@ -90,7 +90,7 @@ impl<'a> History<'a> {
             milliseconds: result.map_or(0, |response| milliseconds(response.total)),
         };
         let details = Details {
-            request: request.clone(),
+            request: request.without_secrets(),
             result: result.map(SavedResponse::new).map_err(str::to_owned),
         };
         if serde_json::to_string(request)?.len() <= MAX_REQUEST_BYTES {
@@ -167,7 +167,7 @@ impl SavedResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Body;
+    use crate::model::{Body, Variable};
 
     fn response(body: &str) -> Response {
         SavedResponse {
@@ -187,15 +187,20 @@ mod tests {
     #[test]
     fn keeps_requests_and_responses() {
         let dir = tempfile::tempdir().unwrap();
-        let local = LocalStore::new(dir.path()).unwrap();
+        let local = LocalStore::for_tests(dir.path());
         let history = History::new(&local, None);
         let mut request = Request {
             url: "{{base}}/x".into(),
+            variables: vec![Variable {
+                secret: true,
+                ..Variable::new("token", "hush")
+            }],
             ..Request::default()
         };
         history
             .add(&request, 1, Ok(&response("{\"a\":1}")))
             .unwrap();
+        request.variables[0].value.clear();
         history.add(&request, 2, Err("no network")).unwrap();
         let large = "x".repeat(MAX_BODY_BYTES + 1);
         history.add(&request, 3, Ok(&response(&large))).unwrap();
@@ -231,7 +236,7 @@ mod tests {
     #[test]
     fn old_entries_are_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let local = LocalStore::new(dir.path()).unwrap();
+        let local = LocalStore::for_tests(dir.path());
         let history = History::new(&local, None);
         for time in (0..).take(MAX_ENTRIES + 5) {
             history.add(&Request::default(), time, Err("")).unwrap();

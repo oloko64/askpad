@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -9,15 +10,16 @@ use std::{
 
 use askpad_core::{
     bundle::files_of,
+    certificates::Candidates,
     cookies::Jar,
     http::{Engine, SendId},
     json,
-    model::{Body, Collection, KeyValue, Request},
+    model::{Auth, Body, Collection, KeyValue, Request},
     prepare::{PreparedRequest, prepare},
     resolve::{preview, resolve},
     socket::{Socket, State},
     url::split_query,
-    variables::{Problem, Scopes},
+    variables::{HIDDEN, Problem, Scopes, references, with_dots},
 };
 
 use serde::{Deserialize, Serialize};
@@ -43,21 +45,40 @@ pub struct Context {
     pub collection: Option<Collection>,
     pub scopes: Arc<Scopes>,
     pub cookies: Option<Arc<Jar>>,
+    pub certificates: Candidates,
     /// Files that must not be sent before the user agreed.
     pub unconfirmed_files: BTreeSet<String>,
 }
 
 impl Context {
-    /// The address that is sent, for showing it while it is typed.
+    /// Whether the address gets a client certificate.
+    pub fn needs_certificate(&self, request: &Request) -> bool {
+        let resolved = resolve(request, self.collection.as_ref(), &self.scopes);
+        prepare(&resolved.request)
+            .is_ok_and(|request| self.certificates.choose(&request.url).is_some())
+    }
+
+    /// The address that is sent, for showing it while it is typed. It has no secrets.
     pub fn preview_url(&self, request: &Request) -> Option<String> {
+        let mut auth = match (&request.auth, &self.collection) {
+            (Auth::Inherit, Some(collection)) => collection.auth.clone(),
+            (auth, _) => auth.clone(),
+        };
+        if let Auth::ApiKey { value, .. } = &mut auth
+            && references(value).is_empty()
+            && !value.is_empty()
+        {
+            HIDDEN.clone_into(value);
+        }
         let only_url = Request {
             url: request.url.clone(),
             params: request.params.clone(),
-            auth: request.auth.clone(),
+            auth,
             ..Request::default()
         };
         let resolved = preview(&only_url, self.collection.as_ref(), &self.scopes);
-        Some(prepare(&resolved.request).ok()?.url.to_string())
+        let url = prepare(&resolved.request).ok()?.url;
+        Some(with_dots(url.as_str()))
     }
 }
 
@@ -75,7 +96,15 @@ impl Source {
 }
 
 /// A tab as it is kept until the next start.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for SavedTab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SavedTab")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedTab {
     source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +147,7 @@ pub struct Tab {
     pub source: Option<Source>,
     /// The collection whose variables are used until there is a source.
     pub collection: Option<PathBuf>,
-    /// The request as it is on disk.
+    /// The request as it is on disk, with the values of its secrets.
     pub saved: Request,
     pub request: Request,
     /// Values that responses put into variables of the request. They are never
@@ -188,7 +217,7 @@ impl Tab {
         if !self.is_changed() && self.saved != *current {
             self.replace(current.clone());
         }
-        if self.for_file() == *current {
+        if self.without_captured() == *current {
             self.saved = current.clone();
         }
     }
@@ -201,9 +230,9 @@ impl Tab {
         self.check_json();
     }
 
-    /// The request as it is written to its file. Captured values become what they
-    /// were before, unless the user changed them since.
-    pub fn for_file(&self) -> Request {
+    /// The request as it is saved. Captured values become what they were before,
+    /// unless the user changed them since. The values of secrets are still in it.
+    pub fn without_captured(&self) -> Request {
         let mut request = self.request.clone();
         for variable in &mut request.variables {
             if self.captured.get(variable.name.trim()) == Some(&variable.value) {
@@ -220,7 +249,7 @@ impl Tab {
         if self.captured.is_empty() {
             return self.request != self.saved;
         }
-        self.for_file() != self.saved
+        self.without_captured() != self.saved
     }
 
     /// A new tab that was not used yet.
@@ -260,7 +289,9 @@ impl Tab {
         if !resolved.problems.is_empty() && !force {
             return Err(ResponseState::Blocked(resolved.problems));
         }
-        prepare(&resolved.request).map_err(ResponseState::Failed)
+        let mut prepared = prepare(&resolved.request).map_err(ResponseState::Failed)?;
+        prepared.certificates = context.certificates.clone();
+        Ok(prepared)
     }
 
     pub fn cancel(&mut self, engine: &mut Engine) {

@@ -1,21 +1,60 @@
 //! Import and export.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, TryRecvError, channel},
+};
 
 use askpad_core::{
     bundle::{Bundle, Converted, EXTENSION, Item},
-    export::{Format, write},
-    import,
-    storage::{COLLECTION_FILE, slug},
+    export::{Exported, Format, write, write_encrypted},
+    import::{self, Import},
+    storage::{COLLECTION_FILE, Node, slug},
+    vault,
 };
-use eframe::egui::Ui;
+use eframe::egui::{Context, Ui};
 
 use super::{App, Purpose};
 use crate::{
     modals::{ExportOptions, Modal, Summary},
+    password::Password,
     tab::Tab,
     workspace::Entry,
 };
+
+/// Work with a password, which is slow on purpose.
+pub(super) enum Transfer {
+    Export {
+        target: PathBuf,
+        result: Receiver<Result<Exported, vault::Error>>,
+    },
+    Import(Receiver<Result<Bundle, vault::Error>>),
+}
+
+fn on_thread<T: Send + 'static>(
+    ctx: &Context,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Receiver<T> {
+    let (sender, receiver) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        if sender.send(work()).is_ok() {
+            ctx.request_repaint();
+        }
+    });
+    receiver
+}
+
+/// `None` while it is running.
+fn finished<T>(receiver: &Receiver<Result<T, vault::Error>>) -> Option<Result<T, vault::Error>> {
+    match receiver.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => {
+            Some(Err(vault::Error::Other("This did not work".into())))
+        }
+    }
+}
 
 impl App {
     /// Asks how to export a collection, or an item for a path that is not empty.
@@ -27,23 +66,21 @@ impl App {
             Some(node) => node.name().to_owned(),
             None => store.collection().name.clone(),
         };
-        let has_secrets = !self.local.is_locked()
-            && path.as_os_str().is_empty()
-            && (store.collection().variables.iter().any(|v| v.secret)
-                || store
-                    .environments()
-                    .iter()
+        let has_secrets = if path.as_os_str().is_empty() {
+            let environments = store.environments().iter();
+            store.collection().variables.iter().any(|v| v.secret)
+                || store.nodes().iter().any(Node::has_secrets)
+                || environments
                     .filter_map(|file| file.environment.as_ref().ok())
-                    .any(|environment| environment.value.variables.iter().any(|v| v.secret)));
+                    .any(|environment| environment.value.variables.iter().any(|v| v.secret))
+        } else {
+            store.node(&path).is_some_and(Node::has_secrets)
+        };
         self.modal = Some(Modal::Export {
             root,
             path,
             name,
-            options: ExportOptions {
-                format: Format::Askpad,
-                has_secrets,
-                with_secrets: false,
-            },
+            options: ExportOptions::new(has_secrets && !self.local.is_locked()),
         });
     }
 
@@ -71,6 +108,7 @@ impl App {
 
     pub(super) fn export(
         &mut self,
+        ctx: &Context,
         root: &Path,
         path: &Path,
         name: &str,
@@ -81,17 +119,32 @@ impl App {
             return;
         };
         let Ok(store) = &entry.store else { return };
-        let converted = Bundle::collect(store, &entry.state, path, options.with_secrets);
-        let exported = match write(converted, name, options.format, target) {
+        let is_encrypted = options.is_encrypted();
+        let converted = Bundle::collect(store, &entry.state, path, is_encrypted);
+        if is_encrypted {
+            let to = target.to_owned();
+            self.transfers.push(Transfer::Export {
+                target: to.clone(),
+                result: on_thread(ctx, move || {
+                    write_encrypted(converted, options.password.as_str(), &to)
+                }),
+            });
+            return;
+        }
+        let result = write(converted, name, options.format, target);
+        self.exported(target, result.map_err(|error| error.to_string()));
+    }
+
+    fn exported(&mut self, target: &Path, result: Result<Exported, String>) {
+        let target = target.display();
+        let exported = match result {
             Ok(exported) => exported,
             Err(error) => {
-                let target = target.display();
                 self.toasts
                     .error(format!("Could not write {target}: {error}"));
                 return;
             }
         };
-        let target = target.display();
         self.toasts.info(match exported.environments {
             0 => format!("Exported to {target}"),
             1 => format!("Exported to {target} and an environment file"),
@@ -112,8 +165,84 @@ impl App {
             return;
         }
         match import::read_path(path) {
-            Ok(converted) => self.add_import(converted),
+            Ok(Import::Ready(converted)) => self.add_import(converted),
+            Ok(Import::Encrypted(file)) => {
+                let name = path.file_name().unwrap_or_default();
+                self.modal = Some(Modal::ImportPassword {
+                    name: name.to_string_lossy().into_owned(),
+                    file,
+                    password: Password::default(),
+                    error: None,
+                    is_running: false,
+                });
+            }
             Err(error) => self.toasts.error(error),
+        }
+    }
+
+    /// Opens an encrypted file. The window stays until that is done.
+    pub(super) fn open_import(&mut self, ctx: &Context, mut modal: Modal) {
+        if let Modal::ImportPassword {
+            file,
+            password,
+            error,
+            is_running,
+            ..
+        } = &mut modal
+        {
+            *error = None;
+            *is_running = true;
+            let (file, password) = (file.clone(), password.clone());
+            // A file whose window was closed is not imported any more.
+            self.transfers
+                .retain(|transfer| !matches!(transfer, Transfer::Import(_)));
+            let result = on_thread(ctx, move || file.open(password.as_str()));
+            self.transfers.push(Transfer::Import(result));
+        }
+        self.modal = Some(modal);
+    }
+
+    pub(super) fn receive_transfers(&mut self) {
+        for transfer in std::mem::take(&mut self.transfers) {
+            match &transfer {
+                Transfer::Export { target, result } => match finished(result) {
+                    Some(result) => {
+                        self.exported(target, result.map_err(|error| error.to_string()));
+                    }
+                    None => self.transfers.push(transfer),
+                },
+                Transfer::Import(result) => match finished(result) {
+                    Some(result) => self.opened_import(result),
+                    None => self.transfers.push(transfer),
+                },
+            }
+        }
+    }
+
+    fn opened_import(&mut self, result: Result<Bundle, vault::Error>) {
+        let Some(Modal::ImportPassword {
+            error, is_running, ..
+        }) = &mut self.modal
+        else {
+            return;
+        };
+        if !*is_running {
+            return;
+        }
+        match result {
+            Ok(bundle) => {
+                self.modal = None;
+                if !self.needs_password() {
+                    self.add_import(Converted {
+                        bundle,
+                        notes: Vec::new(),
+                    });
+                }
+            }
+            Err(problem) => {
+                *is_running = false;
+                *error = Some(problem.to_string());
+            }
         }
     }
 

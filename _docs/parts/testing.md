@@ -15,19 +15,23 @@ cargo test --workspace --locked
 | Where | What |
 |---|---|
 | At the end of each core file | Unit tests |
-| [askpad-core/tests/](../../crates/askpad-core/tests/http.rs) | HTTP, WebSocket and generated code against real local servers |
+| [askpad-core/tests/](../../crates/askpad-core/tests/http.rs) | HTTP, WebSocket, client certificates and generated code against real local servers |
 | [askpad/tests/app.rs](../../crates/askpad/tests/app.rs) | Clicks through the whole app without a screen |
 | [askpad/tests/viewer.rs](../../crates/askpad/tests/viewer.rs) | The view for large texts |
 
 Three tests are ignored by default: two measure time and need `--release`, and one builds a Rust project.
 
-Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `restart`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `connected_harness` (with a Git remote), `other_person`.
+Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `harness_with_keys` (with a certain key store), `restart`, `open_protection`, `set_password`, `unlock`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`, `server_for_certificates`, `save_settings`, `files_with` (files that contain a text), `local_state` (what is kept outside of the files).
 
 Things that cost time before:
 
 - After something appears late, use `click_when_shown`. A plain `click` can hit the place where the button was one frame earlier.
+- With a response on the screen, there are two buttons "Save". Use `save_settings` for the one in the settings.
 - A window whose content grows is centered again only in the next frame. Ask for a repaint, as `ReviewWindow::show` does.
 - `Harness::run` fails if the app never stops drawing, so do not use a spinner where tests wait.
 - If a label and its field have the same name, `fill` picks the field, but `get_by_label` finds both.
+- A test server that refuses a client must wait until the client closes the connection. Windows otherwise throws the reason away. See `accept` in `tests/certificates.rs`.
 - Tests that use Git must not depend on the settings of the person who runs them, such as signing. See `set_up_repository`.
+- Tests and trials never use `SystemKeyStore`, because that is the key store of the person who runs them. Use `MemoryKeyStore`. `fail` makes it missing or locked. `restart` keeps it, like a computer does.
+- The app opens its data on a thread. `harness_in` waits until it is there.
 - The password function is slow without optimization. `Cargo.toml` therefore optimizes `argon2` and `blake2` in development.

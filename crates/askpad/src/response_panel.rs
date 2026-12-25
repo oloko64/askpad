@@ -3,8 +3,11 @@
 use std::time::Duration;
 
 use askpad_core::{
-    http::{MAX_BODY_BYTES, Response},
+    http::{
+        MAX_BODY_BYTES, MAY_NEED_CERTIFICATE, NEEDS_CERTIFICATE, REFUSES_CERTIFICATE, Response,
+    },
     model::{Body, Request},
+    sync::leaks::is_secret_header,
     variables::Source,
 };
 use eframe::egui::{
@@ -12,6 +15,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    fields::{self, DOTS, reveal_button},
     socket_panel,
     tab::{ResponseState, Tab},
     theme,
@@ -93,6 +97,32 @@ pub enum Action {
     SendAnyway,
 }
 
+/// Shows why there is no response, and what can help.
+pub fn failure(ui: &mut Ui, error: &str) {
+    let color = theme::error(ui.visuals().dark_mode);
+    let is_locked = fields::scopes(ui.ctx()).is_locked;
+    message(ui, |ui| {
+        ui.add(Label::new(RichText::new(error).color(color)).wrap());
+        // Older servers do not say more when the certificate is missing.
+        let is_unclear = error.contains("HandshakeFailure");
+        if is_unclear {
+            ui.weak("The server may require a client certificate.");
+        }
+        let is_about_certificates = [NEEDS_CERTIFICATE, MAY_NEED_CERTIFICATE, REFUSES_CERTIFICATE];
+        if is_unclear
+            || is_about_certificates
+                .iter()
+                .any(|text| error.contains(text))
+        {
+            ui.weak(if is_locked {
+                "Unlock your secrets first, so askpad can use your certificates."
+            } else {
+                "Certificates belong to a collection. Add or check yours in its settings."
+            });
+        }
+    });
+}
+
 pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     match &mut tab.response {
         ResponseState::Empty => {
@@ -111,10 +141,7 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             None
         }
         ResponseState::Failed(error) => {
-            let color = theme::error(ui.visuals().dark_mode);
-            message(ui, |ui| {
-                ui.add(Label::new(RichText::new(error.as_str()).color(color)).wrap());
-            });
+            failure(ui, error);
             None
         }
         ResponseState::Blocked(problems) => {
@@ -332,7 +359,20 @@ fn headers(ui: &mut Ui, response: &Response) {
         .id_salt("response-headers")
         .auto_shrink(false)
         .show(ui, |ui| {
-            ui.weak(&response.url);
+            // The rest can contain a key.
+            match response.url.split_once('?') {
+                Some((start, _)) => {
+                    ui.horizontal(|ui| {
+                        let shown = reveal_button(ui, "the whole address", &response.url);
+                        let short = format!("{start}?…");
+                        let text = if shown { &response.url } else { &short };
+                        ui.add(Label::new(RichText::new(text).weak()).wrap());
+                    });
+                }
+                None => {
+                    ui.weak(&response.url);
+                }
+            }
             ui.add_space(4.0);
             egui::Grid::new("response-headers")
                 .num_columns(2)
@@ -348,12 +388,17 @@ fn headers(ui: &mut Ui, response: &Response) {
                             ui.add(Label::new(rich).wrap().sense(Sense::click()))
                         };
                         copy(ui, name, true);
-                        if copy(ui, value, false)
-                            .on_hover_text("Click to copy")
-                            .clicked()
-                        {
-                            ui.copy_text(value.clone());
-                        }
+                        ui.horizontal(|ui| {
+                            let is_secret = is_secret_header(name, value);
+                            let is_shown = !is_secret || reveal_button(ui, name, value);
+                            let text = if is_shown { value } else { DOTS };
+                            if copy(ui, text, false)
+                                .on_hover_text("Click to copy")
+                                .clicked()
+                            {
+                                ui.copy_text(value.clone());
+                            }
+                        });
                         ui.end_row();
                     }
                 });

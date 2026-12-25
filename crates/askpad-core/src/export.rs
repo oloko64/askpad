@@ -11,13 +11,17 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    bundle::{Bundle, Converted, Item, Settings},
+    bundle::{Bundle, Converted, Encrypted, Item, Settings},
     import::common::{Notes, map_request, map_variables},
     model::{ApiKeyPlacement, Auth, Body, Environment, KeyValue, PartValue, Request, Variable},
     url::encode_pairs,
+    vault,
 };
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
+
+/// Built-in variables that Postman does not have.
+const ONLY_ASKPAD: [&str; 3] = ["$timestampMs", "$date", "$randomString"];
 
 /// Returns the collection and the names of what was left out. The name is used
 /// for a bundle that is only a part of a collection.
@@ -78,14 +82,31 @@ pub struct Exported {
     pub notes: Vec<String>,
 }
 
-/// Writes one file. Postman keeps environments in files of their own, which are
-/// written next to it.
-pub fn write(
+/// Writes a file for askpad that has the secrets and is encrypted with a password. This
+/// is slow on purpose.
+pub fn write_encrypted(
     converted: Converted,
+    password: &str,
+    target: &Path,
+) -> Result<Exported, vault::Error> {
+    let file = Encrypted::new(&converted.bundle, password)?;
+    let written = fs::write(target, file.to_json());
+    written.map_err(|error| vault::Error::Other(error.to_string()))?;
+    Ok(Exported {
+        environments: 0,
+        notes: converted.notes,
+    })
+}
+
+/// Writes one file without the values of secrets. Postman keeps environments in files of
+/// their own, which are written next to it.
+pub fn write(
+    mut converted: Converted,
     name: &str,
     format: Format,
     target: &Path,
 ) -> io::Result<Exported> {
+    converted.bundle = converted.bundle.without_secrets();
     if format == Format::Askpad {
         fs::write(target, converted.bundle.to_json())?;
         return Ok(Exported {
@@ -176,7 +197,18 @@ fn items(items: &[Item], settings: &Settings, notes: &mut Notes) -> Value {
 fn request(original: &Request, settings: &Settings, notes: &mut Notes) -> Value {
     let mut request = original.clone();
     fill_own_variables(&mut request);
-    map_request(&mut request, &mut |text| guid(text));
+    map_request(&mut request, &mut |text| {
+        map_variables(text, |name| {
+            if ONLY_ASKPAD.contains(&name) {
+                notes.add(
+                    format!("The generated value {{{{{name}}}}}"),
+                    &original.name,
+                );
+            }
+            None
+        });
+        guid(text)
+    });
     if !request.captures.is_empty() {
         notes.add("Rules that take values from responses", &request.name);
     }
@@ -234,7 +266,8 @@ fn request(original: &Request, settings: &Settings, notes: &mut Notes) -> Value 
 fn fill_own_variables(request: &mut Request) {
     let variables: Vec<_> = std::mem::take(&mut request.variables)
         .into_iter()
-        .filter(|variable| variable.enabled)
+        // Without its value, the name of a secret says more than an empty text.
+        .filter(|variable| variable.enabled && !(variable.secret && variable.value.is_empty()))
         .collect();
     // Variables can name each other. A few rounds are enough, also for a cycle.
     for _ in 0..5 {
@@ -509,7 +542,7 @@ mod tests {
         let mut item = request("a", Body::None);
         if let Item::Request(request) = &mut item {
             request.variables = vec![Variable::new("id", "{{x}}7"), Variable::new("x", "{{x}}")];
-            request.headers = vec![KeyValue::new("x-team", "own")];
+            request.headers = vec![KeyValue::new("x-team", "own {{$date}}{{$randomInt}}")];
             request.auth = Auth::None;
             request.options.timeout_seconds = 5;
             request.options.use_cookies = false;
@@ -526,7 +559,14 @@ mod tests {
         };
         let items = vec![item, request("socket", socket), request("b", Body::None)];
         let (text, notes) = postman_collection(converted(items, settings), "Part");
-        assert_eq!(notes, ["Timeouts: a", "WebSocket requests: socket"]);
+        assert_eq!(
+            notes,
+            [
+                "The generated value {{$date}}: a",
+                "Timeouts: a",
+                "WebSocket requests: socket"
+            ]
+        );
         let json: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["info"]["name"], "Part");
         let first = &json["item"][0]["request"];
@@ -584,12 +624,69 @@ mod tests {
         assert!(read("dev.postman_environment.json").contains("one"));
         assert!(read("dev-2.postman_environment.json").contains("two"));
         assert_eq!(
-            import::read_path(&target).unwrap().bundle.count_requests(),
+            import::read_plain(&target).unwrap().bundle.count_requests(),
             1
         );
 
         let bundle = converted(Vec::new(), Settings::default());
         write(bundle.clone(), "", Format::Askpad, &target).unwrap();
-        assert_eq!(import::read_path(&target).unwrap(), bundle);
+        assert_eq!(import::read_plain(&target).unwrap(), bundle);
+    }
+
+    fn with_secrets() -> Converted {
+        let secret = Variable {
+            secret: true,
+            ..Variable::new("key", "hush-variable")
+        };
+        let mut dev = Environment::new("Dev");
+        dev.variables = vec![secret.clone()];
+        let Item::Request(mut typed) = request("a", Body::None) else {
+            panic!("no request");
+        };
+        typed.variables = vec![secret.clone()];
+        typed.auth = Auth::Bearer {
+            token: "hush-typed".into(),
+        };
+        let settings = Settings {
+            variables: vec![secret],
+            headers: vec![KeyValue::new("X-Api-Key", "hush-header")],
+            ..Settings::default()
+        };
+        let mut converted = converted(vec![Item::Request(typed)], settings);
+        converted.bundle.environments = vec![dev];
+        converted
+    }
+
+    #[test]
+    fn a_readable_file_never_has_secrets() {
+        for format in [Format::Askpad, Format::Postman] {
+            let dir = tempfile::tempdir().unwrap();
+            write(with_secrets(), "Api", format, &dir.path().join("api.json")).unwrap();
+            for file in fs::read_dir(dir.path()).unwrap() {
+                let text = fs::read_to_string(file.unwrap().path()).unwrap();
+                assert!(!text.contains("hush"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn secrets_are_exported_with_a_password() {
+        let password = "correct horse battery";
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("api.json");
+        let weak = write_encrypted(with_secrets(), "12345678", &target).unwrap_err();
+        assert!(matches!(weak, vault::Error::WeakPassword(_)));
+        assert!(!target.exists());
+
+        write_encrypted(with_secrets(), password, &target).unwrap();
+        let text = fs::read_to_string(&target).unwrap();
+        assert!(!text.contains("hush") && !text.contains("https://api.a.io"));
+        let Ok(import::Import::Encrypted(file)) = import::read_path(&target) else {
+            panic!("not encrypted");
+        };
+        assert_eq!(file.open("wrong"), Err(vault::Error::WrongPassword));
+        assert_eq!(file.open(password).unwrap(), with_secrets().bundle);
+        // Older versions must not take it for an empty collection.
+        assert!(import::read_plain(&target).unwrap_err().contains("newer"));
     }
 }

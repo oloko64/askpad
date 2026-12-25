@@ -82,10 +82,7 @@ pub fn ui(ui: &mut Ui, view: &mut SocketView) {
     {
         let log = view.socket.log();
         if let State::Failed(error) = &log.state {
-            response_panel::message(ui, |ui| {
-                let color = theme::error(ui.visuals().dark_mode);
-                ui.add(Label::new(RichText::new(error).color(color)).wrap());
-            });
+            response_panel::failure(ui, error);
             return;
         }
         let row = vec2(ui.available_width(), 28.0);

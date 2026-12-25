@@ -7,12 +7,15 @@ mod javascript;
 mod python;
 mod rust;
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     model::{Collection, Request},
     prepare::{PreparedBody, PreparedRequest, prepare},
     resolve::{resolve, with_placeholders},
+    typed::{hide_in_collection, hide_in_request},
     variables::Scopes,
 };
 
@@ -74,12 +77,37 @@ pub fn export(
         let resolved = resolve(request, collection, scopes);
         return Ok(generate(language, &prepare(&resolved.request)?));
     }
-    let (request, placeholders) = with_placeholders(request, collection, scopes);
+    // A typed secret is shown as the variable that it becomes when it is saved.
+    let mut request = request.clone();
+    let mut collection = collection.cloned();
+    let mut names: BTreeSet<_> = scopes.names().into_iter().collect();
+    if let Some(Collection {
+        variables,
+        headers,
+        auth,
+        ..
+    }) = &mut collection
+    {
+        names.extend(hide_in_collection(variables, headers, auth, &names));
+    }
+    hide_in_request(&mut request, &names);
+    let (request, placeholders) = with_placeholders(&request, collection.as_ref(), scopes);
     let mut code = generate(language, &prepare(&request)?);
     for (placeholder, variable) in placeholders {
         code = code.replace(&placeholder, &variable);
     }
     Ok(code)
+}
+
+/// Says in the code that a client certificate is needed. Its files are not known, because
+/// askpad only keeps an encrypted copy.
+pub fn with_certificate(language: Language, code: &str) -> String {
+    let comment = "This server needs a client certificate, which askpad does not copy";
+    match language {
+        Language::Curl => code.replacen("curl ", "curl --cert client.pem --key client.key ", 1),
+        Language::Python => format!("# {comment}\n{code}"),
+        Language::JavaScript | Language::Rust | Language::Go => format!("// {comment}\n{code}"),
+    }
 }
 
 /// Collects lines of code.
@@ -136,6 +164,47 @@ mod tests {
         for language in Language::ALL {
             let code = generate(language, &prepare(request).unwrap());
             insta::assert_snapshot!(format!("{name}_{}", language.label()), code);
+        }
+    }
+
+    #[test]
+    fn typed_secrets_are_only_copied_on_request() {
+        let request = Request {
+            url: "https://a.io".into(),
+            headers: vec![KeyValue::new("X-Api-Key", "hush-request")],
+            ..Request::default()
+        };
+        let mut collection = Collection::new("Api");
+        collection.auth = Auth::Bearer {
+            token: "hush-collection".into(),
+        };
+        for language in Language::ALL {
+            let code = |with_values| {
+                let scopes = Scopes::default();
+                export(language, &request, Some(&collection), &scopes, with_values).unwrap()
+            };
+            let hidden = code(false);
+            assert!(!hidden.contains("hush"), "{hidden}");
+            assert!(hidden.contains("{{xApiKey}}") && hidden.contains("{{token}}"));
+            assert!(code(true).contains("hush-request"));
+        }
+    }
+
+    #[test]
+    fn a_client_certificate_is_only_mentioned() {
+        let request = prepare(&Request {
+            url: "https://a.io".into(),
+            ..Request::default()
+        });
+        let request = request.unwrap();
+        for language in Language::ALL {
+            let code = with_certificate(language, &generate(language, &request));
+            let start = match language {
+                Language::Curl => "curl --cert client.pem --key client.key",
+                Language::Python => "# This server needs a client certificate",
+                _ => "// This server needs a client certificate",
+            };
+            assert!(code.starts_with(start), "{code}");
         }
     }
 

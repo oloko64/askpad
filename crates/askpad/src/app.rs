@@ -10,6 +10,7 @@ use std::{
 use askpad_core::{
     bundle::files_of,
     capture,
+    certificates::{self, Candidates},
     codegen::Language,
     history::History,
     http::{self, Engine},
@@ -20,6 +21,7 @@ use askpad_core::{
     socket::State,
     state,
     storage::{Error, Store},
+    trash::Trash,
     variables::Source,
 };
 use eframe::egui::{
@@ -30,8 +32,10 @@ use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    certificate_panel::FileKind,
     code_window::{self, CodeWindow},
     cookie_window::{self, CookieWindow},
+    deleted_window::DeletedWindow,
     dialogs::Dialogs,
     fields,
     folder_window::FolderWindow,
@@ -47,14 +51,16 @@ use crate::{
     sync_panel::SyncPanel,
     tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
-    toasts::{Toasts, Undo},
+    toasts::Toasts,
     workspace::{Entry, Workspace},
 };
 
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
+mod deleted;
 mod folder;
 mod locking;
+mod secrets;
 mod syncing;
 mod transfer;
 
@@ -123,6 +129,7 @@ enum Purpose {
     },
     OpenCollection,
     CollectionsFolder,
+    Certificate(FileKind),
     Import,
     Export {
         root: PathBuf,
@@ -142,6 +149,7 @@ pub struct App {
     /// `None` if they are not on disk yet.
     saved_basics: Option<Basics>,
     dialogs: Dialogs<Purpose>,
+    transfers: Vec<transfer::Transfer>,
     toasts: Toasts,
     modal: Option<Modal>,
     settings: Option<Settings>,
@@ -151,6 +159,7 @@ pub struct App {
     quick_open: Option<QuickOpen>,
     password: Option<PasswordWindow>,
     folder_window: Option<FolderWindow>,
+    deleted: Option<DeletedWindow>,
     sync: SyncPanel,
     workspace: Workspace,
     /// Never empty.
@@ -158,7 +167,7 @@ pub struct App {
     active: usize,
     next_tab: u64,
     session_checked: Instant,
-    /// False until there is an answer to the question for the password.
+    /// False until the secrets are open, or the user continues without them.
     is_started: bool,
     /// The user agreed to lose changes.
     may_quit: bool,
@@ -174,11 +183,12 @@ impl App {
             .or_else(|| local.load_plain(SESSION_FILE))
             .unwrap_or_default();
         basics.preferences.apply(ctx);
-        let password = local.is_locked().then(|| PasswordWindow::new(&local, true));
-        let mut app = Self {
+        let password = Some(PasswordWindow::new(&local, true));
+        Ok(Self {
             engine: Engine::new(move || wake.request_repaint())?,
             local,
             dialogs: Dialogs::default(),
+            transfers: Vec::new(),
             toasts: Toasts::default(),
             modal: None,
             settings: None,
@@ -188,6 +198,7 @@ impl App {
             quick_open: None,
             password,
             folder_window: None,
+            deleted: None,
             sync: SyncPanel::new(basics.collections_dir.clone()),
             workspace: Workspace::default(),
             active: 0,
@@ -200,11 +211,7 @@ impl App {
             session_checked: Instant::now(),
             is_started: false,
             may_quit: false,
-        };
-        if app.password.is_none() {
-            app.start();
-        }
-        Ok(app)
+        })
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -214,6 +221,7 @@ impl App {
         self.guard_drafts(ui);
         self.receive_responses();
         self.receive_paths(ui);
+        self.receive_transfers();
         let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
         for file in dropped {
             self.import(file.path());
@@ -277,6 +285,11 @@ impl App {
         if settings::show(ui.ctx(), &mut self.settings) {
             self.save_settings();
         }
+        if let Some(settings) = &mut self.settings
+            && let Some(kind) = settings.certificates.take_choice()
+        {
+            self.dialogs.pick_file(ui.ctx(), Purpose::Certificate(kind));
+        }
 
         if let Some(window) = &mut self.code {
             let is_open = code_window::show(ui.ctx(), window);
@@ -301,6 +314,7 @@ impl App {
         self.basics.preferences = Preferences::read(ui.ctx());
         self.show_password_window(ui);
         self.show_folder_window(ui);
+        self.show_deleted_window(ui.ctx());
         self.show_sync_window(ui.ctx());
         if let Some(window) = &mut self.quick_open
             && let Some(outcome) = window.show(ui.ctx())
@@ -328,6 +342,7 @@ impl App {
             || self.quick_open.is_some()
             || self.password.is_some()
             || self.folder_window.is_some()
+            || self.deleted.is_some()
             || self.sync.has_window()
     }
 
@@ -405,7 +420,8 @@ impl App {
             }))
             .show(ui, |ui| {
                 let active = self.active;
-                let action = request_panel::sections(ui, &mut self.tabs[active]);
+                let is_locked = self.local.is_locked();
+                let action = request_panel::sections(ui, &mut self.tabs[active], is_locked);
                 self.request_action(ui, action);
             });
     }
@@ -518,14 +534,32 @@ impl App {
         let entry = tab.root().and_then(|root| self.workspace.entry(root));
         let store = entry.and_then(|entry| entry.store.as_ref().ok());
         let mut state = entry.map(|entry| entry.state.clone()).unwrap_or_default();
-        let mut scopes = state.scopes(&tab.request, store);
+        let mut request = Request {
+            variables: tab.request.variables.clone(),
+            ..Request::default()
+        };
+        for variable in &mut request.variables {
+            // Values from responses are often tokens.
+            let captured = tab.captured.get(variable.name.trim());
+            variable.secret |= !variable.value.is_empty() && captured == Some(&variable.value);
+        }
+        let mut scopes = state.scopes(&request, store);
         scopes.is_locked = self.local.is_locked();
         if self.local.is_locked() {
             // Which files need a confirmation is not known now.
             let files = files_of(&tab.request).into_iter();
             state.unconfirmed_files = files.map(str::to_owned).collect();
         }
+        let certificates = entry
+            .filter(|entry| !entry.certificates.is_empty())
+            .map(|entry| {
+                // A request from others must not choose who gets a certificate.
+                let scopes = entry.state.scopes(&Request::default(), store);
+                let environment = entry.state.environment.as_deref();
+                Candidates::new(&entry.certificates, environment, &scopes)
+            });
         tab::Context {
+            certificates: certificates.unwrap_or_default(),
             collection: store.map(|store| store.collection().clone()),
             scopes: Arc::new(scopes),
             cookies: entry.map(|entry| Arc::clone(&entry.cookies)),
@@ -577,19 +611,21 @@ impl App {
         }
     }
 
-    fn save_state(&mut self, root: &Path) {
+    /// Returns false if there was an error, which is shown.
+    fn save_state(&mut self, root: &Path) -> bool {
         if self.local.is_locked() {
-            return;
+            return true;
         }
         let Some(entry) = self.workspace.entry(root) else {
-            return;
+            return true;
         };
-        let Ok(store) = &entry.store else { return };
+        let Ok(store) = &entry.store else { return true };
         let saved = self.local.save(&state::file_name(store.id()), &entry.state);
-        if let Err(error) = saved {
+        if let Err(error) = &saved {
             self.toasts
                 .error(format!("Could not save the values: {error}"));
         }
+        saved.is_ok()
     }
 
     fn show_history(&mut self, root: Option<PathBuf>) {
@@ -677,17 +713,35 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        let Some(settings) = self.settings.take() else {
+        let Some(mut settings) = self.settings.take() else {
             return;
         };
-        let trash = self.local.trash();
+        let trash = Trash::new(&self.local);
+        let hidden = settings.hide_typed_secrets(&self.workspace);
+        if (settings.deletes() || !hidden.is_empty()) && self.needs_password() {
+            self.settings = Some(settings);
+            return;
+        }
         let Some(entry) = self.workspace.entry_mut(&settings.root) else {
             return;
         };
         let Ok(store) = &mut entry.store else { return };
+        if let Some(rows) = settings.certificates.rows()
+            && rows != entry.certificates.as_slice()
+        {
+            if let Err(error) = certificates::save(&self.local, store.id(), rows) {
+                self.toasts
+                    .error(format!("Could not save the certificates: {error}"));
+                self.settings = Some(settings);
+                return;
+            }
+            entry.certificates = Arc::new(rows.to_vec());
+            self.engine.forget_clients();
+        }
         match settings.save(store, &mut entry.state, &trash) {
             Ok(()) => {
                 self.save_state(&settings.root);
+                self.show_hidden(&hidden);
                 self.sync.check();
             }
             Err(error) => {
@@ -732,6 +786,7 @@ impl App {
                 self.settings = entry.and_then(|entry| Settings::new(entry, is_locked));
             }
             Action::Password => self.open_password_window(),
+            Action::Deleted => self.open_deleted_window(),
             Action::History(_) | Action::Cookies(_) if self.needs_password() => {}
             Action::History(root) => self.show_history(Some(root)),
             Action::Cookies(root) => {
@@ -755,6 +810,13 @@ impl App {
                     name: "New folder".into(),
                 });
             }
+            Action::Rename { root, path }
+            | Action::Duplicate { root, path }
+            | Action::Delete { root, path }
+                if self.has_locked_secrets(&root, &path) => {}
+            Action::Move {
+                root, path, folder, ..
+            } if path.parent() != Some(&folder) && self.has_locked_secrets(&root, &path) => {}
             Action::Rename { root, path } => {
                 let store = self.workspace.store(&root);
                 if let Some(node) = store.and_then(|store| store.node(&path)) {
@@ -765,6 +827,7 @@ impl App {
             Action::Duplicate { root, path } => {
                 let copy = self.change(&root, |store| store.duplicate(&path));
                 if let Some(copy) = copy {
+                    self.copy_secrets(&root, &path, &copy);
                     self.open(root, copy);
                 }
             }
@@ -878,21 +941,24 @@ impl App {
                 let Some(index) = self.index_of(tab) else {
                     return;
                 };
-                let mut request = self.tabs[index].for_file();
+                if !self.hide_typed_secrets(index, &root) {
+                    return;
+                }
+                let mut request = self.tabs[index].without_captured();
                 name.trim().clone_into(&mut request.name);
-                let path = self.change(&root, |store| store.create_request(&folder, &request));
-                if let Some(path) = path {
+                if let Some((path, saved)) = self.create_with_secrets(&root, &folder, &request) {
                     self.workspace.reveal(&root, &path);
                     let tab = &mut self.tabs[index];
                     tab.request.name.clone_from(&request.name);
-                    tab.saved = request;
+                    tab.saved = saved;
                     tab.source = Some(FileSource { root, path });
-                    if close {
+                    if close && !tab.is_changed() {
                         let id = tab.id;
                         self.close(id);
                     }
                 }
             }
+            modal @ Modal::ImportPassword { .. } => self.open_import(ui.ctx(), modal),
             Modal::CloseChanged { tab, .. } => self.save(tab, true),
             Modal::Conflict { tab, close, .. } => self.write(tab, close, true),
         }
@@ -951,9 +1017,8 @@ impl App {
             self.save(id, close);
             return;
         }
-        let store = self.workspace.store(&source.root);
-        let current = store.and_then(|store| store.request(&source.path));
-        if current.is_some_and(|current| current.value == tab.saved) {
+        let current = self.workspace.request(&source.root, &source.path);
+        if current.is_some_and(|current| current == tab.saved) {
             self.write(id, close, false);
         } else {
             self.modal = Some(Modal::Conflict {
@@ -972,13 +1037,14 @@ impl App {
         let Some(source) = self.tabs[index].source.clone() else {
             return;
         };
-        let request = self.tabs[index].for_file();
-        let result = self.change(&source.root, |store| {
-            store.save_request(&source.path, &request, force)
-        });
-        if result.is_some() {
-            self.tabs[index].saved = request;
-            if close {
+        if !self.hide_typed_secrets(index, &source.root) {
+            return;
+        }
+        let request = self.tabs[index].without_captured();
+        if let Some(saved) = self.save_with_secrets(&source, &request, force) {
+            let tab = &mut self.tabs[index];
+            tab.saved = saved;
+            if close && !tab.is_changed() {
                 self.close(id);
             }
         }
@@ -988,12 +1054,10 @@ impl App {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        let store = tab
-            .source
-            .as_ref()
-            .and_then(|source| Some((self.workspace.store(&source.root)?, &source.path)));
-        if let Some(stored) = store.and_then(|(store, path)| store.request(path)) {
-            tab.replace(stored.value.clone());
+        let source = tab.source.as_ref();
+        let stored = source.and_then(|s| self.workspace.request(&s.root, &s.path));
+        if let Some(stored) = stored {
+            tab.replace(stored);
         } else {
             self.toasts.error("The file cannot be read");
         }
@@ -1026,7 +1090,7 @@ impl App {
                 continue;
             };
             if let Some(stored) = store.request(&source.path) {
-                tab.refresh(&stored.value);
+                tab.refresh(&entry.state.load_request(&source.path, &stored.value));
             } else if store.node(&source.path).is_none() {
                 gone.push(source.path.clone());
             }
@@ -1043,26 +1107,6 @@ impl App {
         }
         if self.session_checked.elapsed() >= SESSION_INTERVAL {
             self.save_session();
-        }
-    }
-
-    fn delete(&mut self, root: PathBuf, path: &Path) {
-        let trash = self.local.trash();
-        let store = self.workspace.store(&root);
-        let name = store
-            .and_then(|store| store.node(path))
-            .map_or_else(String::new, |node| node.name().to_owned());
-        if let Some(deleted) = self.change(&root, |store| store.delete(path, &trash)) {
-            self.detach(&root, path);
-            self.toasts
-                .undoable(format!("Deleted \"{name}\""), Undo { root, deleted });
-        }
-    }
-
-    fn undo_delete(&mut self, undo: &Undo) {
-        let restored = self.change(&undo.root, |store| store.restore(&undo.deleted));
-        if let Some(path) = restored {
-            self.workspace.reveal(&undo.root, &path);
         }
     }
 
@@ -1092,6 +1136,9 @@ impl App {
 
     /// Makes tabs follow a request or folder to its new path.
     fn moved(&mut self, root: &Path, old: &Path, new: &Path) {
+        if old != new {
+            self.move_secrets(root, old, new);
+        }
         for source in self.tabs.iter_mut().filter_map(|tab| tab.source.as_mut()) {
             if source.root == root
                 && let Ok(rest) = source.path.strip_prefix(old)
@@ -1122,11 +1169,9 @@ impl App {
             self.active = index;
             return;
         }
-        let store = self.workspace.store(&root);
-        let Some(stored) = store.and_then(|store| store.request(&path)) else {
+        let Some(request) = self.workspace.request(&root, &path) else {
             return;
         };
-        let request = stored.value.clone();
         let tab = Tab::open(self.next_tab, FileSource { root, path }, request);
         self.next_tab += 1;
         if self.tab().is_blank() {
@@ -1358,7 +1403,12 @@ impl App {
                     path: item,
                     name,
                     options,
-                } => self.export(&root, &item, &name, options, &path),
+                } => self.export(ui.ctx(), &root, &item, &name, options, &path),
+                Purpose::Certificate(kind) => {
+                    if let Some(settings) = &mut self.settings {
+                        settings.certificates.set_file(kind, &path);
+                    }
+                }
                 Purpose::CollectionsFolder => {
                     if let Some(window) = &mut self.folder_window {
                         window.folder = path.display().to_string();

@@ -18,9 +18,9 @@ use std::{
     fmt, fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
@@ -28,6 +28,7 @@ use crate::{
     bundle::{Item, or_untitled},
     files,
     model::{Collection, Environment, FORMAT_VERSION, Folder, Request},
+    trash::Trash,
 };
 
 /// Every folder with this file is a collection.
@@ -97,6 +98,16 @@ impl Node {
         }
     }
 
+    /// Whether a request here has a variable that is secret.
+    pub fn has_secrets(&self) -> bool {
+        match self {
+            Self::Folder { children, .. } => children.iter().any(Self::has_secrets),
+            Self::Request { request, .. } => request
+                .as_ref()
+                .is_ok_and(|request| request.value.variables.iter().any(|v| v.secret)),
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Folder { folder, .. } => &folder.name,
@@ -131,9 +142,37 @@ pub struct Store {
 /// Something that was moved to the trash and can be put back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deleted {
-    pub path: PathBuf,
-    trash: PathBuf,
+    pub packed: Packed,
+    /// Its name in the trash.
+    pub file: String,
+}
+
+/// A request, folder or environment with the content of its files.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Packed {
+    pub collection: Uuid,
+    pub name: String,
+    /// Below the folder of the collection.
+    path: PathBuf,
+    /// The place among the other items.
     index: usize,
+    entries: Vec<PackedEntry>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PackedEntry {
+    /// Below the item, and empty for the item itself.
+    path: PathBuf,
+    /// In Base64. `None` for a folder.
+    content: Option<String>,
+}
+
+impl fmt::Debug for Packed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Packed")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Store {
@@ -295,8 +334,9 @@ impl Store {
         Ok(folder.join(name))
     }
 
-    /// Creates many items at once, at the end of a folder.
-    pub fn add_items(&mut self, folder: &Path, items: &[Item]) -> Result<()> {
+    /// Creates many items at once, at the end of a folder. The values of secrets are
+    /// left out. Returns the paths of the requests in the given order.
+    pub fn add_items(&mut self, folder: &Path, items: &[Item]) -> Result<Vec<PathBuf>> {
         let dir = self.existing_folder(folder)?;
         let mut order: Vec<_> = self
             .children(folder)
@@ -305,9 +345,14 @@ impl Store {
             .collect();
         let mut files = Vec::new();
         order.extend(write_items(&dir, items, &mut files)?);
+        let base = self.requests_dir();
+        let requests = files.iter().filter(|file| file_name(file) != FOLDER_FILE);
+        let requests = requests.filter_map(|file| file.strip_prefix(&base).ok());
+        let requests = requests.map(Path::to_owned).collect();
         files::sync_later(files);
         self.reload()?;
-        self.write_order(folder, order)
+        self.write_order(folder, order)?;
+        Ok(requests)
     }
 
     pub fn create_folder(&mut self, parent: &Path, name: &str) -> Result<PathBuf> {
@@ -410,29 +455,55 @@ impl Store {
         Ok(folder.join(name))
     }
 
-    /// Moves a request or folder to `trash_dir`.
-    pub fn delete(&mut self, path: &Path, trash_dir: &Path) -> Result<Deleted> {
-        let file = self.full_path(path)?;
-        let deleted = Deleted {
-            path: path.to_owned(),
-            trash: move_to_trash(&file, trash_dir)?,
-            index: self.index_of(path),
-        };
-        self.reload()?;
-        Ok(deleted)
+    /// Moves a request or folder to the trash.
+    pub fn delete(&mut self, path: &Path, trash: &Trash) -> Result<Deleted> {
+        let name = self.node(path).map_or("", Node::name).to_owned();
+        self.full_path(path)?;
+        self.move_to_trash(&Path::new(REQUESTS).join(path), name, trash)
     }
 
-    pub fn restore(&mut self, deleted: &Deleted) -> Result<PathBuf> {
+    fn move_to_trash(&mut self, path: &Path, name: String, trash: &Trash) -> Result<Deleted> {
+        let place = path.strip_prefix(REQUESTS).unwrap_or(path);
+        let packed = Packed {
+            collection: self.id(),
+            name,
+            path: path.to_owned(),
+            index: self.index_of(place),
+            entries: pack(&self.root.join(path))?,
+        };
+        let target = self.root.join(path);
+        let kept = trash.add(&packed);
+        let file = kept.map_err(|error| Error::Other(format!("Could not delete it: {error}")))?;
+        let removed = if target.is_dir() {
+            fs::remove_dir_all(&target)
+        } else {
+            fs::remove_file(&target)
+        };
+        removed.map_err(io_error("remove", &target))?;
+        self.reload()?;
+        Ok(Deleted { packed, file })
+    }
+
+    /// Puts something back. Returns the path of a request or folder.
+    pub fn restore(&mut self, packed: &Packed) -> Result<Option<PathBuf>> {
+        let Ok(path) = packed.path.strip_prefix(REQUESTS) else {
+            let dir = self.root.join(ENVIRONMENTS);
+            fs::create_dir_all(&dir).map_err(io_error("create", &dir))?;
+            let name = free_file_name(&dir, &file_name(&packed.path));
+            unpack(&packed.entries, &dir.join(name))?;
+            self.reload()?;
+            return Ok(None);
+        };
         // The folder may be gone by now.
-        let parent = Some(parent_of(&deleted.path))
+        let parent = Some(parent_of(path))
             .filter(|parent| self.requests_dir().join(parent).is_dir())
             .unwrap_or(Path::new(""));
         let dir = self.existing_folder(parent)?;
-        let name = free_file_name(&dir, &file_name(&deleted.path));
-        move_path(&deleted.trash, &dir.join(&name))?;
+        let name = free_file_name(&dir, &file_name(path));
+        unpack(&packed.entries, &dir.join(&name))?;
         self.reload()?;
-        self.place(parent, &name, Some(deleted.index))?;
-        Ok(parent.join(name))
+        self.place(parent, &name, Some(packed.index))?;
+        Ok(Some(parent.join(name)))
     }
 
     pub fn create_environment(&mut self, environment: &Environment) -> Result<String> {
@@ -470,12 +541,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_environment(&mut self, file: &str, trash_dir: &Path) -> Result<()> {
-        if self.environment(file).is_none() {
+    pub fn delete_environment(&mut self, file: &str, trash: &Trash) -> Result<()> {
+        let Some(environment) = self.environment(file) else {
             return Err(missing(Path::new(file)));
-        }
-        move_to_trash(&self.root.join(ENVIRONMENTS).join(file), trash_dir)?;
-        self.reload()?;
+        };
+        let name = environment.name.clone();
+        self.move_to_trash(&Path::new(ENVIRONMENTS).join(file), name, trash)?;
         Ok(())
     }
 
@@ -704,29 +775,58 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn move_to_trash(path: &Path, trash_dir: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(trash_dir).map_err(io_error("create", trash_dir))?;
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs());
-    let name = free_file_name(trash_dir, &format!("{seconds}-{}", file_name(path)));
-    let target = trash_dir.join(name);
-    move_path(path, &target)?;
-    Ok(target)
+/// Reads an item with everything inside, also files that askpad does not know.
+fn pack(item: &Path) -> Result<Vec<PackedEntry>> {
+    let mut entries = Vec::new();
+    let mut open = vec![PathBuf::new()];
+    while let Some(path) = open.pop() {
+        // Joining an empty path would add a slash.
+        let full = if path.as_os_str().is_empty() {
+            item.to_owned()
+        } else {
+            item.join(&path)
+        };
+        let is_link = |data: fs::Metadata| data.file_type().is_symlink();
+        if fs::symlink_metadata(&full).is_ok_and(is_link) {
+            // What it points to can be anywhere, even around this folder.
+            let full = full.display();
+            return Err(Error::Other(format!(
+                "{full} is a link. Delete it outside of askpad first"
+            )));
+        }
+        let content = if full.is_dir() {
+            for entry in fs::read_dir(&full).map_err(io_error("read", &full))? {
+                let entry = entry.map_err(io_error("read", &full))?;
+                open.push(path.join(entry.file_name()));
+            }
+            None
+        } else {
+            let content = fs::read(&full).map_err(io_error("read", &full))?;
+            Some(BASE64_STANDARD.encode(content))
+        };
+        entries.push(PackedEntry { path, content });
+    }
+    Ok(entries)
 }
 
-/// Like a rename, but also works between two disks.
-fn move_path(from: &Path, to: &Path) -> Result<()> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
+fn unpack(entries: &[PackedEntry], target: &Path) -> Result<()> {
+    // A folder comes before what is in it.
+    for entry in entries {
+        let full = if entry.path.as_os_str().is_empty() {
+            target.to_owned()
+        } else {
+            target.join(&entry.path)
+        };
+        match &entry.content {
+            None => fs::create_dir(&full).map_err(io_error("create", &full))?,
+            Some(content) => {
+                let content = BASE64_STANDARD.decode(content);
+                let content = content.map_err(|_| Error::Other("The data is damaged".into()))?;
+                fs::write(&full, content).map_err(io_error("write", &full))?;
+            }
+        }
     }
-    if from.is_dir() {
-        copy_dir(from, to)?;
-        fs::remove_dir_all(from).map_err(io_error("remove", from))
-    } else {
-        fs::copy(from, to).map_err(io_error("copy", from))?;
-        fs::remove_file(from).map_err(io_error("remove", from))
-    }
+    Ok(())
 }
 
 /// Turns a name into a file name that works on every system.
@@ -760,7 +860,7 @@ fn write_items(dir: &Path, items: &[Item], files: &mut Vec<PathBuf>) -> Result<V
     for item in items {
         let name = match item {
             Item::Request(request) => {
-                let mut request = request.as_ref().clone();
+                let mut request = request.without_secrets();
                 or_untitled(&request.name.clone()).clone_into(&mut request.name);
                 let name = free_name(&taken, &format!("{}.json", slug(&request.name)));
                 let path = dir.join(&name);
@@ -848,6 +948,11 @@ mod tests {
         Fixture { dir, store }
     }
 
+    fn trash_in(dir: &tempfile::TempDir) -> Trash {
+        let folder = dir.path().join(format!("local-{}", Uuid::new_v4()));
+        Trash::new(&crate::local::LocalStore::for_tests(&folder))
+    }
+
     fn named(name: &str) -> Request {
         Request {
             name: name.into(),
@@ -884,10 +989,10 @@ mod tests {
         store.reload().unwrap();
         let path = store.create_request(TOP.as_ref(), &named("a")).unwrap();
         store.create_environment(&Environment::new("dev")).unwrap();
-        let trash = dir.path().join("trash");
+        let trash = trash_in(&dir);
         let deleted = store.delete(&path, &trash).unwrap();
         fs::remove_dir(store.root().join(REQUESTS)).unwrap();
-        assert_eq!(store.restore(&deleted).unwrap(), path);
+        assert_eq!(store.restore(&deleted.packed).unwrap(), Some(path));
     }
 
     #[test]
@@ -971,7 +1076,7 @@ mod tests {
     #[test]
     fn deletes_to_the_trash_and_restores() {
         let Fixture { dir, mut store } = fixture();
-        let trash = dir.path().join("trash");
+        let trash = trash_in(&dir);
         let folder = store.create_folder(TOP.as_ref(), "a").unwrap();
         store.create_request(&folder, &named("x")).unwrap();
         store.create_request(TOP.as_ref(), &named("b")).unwrap();
@@ -980,8 +1085,9 @@ mod tests {
         let deleted = store.delete(&folder, &trash).unwrap();
         assert_eq!(names(store.nodes()), ["b"]);
         // The folder of this request is gone, so it goes to the top level.
-        assert_eq!(store.restore(&request).unwrap(), Path::new("x.json"));
-        assert_eq!(store.restore(&deleted).unwrap(), folder);
+        let restored = store.restore(&request.packed).unwrap();
+        assert_eq!(restored, Some("x.json".into()));
+        assert_eq!(store.restore(&deleted.packed).unwrap(), Some(folder));
         assert_eq!(names(store.nodes()), ["a", "x", "b"]);
     }
 
@@ -1063,7 +1169,7 @@ mod tests {
             let path = Path::new(path);
             assert!(store.save_request(path, &named("x"), true).is_err());
             assert!(store.create_request(path, &named("x")).is_err());
-            assert!(store.delete(path, dir.path()).is_err());
+            assert!(store.delete(path, &trash_in(&dir)).is_err());
         }
         let path = store
             .create_request(TOP.as_ref(), &named("../../.bashrc"))
@@ -1084,13 +1190,11 @@ mod tests {
         let loaded = Store::load(store.root()).unwrap();
         assert_eq!(loaded.environment("dev.json").unwrap().name, "Development");
         assert_eq!(loaded, store);
-        store
-            .delete_environment(&file, &dir.path().join("t"))
-            .unwrap();
+        store.delete_environment(&file, &trash_in(&dir)).unwrap();
         assert_eq!(store.environments(), &[]);
         assert!(
             store
-                .delete_environment("../collection.json", dir.path())
+                .delete_environment("../collection.json", &trash_in(&dir))
                 .is_err()
         );
     }

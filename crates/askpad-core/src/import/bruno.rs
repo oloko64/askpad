@@ -687,9 +687,9 @@ settings: { timeout: 1500, followRedirects: false }
                 ),
             ],
         );
-        let Converted { bundle, notes } = import::read_path(dir.path()).unwrap();
+        let Converted { bundle, notes } = import::read_plain(dir.path()).unwrap();
         assert_eq!(
-            import::read_path(&dir.path().join(ROOT_FILE))
+            import::read_plain(&dir.path().join(ROOT_FILE))
                 .unwrap()
                 .bundle,
             bundle
@@ -788,7 +788,7 @@ settings: { timeout: 1500, followRedirects: false }
         let root = dir.path().join("c");
         std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
         std::os::unix::fs::symlink(dir.path().join("secret.yml"), root.join("s.yml")).unwrap();
-        assert_eq!(import::read_path(&root).unwrap().bundle.items, []);
+        assert_eq!(import::read_plain(&root).unwrap().bundle.items, []);
     }
 
     #[test]
@@ -804,10 +804,10 @@ settings: { timeout: 1500, followRedirects: false }
     #[test]
     fn other_folders_are_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let error = import::read_path(dir.path()).unwrap_err();
+        let error = import::read_plain(dir.path()).unwrap_err();
         assert!(error.contains("no collection"), "{error}");
         write(dir.path(), &[(OLD_ROOT_FILE, "{}")]);
-        let error = import::read_path(dir.path()).unwrap_err();
+        let error = import::read_plain(dir.path()).unwrap_err();
         assert!(error.contains("older format of Bruno"), "{error}");
     }
 }

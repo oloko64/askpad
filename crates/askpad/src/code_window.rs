@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use askpad_core::{
-    codegen::{Language, export},
+    codegen::{Language, export, with_certificate},
     document::{Document, Syntax},
     model::Request,
 };
@@ -25,7 +25,7 @@ impl CodeWindow {
             request,
             context,
             language,
-            with_values: true,
+            with_values: false,
             code: Err(String::new()),
         };
         window.update();
@@ -40,6 +40,14 @@ impl CodeWindow {
             &self.context.scopes,
             self.with_values,
         );
+        let needs_certificate = self.context.needs_certificate(&self.request);
+        let code = code.map(|code| {
+            if needs_certificate {
+                with_certificate(self.language, &code)
+            } else {
+                code
+            }
+        });
         self.code = code.map(|code| Viewer::new(Arc::new(Document::new(code, Syntax::Plain))));
     }
 }

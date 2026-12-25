@@ -1,6 +1,9 @@
 //! The cookies of a collection.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    fmt,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use cookie_store::{CookieExpiration, CookieStore};
 use reqwest::header::HeaderValue;
@@ -8,16 +11,31 @@ use serde_json::Value;
 use url::Url;
 
 /// Shared by all requests of a collection, also while they run.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Jar(Mutex<Inner>);
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Inner {
     store: CookieStore,
     changed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for Jar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Jar(…)")
+    }
+}
+
+impl fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cookie")
+            .field("domain", &self.domain)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Cookie {
     pub domain: String,
     pub path: String,

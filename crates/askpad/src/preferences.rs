@@ -1,7 +1,9 @@
-//! The menu for the look of the app.
+//! The menu for the look of the app and for its other settings.
 
 use eframe::egui::{Context, Grid, ThemePreference, Ui};
 use serde::{Deserialize, Serialize};
+
+use crate::fields;
 
 /// In percent.
 const SIZES: [u32; 7] = [80, 90, 100, 110, 125, 150, 200];
@@ -33,6 +35,8 @@ pub struct Preferences {
     theme: Look,
     /// In percent.
     size: u32,
+    /// Whether the built-in variables are in the list of names.
+    built_ins: bool,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +45,7 @@ struct Saved {
     /// Written until version 0.4. There, `null` was the default and meant the system.
     dark: Option<bool>,
     size: Option<u32>,
+    built_ins: Option<bool>,
 }
 
 impl From<Saved> for Preferences {
@@ -52,6 +57,7 @@ impl From<Saved> for Preferences {
         Self {
             theme: saved.theme.unwrap_or(old),
             size: saved.size.unwrap_or(100),
+            built_ins: saved.built_ins.unwrap_or(true),
         }
     }
 }
@@ -61,6 +67,7 @@ impl Default for Preferences {
         Self {
             theme: Look::default(),
             size: 100,
+            built_ins: true,
         }
     }
 }
@@ -75,6 +82,7 @@ impl Preferences {
                 ThemePreference::Light => Look::Light,
             },
             size: (ctx.zoom_factor() * 100.0).round() as u32,
+            built_ins: fields::suggests_built_ins(ctx),
         }
     }
 
@@ -86,6 +94,7 @@ impl Preferences {
         });
         // A damaged file must not make the app unusable.
         ctx.set_zoom_factor(self.size.clamp(50, 300) as f32 / 100.0);
+        fields::suggest_built_ins(ctx, self.built_ins);
     }
 }
 
@@ -94,6 +103,7 @@ impl Preferences {
 pub enum Item {
     Folder,
     Password,
+    Deleted,
 }
 
 pub fn menu(ui: &mut Ui) -> Option<Item> {
@@ -110,10 +120,13 @@ pub fn menu(ui: &mut Ui) -> Option<Item> {
             ui.radio_value(&mut new.size, size, format!("{size}%"));
         }
     });
+    ui.checkbox(&mut new.built_ins, "Suggest built-in variables")
+        .on_hover_text("Lists names such as $uuid after {{ was typed. They work either way.");
     let mut item = None;
     for (label, target) in [
         ("Collections folder…", Item::Folder),
-        ("Password for secrets…", Item::Password),
+        ("Protection of secrets…", Item::Password),
+        ("Deleted items…", Item::Deleted),
     ] {
         if ui.button(label).clicked() {
             item = Some(target);
@@ -161,7 +174,9 @@ mod tests {
         let chosen = Preferences {
             theme: Look::System,
             size: 125,
+            built_ins: false,
         };
+        assert!(serde_json::from_str::<Preferences>("{}").unwrap().built_ins);
         let saved = serde_json::to_string(&chosen).unwrap();
         assert_eq!(serde_json::from_str::<Preferences>(&saved).unwrap(), chosen);
     }

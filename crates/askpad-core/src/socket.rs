@@ -12,11 +12,11 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use jiff::Timestamp;
-use reqwest::{RequestBuilder, StatusCode};
+use reqwest::StatusCode;
 use reqwest_websocket::{CloseCode, Message, Upgrade, WebSocket};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::http::{Response, describe, header_list};
+use crate::http::{Response, Trip, describe, header_list};
 
 pub const MAX_ENTRIES: usize = 10_000;
 pub const MAX_BYTES: usize = 50 * 1024 * 1024;
@@ -162,7 +162,7 @@ pub struct Socket {
 impl Socket {
     /// Returns the task that runs the connection.
     pub(crate) fn new(
-        request: impl Future<Output = Result<RequestBuilder, String>> + Send + 'static,
+        trip: Trip,
         protocols: Vec<String>,
         timeout: Option<Duration>,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -177,7 +177,7 @@ impl Socket {
             shared: Arc::clone(&shared),
             commands,
         };
-        (socket, run(shared, request, protocols, timeout, receiver))
+        (socket, run(shared, trip, protocols, timeout, receiver))
     }
 
     /// The log, for reading it now. The connection waits while it is held.
@@ -201,13 +201,13 @@ impl Socket {
 
 async fn run(
     shared: Arc<Shared>,
-    request: impl Future<Output = Result<RequestBuilder, String>>,
+    trip: Trip,
     protocols: Vec<String>,
     timeout: Option<Duration>,
     mut commands: UnboundedReceiver<Command>,
 ) {
     let opening = async {
-        let opening = connect(request, protocols);
+        let opening = connect(trip, protocols);
         match timeout {
             Some(timeout) => tokio::time::timeout(timeout, opening)
                 .await
@@ -314,18 +314,16 @@ async fn stopped(commands: &mut UnboundedReceiver<Command>) {
     }
 }
 
-async fn connect(
-    request: impl Future<Output = Result<RequestBuilder, String>>,
-    protocols: Vec<String>,
-) -> Result<(WebSocket, Response), String> {
+async fn connect(mut trip: Trip, protocols: Vec<String>) -> Result<(WebSocket, Response), String> {
     let start = Instant::now();
-    let answer = request
-        .await?
-        .upgrade()
-        .protocols(protocols)
-        .send()
-        .await
-        .map_err(|error| explain(&error))?;
+    let answer = loop {
+        let request = trip.request().await?.upgrade();
+        let answer = request.protocols(protocols.clone()).send().await;
+        let answer = answer.map_err(|error| explain(&error))?;
+        if !trip.follow(answer.status(), answer.headers())? {
+            break answer;
+        }
+    };
     let status = answer.status();
     let handshake = Response {
         status: status.as_u16(),

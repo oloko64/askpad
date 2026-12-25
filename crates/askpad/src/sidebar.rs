@@ -33,6 +33,7 @@ pub enum Action {
     },
     Folder,
     Password,
+    Deleted,
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
@@ -123,6 +124,7 @@ pub fn ui(
             match menu.inner.flatten() {
                 Some(preferences::Item::Folder) => action = Some(Action::Folder),
                 Some(preferences::Item::Password) => action = Some(Action::Password),
+                Some(preferences::Item::Deleted) => action = Some(Action::Deleted),
                 None => {}
             }
             menu.response

@@ -12,7 +12,7 @@ pub const IGNORE_FILE: &str = ".gitignore";
 
 /// Files that can hold secrets. askpad never shares them anyway, but the rules also
 /// protect people who use Git without askpad.
-const RULES: [&str; 8] = [
+const RULES: [&str; 12] = [
     ".env",
     ".env.*",
     "*.secret.json",
@@ -21,6 +21,10 @@ const RULES: [&str; 8] = [
     "*.askpad.json",
     "*.postman_collection.json",
     ".askpad-*",
+    "*.pem",
+    "*.key",
+    "*.pfx",
+    "*.p12",
 ];
 
 /// Whether askpad shares a file. Everything that is not known here stays local, so a

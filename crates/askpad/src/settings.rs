@@ -7,6 +7,8 @@ use askpad_core::{
     model::{Auth, Environment, KeyValue, Variable},
     state::{COLLECTION_SCOPE, State, Values, environment_scope},
     storage::{Error, Store},
+    trash::Trash,
+    typed::{hide_in_collection, names_inside_collection, names_of},
     variables::{Scopes, Source},
 };
 use eframe::egui::{
@@ -14,9 +16,10 @@ use eframe::egui::{
 };
 
 use crate::{
-    fields::{self, Secrets, remove_button, table},
+    certificate_panel::CertificatePanel,
+    fields::{self, DOTS, Secrets, remove_button, reveal_button, table},
     request_panel::auth_editor,
-    workspace::Entry,
+    workspace::{Entry, Workspace},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +33,7 @@ enum Section {
     Variables,
     Headers,
     Auth,
+    Certificates,
 }
 
 struct EnvironmentDraft {
@@ -50,6 +54,7 @@ pub struct Settings {
     headers: Vec<KeyValue>,
     auth: Auth,
     environments: Vec<EnvironmentDraft>,
+    pub certificates: CertificatePanel,
     removed: Vec<String>,
     is_locked: bool,
 }
@@ -81,6 +86,7 @@ impl Settings {
             headers: collection.headers.clone(),
             auth: collection.auth.clone(),
             environments: environments.collect(),
+            certificates: CertificatePanel::new(&entry.certificates, is_locked),
             removed: Vec::new(),
             is_locked,
         })
@@ -142,13 +148,34 @@ impl Settings {
         scopes
     }
 
+    /// Moves secrets that were typed into a header or the auth into variables. Returns
+    /// their names.
+    pub fn hide_typed_secrets(&mut self, workspace: &Workspace) -> Vec<String> {
+        let entry = workspace.entry(&self.root);
+        let mut others = entry
+            .and_then(|entry| Some((entry, entry.store.as_ref().ok()?)))
+            .map(|(entry, store)| names_inside_collection(store, &entry.state))
+            .unwrap_or_default();
+        others.extend(self.captured.keys().cloned());
+        for environment in &self.environments {
+            others.extend(names_of(&environment.variables));
+            others.extend(environment.captured.keys().cloned());
+        }
+        hide_in_collection(
+            &mut self.variables,
+            &mut self.headers,
+            &mut self.auth,
+            &others,
+        )
+    }
+
+    /// Whether something goes to the trash.
+    pub fn deletes(&self) -> bool {
+        !self.removed.is_empty()
+    }
+
     /// Writes everything. The state is changed only if all files were written.
-    pub fn save(
-        &self,
-        store: &mut Store,
-        state: &mut State,
-        trash: &std::path::Path,
-    ) -> Result<(), Error> {
+    pub fn save(&self, store: &mut Store, state: &mut State, trash: &Trash) -> Result<(), Error> {
         let mut new_state = state.clone();
         let public = new_state.store(COLLECTION_SCOPE, &self.variables, &self.captured);
         store.update_collection(|collection| {
@@ -226,6 +253,11 @@ pub fn show(ctx: &Context, settings: &mut Option<Settings>) -> bool {
                 Page::Environment(index) => environment_page(ui, current, index),
             });
     });
+    if save && current.certificates.is_unfinished() {
+        current.page = Page::Collection;
+        current.section = Section::Certificates;
+        save = false;
+    }
     // A click next to the window must not throw the changes away.
     let escaped = response.should_close() && !response.backdrop_response.clicked();
     if cancel || (!save && escaped) {
@@ -263,6 +295,7 @@ fn collection_page(ui: &mut Ui, settings: &mut Settings) {
             (Section::Variables, "Variables"),
             (Section::Headers, "Headers"),
             (Section::Auth, "Auth"),
+            (Section::Certificates, "Certificates"),
         ] {
             ui.selectable_value(&mut settings.section, section, label);
         }
@@ -288,6 +321,14 @@ fn collection_page(ui: &mut Ui, settings: &mut Settings) {
             }
             auth_editor(ui, &mut settings.auth, false);
         }
+        Section::Certificates => {
+            // A new environment has no file yet, so it cannot be chosen before it is saved.
+            let environments = settings.environments.iter();
+            let environments = environments
+                .filter_map(|own| Some((own.file.clone()?, own.name.clone())))
+                .collect::<Vec<_>>();
+            settings.certificates.show(ui, &environments);
+        }
     });
 }
 
@@ -311,6 +352,18 @@ fn environment_page(ui: &mut Ui, settings: &mut Settings, index: usize) {
             .on_disabled_hover_text("Unlock your secrets first")
             .clicked();
     });
+    let file = environment.file.as_deref().unwrap_or_default();
+    match settings.certificates.count_for(file) {
+        0 => {}
+        1 => {
+            ui.weak("A certificate is only for this environment, and is deleted with it.");
+        }
+        n => {
+            ui.weak(format!(
+                "{n} certificates are only for this environment, and are deleted with it."
+            ));
+        }
+    }
     ui.add_space(4.0);
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         table(
@@ -324,7 +377,10 @@ fn environment_page(ui: &mut Ui, settings: &mut Settings, index: usize) {
     });
     if remove {
         let removed = settings.environments.remove(index);
-        settings.removed.extend(removed.file);
+        if let Some(file) = removed.file {
+            settings.certificates.remove_environment(&file);
+            settings.removed.push(file);
+        }
         settings.page = Page::Collection;
     }
 }
@@ -344,6 +400,8 @@ fn captured_table(ui: &mut Ui, captured: &mut Values) {
                 removed = Some(name.clone());
             }
             ui.monospace(name);
+            let shown = reveal_button(ui, name, value);
+            let value = if shown { value } else { DOTS };
             ui.add(Label::new(RichText::new(value).monospace().weak()).truncate());
         });
     }
