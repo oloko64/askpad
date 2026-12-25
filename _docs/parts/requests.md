@@ -4,6 +4,7 @@
 |---|---|
 | The fields of a request, environment or collection | [model.rs](../../crates/askpad-core/src/model.rs), then "Add a field to a request" below |
 | `{{variables}}` | [variables.rs](../../crates/askpad-core/src/variables.rs) (`Scopes`, `Resolver`) |
+| Built-in variables such as `{{$uuid}}` | [built_ins.rs](../../crates/askpad-core/src/built_ins.rs) (`BUILT_INS`, `value`) |
 | Filling a request with its collection and variables | [resolve.rs](../../crates/askpad-core/src/resolve.rs) |
 | Splitting a typed address and building the final one | [url.rs](../../crates/askpad-core/src/url.rs) |
 | Sending, downloads, canceling | [http.rs](../../crates/askpad-core/src/http.rs) (`Engine`), [prepare.rs](../../crates/askpad-core/src/prepare.rs) |
@@ -14,11 +15,18 @@
 
 **Sending.** `Tab::send` → `resolve` (settings of the collection, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
 
-**Variables.** The request wins over the environment, and the environment over the collection. `Resolver` replaces names and collects problems. New variables start as secret, unless the secrets are locked (`Secrets::Editable` in [fields.rs](../../crates/askpad/src/fields.rs)). Rows with the same name keep separate secrets (`secret_keys` in [state.rs](../../crates/askpad-core/src/state.rs)).
+**Variables.** The request wins over the environment, the environment over the collection, and the collection over the built-in variables. `Resolver` replaces names and collects problems. New variables start as secret, unless the secrets are locked (`Secrets::Editable` in [fields.rs](../../crates/askpad/src/fields.rs)). Rows with the same name keep separate secrets (`secret_keys` in [state.rs](../../crates/askpad-core/src/state.rs)).
 
 **Captured values.** They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file.
 
 **History.** It keeps requests without the values of their secrets.
+
+## Add a built-in variable
+
+1. Add its name and description to `BUILT_INS` and its value to `value` in `built_ins.rs`. Use the name of Postman if it has one, so that import and export need nothing else.
+2. If Postman does not have it, add it to `ONLY_ASKPAD` in `export.rs`.
+3. Data about people and addresses must be reserved for examples, such as `example.com`.
+4. Add its pattern to the test, and its name to the table in the README.
 
 ## Add a field to a request
 

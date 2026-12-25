@@ -459,6 +459,27 @@ fn names_are_completed() {
     assert_eq!(request(&mut harness).url, "https://{{host}}/{{host}}{{be");
 }
 
+#[test]
+fn built_in_variables_can_be_hidden_from_the_list() {
+    let mut harness = harness();
+    let type_name = |harness: &mut TestHarness| {
+        fill(harness, "URL", "");
+        harness.event(Event::Text("{{$uu".into()));
+        harness.run();
+        harness.query_by_label_contains("$uuid").is_some()
+    };
+    assert!(type_name(&mut harness));
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Suggest built-in variables");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(!type_name(&mut harness));
+
+    // The choice is remembered.
+    let mut harness = restart(harness);
+    assert!(!type_name(&mut harness));
+}
+
 /// Changes a request like another program would.
 fn change_on_disk(harness: &TestHarness, path: &str, url: &str) {
     let mut store = collection(harness, "api");

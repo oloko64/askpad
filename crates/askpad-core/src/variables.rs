@@ -2,11 +2,10 @@
 
 use std::{collections::BTreeMap, fmt, ops::Range};
 
-use uuid::Uuid;
-
-use crate::model::Variable;
-
-pub const BUILT_INS: [&str; 3] = ["$uuid", "$timestamp", "$isoTimestamp"];
+use crate::{
+    built_ins::{self, BUILT_INS},
+    model::Variable,
+};
 
 /// Stops values that refer to each other so often that the result never ends.
 const MAX_REPLACEMENTS: usize = 10_000;
@@ -132,15 +131,14 @@ impl Scopes {
     }
 
     pub fn info(&self, name: &str) -> Option<Info> {
-        if BUILT_INS.contains(&name) {
+        let Some((source, value)) = self.find(name) else {
             return Some(Info {
                 source: Source::BuiltIn,
-                value: built_in(name, true)?,
+                value: built_ins::value(name, true)?,
                 secret: false,
                 problems: Vec::new(),
             });
-        }
-        let (source, value) = self.find(name)?;
+        };
         let mut resolver = Resolver::preview(self);
         let text = resolver.resolve(&format!("{{{{{name}}}}}"));
         Some(Info {
@@ -160,7 +158,11 @@ impl Scopes {
             .collect();
         names.sort_by_key(|name| name.to_lowercase());
         names.dedup();
-        names.extend(BUILT_INS.map(str::to_owned));
+        let built_ins = BUILT_INS.map(|(name, _)| name.to_owned());
+        let built_ins = built_ins
+            .into_iter()
+            .filter(|name| self.find(name).is_none());
+        names.extend(built_ins.collect::<Vec<_>>());
         names
     }
 }
@@ -308,7 +310,9 @@ impl<'a> Resolver<'a> {
         if self.replacements > MAX_REPLACEMENTS || out.len() > MAX_LENGTH {
             return Some(Problem::TooLong);
         }
-        if let Some(value) = built_in(name, self.mode == Mode::Preview) {
+        // An own variable wins, but its value can still use the built-in one.
+        let is_own = self.scopes.find(name).is_some() && !open.iter().any(|other| other == name);
+        if !is_own && let Some(value) = built_ins::value(name, self.mode == Mode::Preview) {
             out.push_str(&value);
             return None;
         }
@@ -334,17 +338,6 @@ impl<'a> Resolver<'a> {
         open.pop();
         None
     }
-}
-
-fn built_in(name: &str, is_preview: bool) -> Option<String> {
-    let now = jiff::Timestamp::now();
-    Some(match name {
-        "$uuid" if is_preview => Uuid::nil().to_string(),
-        "$uuid" => Uuid::new_v4().to_string(),
-        "$timestamp" => now.as_second().to_string(),
-        "$isoTimestamp" => format!("{now:.3}"),
-        _ => return None,
-    })
 }
 
 /// The variables in a text: their place, including the braces, and their name.
@@ -474,12 +467,27 @@ mod tests {
         let scopes = Scopes::default();
         let text = Resolver::new(&scopes).resolve("{{$uuid}} {{$uuid}}");
         let (a, b) = text.split_once(' ').unwrap();
-        assert!(Uuid::parse_str(a).is_ok() && a != b);
+        assert!(a.len() == 36 && a != b, "{text}");
         let preview = |text| Resolver::preview(&scopes).resolve(text);
         assert_eq!(preview("{{$uuid}}"), preview("{{$uuid}}"));
-        assert!(preview("{{$timestamp}}").parse::<u64>().unwrap() > 1_700_000_000);
-        let iso = preview("{{$isoTimestamp}}");
-        assert!(iso.len() == 24 && iso.ends_with('Z'), "{iso}");
+    }
+
+    #[test]
+    fn own_variables_win_over_built_ins() {
+        let own = [
+            ("$randomCity", "Atlantis"),
+            ("$randomInt", "0{{$randomInt}}"),
+        ];
+        let mut scopes = Scopes::default();
+        scopes.add(Source::Request, &variables(&own));
+        let mut resolver = Resolver::new(&scopes);
+        assert_eq!(resolver.resolve("{{$randomCity}}"), "Atlantis");
+        let number = resolver.resolve("{{$randomInt}}");
+        assert!(number.starts_with('0') && number.parse::<u32>().is_ok());
+        assert_eq!(resolver.problems, []);
+        assert_eq!(scopes.info("$randomCity").unwrap().source, Source::Request);
+        let names = scopes.names();
+        assert_eq!(names.iter().filter(|n| *n == "$randomCity").count(), 1);
     }
 
     #[test]

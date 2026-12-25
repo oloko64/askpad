@@ -479,19 +479,22 @@ mod tests {
     fn reports_what_is_missing() {
         let (requests, notes) = requests(&json!([
             { "name": "a", "event": [{ "listen": "test", "script": { "exec": ["pm.test()"] } }],
-              "request": { "url": "a.io/{{$guid}}/{{$randomCity}}", "auth": { "type": "awsv4", "awsv4": [] } } },
+              "request": { "url": "a.io/{{$guid}}/{{$randomCity}}/{{$randomBird}}", "auth": { "type": "awsv4", "awsv4": [] } } },
             { "name": "b", "event": [{ "listen": "test", "script": { "exec": [""] } }],
               "response": [{}], "request": { "url": "a.io", "description": "text",
                 "auth": { "type": "oauth2", "oauth2": [{ "key": "accessToken", "value": "t" }] } } },
         ]));
-        assert_eq!(requests[0].url, "a.io/{{$uuid}}/{{$randomCity}}");
+        assert_eq!(
+            requests[0].url,
+            "a.io/{{$uuid}}/{{$randomCity}}/{{$randomBird}}"
+        );
         assert_eq!(requests[1].auth, Auth::Bearer { token: "t".into() });
         assert_eq!(
             notes,
             [
                 "Scripts and tests: a",
                 "Auth of the type awsv4: a",
-                "The generated value {{$randomCity}}: a",
+                "The generated value {{$randomBird}}: a",
                 "Descriptions: b",
                 "Example responses: b",
                 "OAuth 2 settings (the current token was kept): b",

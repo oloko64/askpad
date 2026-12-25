@@ -3,9 +3,10 @@
 use std::{ops::Range, sync::Arc};
 
 use askpad_core::{
+    built_ins,
     json::{self, Token},
     model::{KeyValue, Variable},
-    variables::{Scopes, references},
+    variables::{Scopes, Source, references},
 };
 use eframe::egui::{
     self, Area, Button, Color32, Context, EventFilter, Frame, Id, Key, Modifiers, Order, Response,
@@ -28,6 +29,16 @@ pub fn set_scopes(ctx: &Context, scopes: Arc<Scopes>) {
 fn scopes(ctx: &Context) -> Arc<Scopes> {
     ctx.data(|data| data.get_temp(Id::unique("scopes")))
         .unwrap_or_default()
+}
+
+/// Sets whether the built-in variables are in the list of names.
+pub fn suggest_built_ins(ctx: &Context, is_on: bool) {
+    ctx.data_mut(|data| data.insert_temp(Id::unique("built-ins"), is_on));
+}
+
+pub fn suggests_built_ins(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp(Id::unique("built-ins")))
+        .unwrap_or(true)
 }
 
 pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
@@ -169,7 +180,9 @@ fn edit_kind(
 
     if response.has_focus() {
         let cursor = output.cursor_range.and_then(|range| range.single());
-        let new = cursor.and_then(|cursor| suggest(text, byte_index(text, cursor), &scopes));
+        let built_ins = suggests_built_ins(ui.ctx());
+        let new =
+            cursor.and_then(|cursor| suggest(text, byte_index(text, cursor), &scopes, built_ins));
         list = match (new, list) {
             (Some(new), Some(old)) if new.start == old.start => Some(Suggestions {
                 selected: if new.names == old.names {
@@ -236,7 +249,7 @@ fn byte_index(text: &str, cursor: CCursor) -> usize {
 }
 
 /// Finds the names that fit to an unfinished `{{name` before the cursor.
-fn suggest(text: &str, cursor: usize, scopes: &Scopes) -> Option<Suggestions> {
+fn suggest(text: &str, cursor: usize, scopes: &Scopes, built_ins: bool) -> Option<Suggestions> {
     let line = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
     let start = line + text[line..cursor].rfind("{{")? + 2;
     let typed = &text[start..cursor];
@@ -249,6 +262,7 @@ fn suggest(text: &str, cursor: usize, scopes: &Scopes) -> Option<Suggestions> {
         .names()
         .into_iter()
         .filter(|name| name.to_lowercase().contains(&typed))
+        .filter(|name| built_ins || scopes.source(name).is_some())
         .collect();
     names.sort_by_key(|name| !name.to_lowercase().starts_with(&typed));
     if is_closed && names.iter().any(|name| name.to_lowercase() == typed) {
@@ -357,10 +371,10 @@ fn describe(ui: &mut Ui, name: &str, scopes: &Scopes) {
         let short: String = info.value.chars().take(300).collect();
         ui.monospace(short);
     }
-    ui.weak(match name {
-        "$uuid" => "New for every use".into(),
-        _ => format!("From {}", info.source),
-    });
+    match built_ins::description(name).filter(|_| info.source == Source::BuiltIn) {
+        Some(description) => ui.weak(format!("{description}. New for every use")),
+        None => ui.weak(format!("From {}", info.source)),
+    };
     for problem in &info.problems {
         ui.colored_label(theme::error(dark), problem.to_string());
     }
@@ -568,8 +582,6 @@ fn table_row(
 
 #[cfg(test)]
 mod tests {
-    use askpad_core::variables::Source;
-
     use super::*;
 
     #[test]
@@ -577,13 +589,18 @@ mod tests {
         let mut scopes = Scopes::default();
         let variables = ["host", "bearer", "ghost"].map(|name| Variable::new(name, "x"));
         scopes.add(Source::Collection, &variables);
-        let names = |text: &str| {
+        let list = |text: &str, built_ins| {
             let cursor = text.find('|').unwrap();
-            suggest(&text.replace('|', ""), cursor, &scopes).map(|list| list.names)
+            let list = suggest(&text.replace('|', ""), cursor, &scopes, built_ins);
+            list.map(|list| list.names)
         };
-        assert_eq!(names("a {{ho|").unwrap(), ["host", "ghost"]);
-        assert_eq!(names("{{|").unwrap().len(), 6);
-        assert_eq!(names("{{HO|}}").unwrap(), ["host", "ghost"]);
+        let names = |text: &str| list(text, true);
+        assert_eq!(list("{{ho|", false).unwrap(), ["host", "ghost"]);
+        assert_eq!(list("{{$|", false), None);
+        let found = ["host", "ghost", "$randomPhoneNumber"];
+        assert_eq!(names("a {{ho|").unwrap(), found);
+        assert_eq!(names("{{|").unwrap().len(), MAX_SUGGESTIONS);
+        assert_eq!(names("{{HO|}}").unwrap(), found);
         assert_eq!(names("{{host|}}"), None);
         assert_eq!(names("{{host}}|"), None);
         assert_eq!(names("{{zzz|"), None);

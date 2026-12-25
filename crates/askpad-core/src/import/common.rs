@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::{
+    built_ins::is_built_in,
     bundle::Item,
     model::{Auth, Body, KeyValue, PartValue, Request, Variable},
 };
@@ -271,8 +272,7 @@ pub fn map_variables(text: &str, mut map: impl FnMut(&str) -> Option<String>) ->
 pub fn convert_generated(text: &str, place: &str, notes: &mut Notes) -> String {
     map_variables(text, |name| match name {
         "$guid" | "$randomUUID" => Some("{{$uuid}}".into()),
-        "$timestamp" | "$isoTimestamp" => None,
-        name if name.starts_with('$') => {
+        name if name.starts_with('$') && !is_built_in(name) => {
             notes.add(format!("The generated value {{{{{name}}}}}"), place);
             None
         }

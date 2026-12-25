@@ -1,5 +1,6 @@
 //! Requests, collections, variables and HTTP for askpad. Contains no UI code.
 
+pub mod built_ins;
 pub mod bundle;
 pub mod capture;
 pub mod codegen;

@@ -19,6 +19,9 @@ use crate::{
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
+/// Built-in variables that Postman does not have.
+const ONLY_ASKPAD: [&str; 3] = ["$timestampMs", "$date", "$randomString"];
+
 /// Returns the collection and the names of what was left out. The name is used
 /// for a bundle that is only a part of a collection.
 pub fn postman_collection(converted: Converted, name: &str) -> (String, Vec<String>) {
@@ -176,7 +179,18 @@ fn items(items: &[Item], settings: &Settings, notes: &mut Notes) -> Value {
 fn request(original: &Request, settings: &Settings, notes: &mut Notes) -> Value {
     let mut request = original.clone();
     fill_own_variables(&mut request);
-    map_request(&mut request, &mut |text| guid(text));
+    map_request(&mut request, &mut |text| {
+        map_variables(text, |name| {
+            if ONLY_ASKPAD.contains(&name) {
+                notes.add(
+                    format!("The generated value {{{{{name}}}}}"),
+                    &original.name,
+                );
+            }
+            None
+        });
+        guid(text)
+    });
     if !request.captures.is_empty() {
         notes.add("Rules that take values from responses", &request.name);
     }
@@ -510,7 +524,7 @@ mod tests {
         let mut item = request("a", Body::None);
         if let Item::Request(request) = &mut item {
             request.variables = vec![Variable::new("id", "{{x}}7"), Variable::new("x", "{{x}}")];
-            request.headers = vec![KeyValue::new("x-team", "own")];
+            request.headers = vec![KeyValue::new("x-team", "own {{$date}}{{$randomInt}}")];
             request.auth = Auth::None;
             request.options.timeout_seconds = 5;
             request.options.use_cookies = false;
@@ -527,7 +541,14 @@ mod tests {
         };
         let items = vec![item, request("socket", socket), request("b", Body::None)];
         let (text, notes) = postman_collection(converted(items, settings), "Part");
-        assert_eq!(notes, ["Timeouts: a", "WebSocket requests: socket"]);
+        assert_eq!(
+            notes,
+            [
+                "The generated value {{$date}}: a",
+                "Timeouts: a",
+                "WebSocket requests: socket"
+            ]
+        );
         let json: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["info"]["name"], "Part");
         let first = &json["item"][0]["request"];

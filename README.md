@@ -75,7 +75,19 @@ Write `{{name}}` anywhere in a request. If a name is defined more than once, the
 2. the selected environment
 3. the collection
 
-The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. Click the lock to share the value of one, or to make it secret again. `{{$uuid}}`, `{{$timestamp}}` and `{{$isoTimestamp}}` give a new value each time.
+The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. Click the lock to share the value of one, or to make it secret again.
+
+These variables always exist and give a new value each time. Type `{{` and a part of the name, such as `email`, to find one:
+
+| Kind | Names |
+|---|---|
+| Time | `$timestamp`, `$timestampMs`, `$isoTimestamp`, `$date` (all in UTC) |
+| Values | `$uuid`, `$randomInt` (0 to 1000), `$randomBoolean`, `$randomString`, `$randomPassword` |
+| People | `$randomFirstName`, `$randomLastName`, `$randomFullName`, `$randomUserName`, `$randomEmail`, `$randomPhoneNumber` |
+| Places | `$randomCity`, `$randomCountry`, `$randomUrl`, `$randomIP` |
+| Words | `$randomWord`, `$randomLoremSentence`, `$randomColor` |
+
+Email addresses, phone numbers, URLs and IP addresses are reserved for examples, so they never reach anybody. Your own variable with the same name wins. To keep them out of the list, turn off "Suggest built-in variables" under "⚙". They still work then.
 
 ## Secrets and the password
 

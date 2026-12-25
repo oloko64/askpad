@@ -34,7 +34,7 @@ In the user data folder (`LocalStore::for_user`), never shared:
 
 | File | What | With a password |
 |---|---|---|
-| `preferences.json` | Theme, size, list of collections, collections folder (`Basics`) | Stays readable, it is needed before the password |
+| `preferences.json` | Theme, size, whether built-in variables are suggested, list of collections, collections folder (`Basics`) | Stays readable, it is needed before the password |
 | `vault.json` | Salt, settings and the encrypted key | Exists only then |
 | `session.json` | Open tabs and drafts (`Session`) | Encrypted |
 | `collections/<id>.json` | Secrets, captured values, selected environment | Encrypted |
