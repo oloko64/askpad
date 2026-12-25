@@ -64,6 +64,11 @@ impl LocalStore {
         value
     }
 
+    /// Deletes a file. Nothing happens if there is none.
+    pub fn remove(&self, name: &str) {
+        let _ = fs::remove_file(self.path(name));
+    }
+
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> io::Result<()> {
         let path = self.path(name);
         let dir = path.parent().unwrap_or(&self.root);

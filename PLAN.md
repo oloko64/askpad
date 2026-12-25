@@ -104,7 +104,7 @@ This is too large for one change. Each milestone ends with an app that works and
 | Window | `eframe` 0.38 with `glow`, `egui_extras`, `egui_ltreeview` 0.11 |
 | HTTP | `reqwest` 0.13 (rustls, http2, multipart, stream, socks, system-proxy), `tokio` |
 | WebSocket | `reqwest-websocket` 0.6 |
-| Cookies | `reqwest_cookie_store` 0.10 |
+| Cookies | `cookie_store` 0.22 |
 | Data | `serde`, `serde_json`, `indexmap`, `uuid`, `tempfile`, `directories` |
 | JSONPath | `serde_json_path` |
 | YAML import | `serde_norway` |

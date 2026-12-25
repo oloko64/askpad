@@ -9,6 +9,7 @@ use std::{
 use askpad_core::{
     capture,
     codegen::Language,
+    history::History,
     http::{self, Engine},
     import::curl,
     local::{LocalStore, default_collections_dir},
@@ -21,6 +22,7 @@ use eframe::egui::{
     self, Align, CentralPanel, ComboBox, Context, Event, Frame, Key, Layout, Margin, Modifiers,
     Panel, Ui,
 };
+use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -28,6 +30,7 @@ use crate::{
     cookie_window::{self, CookieWindow},
     dialogs::Dialogs,
     fields,
+    history_window::{self, HistoryWindow},
     modals::{self, Modal, Outcome},
     request_panel, response_panel,
     response_panel::Shown,
@@ -56,6 +59,7 @@ struct Session {
     active: usize,
     /// Used the last time for showing code.
     language: Language,
+    keep_history: bool,
 }
 
 impl Default for Session {
@@ -66,6 +70,7 @@ impl Default for Session {
             tabs: Vec::new(),
             active: 0,
             language: Language::default(),
+            keep_history: true,
         }
     }
 }
@@ -89,6 +94,7 @@ pub struct App {
     settings: Option<Settings>,
     code: Option<CodeWindow>,
     cookies: Option<CookieWindow>,
+    history: Option<HistoryWindow>,
     workspace: Workspace,
     /// Never empty.
     tabs: Vec<Tab>,
@@ -126,6 +132,7 @@ impl App {
             settings: None,
             code: None,
             cookies: None,
+            history: None,
             workspace,
             active: session.active.min(tabs.len() - 1),
             session,
@@ -142,11 +149,7 @@ impl App {
             self.reload_collections();
         }
         self.keep_session(ui);
-        if self.modal.is_none()
-            && self.settings.is_none()
-            && self.code.is_none()
-            && self.cookies.is_none()
-        {
+        if !self.has_window() {
             self.shortcuts(ui);
         }
         let context = self.context(self.active);
@@ -203,12 +206,27 @@ impl App {
             }
             self.save_cookies();
         }
+        if let Some(window) = &mut self.history {
+            let action = history_window::show(ui.ctx(), window);
+            self.session.keep_history = window.is_kept;
+            if let Some(action) = action {
+                self.history_action(&action);
+            }
+        }
         if let Some(outcome) = modals::show(ui.ctx(), &mut self.modal, &self.workspace) {
             self.answered(ui, outcome);
         }
         if let Some(undo) = self.toasts.show(ui.ctx()) {
             self.undo_delete(&undo);
         }
+    }
+
+    fn has_window(&self) -> bool {
+        self.modal.is_some()
+            || self.settings.is_some()
+            || self.code.is_some()
+            || self.cookies.is_some()
+            || self.history.is_some()
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
@@ -423,6 +441,75 @@ impl App {
         }
     }
 
+    fn show_history(&mut self, root: Option<PathBuf>) {
+        let store = root.as_ref().and_then(|root| self.workspace.store(root));
+        let collection = store.map(Store::id);
+        self.history = Some(HistoryWindow {
+            entries: History::new(&self.local, collection).list(),
+            root,
+            collection,
+            filter: String::new(),
+            is_kept: self.session.keep_history,
+        });
+    }
+
+    fn history_action(&mut self, action: &history_window::Action) {
+        let Some(mut window) = self.history.take() else {
+            return;
+        };
+        let history = History::new(&self.local, window.collection);
+        match action {
+            history_window::Action::Close => {}
+            history_window::Action::Clear => {
+                if let Err(error) = history.clear() {
+                    self.toasts
+                        .error(format!("Could not clear the history: {error}"));
+                }
+                window.entries = history.list();
+                self.history = Some(window);
+            }
+            history_window::Action::Open(id) => {
+                let Some((request, result)) = history.load(*id) else {
+                    self.toasts.error("This request was too large to be kept");
+                    self.history = Some(window);
+                    return;
+                };
+                let entry = window.entries.iter().find(|entry| entry.id == *id);
+                let time = entry.map(|entry| history_window::when(entry.time, &Zoned::now()));
+                if !self.tab().is_blank() {
+                    self.new_tab();
+                }
+                self.tabs[self.active] = Tab {
+                    collection: window.root,
+                    response: match result {
+                        Ok(response) => {
+                            let mut shown = Shown::new(response);
+                            shown.from_history = time;
+                            ResponseState::Done(Box::new(shown))
+                        }
+                        Err(error) => ResponseState::Failed(error),
+                    },
+                    ..Tab::new(self.tab().id, request)
+                };
+            }
+        }
+    }
+
+    /// Remembers what a tab sent.
+    fn record(&mut self, index: usize, result: Result<&http::Response, &str>) {
+        let tab = &self.tabs[index];
+        let Some(request) = tab.sent.as_ref().filter(|_| self.session.keep_history) else {
+            return;
+        };
+        let store = tab.root().and_then(|root| self.workspace.store(root));
+        let history = History::new(&self.local, store.map(Store::id));
+        let time = Timestamp::now().as_millisecond();
+        if let Err(error) = history.add(request, time, result) {
+            self.toasts
+                .error(format!("Could not save the history: {error}"));
+        }
+    }
+
     fn save_cookies(&mut self) {
         for entry in &self.workspace.entries {
             if let Err(error) = entry.save_cookies(&self.local) {
@@ -482,6 +569,7 @@ impl App {
             Action::Settings(root) => {
                 self.settings = self.workspace.entry(&root).and_then(Settings::new);
             }
+            Action::History(root) => self.show_history(Some(root)),
             Action::Cookies(root) => {
                 self.cookies = self.workspace.entry(&root).map(|entry| CookieWindow {
                     jar: Arc::clone(&entry.cookies),
@@ -895,6 +983,7 @@ impl App {
             collections: entries.map(|entry| entry.root.clone()).collect(),
             collections_dir: self.session.collections_dir.clone(),
             language: self.session.language,
+            keep_history: self.session.keep_history,
             active: self.tabs[..self.active].iter().filter(is_used).count(),
             tabs: self
                 .tabs
@@ -981,6 +1070,7 @@ impl App {
                 http::Event::Finished { id, result } => {
                     let is_waiting = |tab: &Tab| matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id);
                     if let Some(index) = self.tabs.iter().position(is_waiting) {
+                        self.record(index, result.as_deref().map_err(String::as_str));
                         self.tabs[index].response = match result {
                             Ok(response) => {
                                 let captured = self.capture(index, &response);

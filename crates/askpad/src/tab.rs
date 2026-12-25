@@ -117,6 +117,8 @@ pub struct Tab {
     pub download: Option<SendId>,
     /// The environment that was selected when the request was sent.
     pub sent_with: Option<String>,
+    /// The request that the response belongs to.
+    pub sent: Option<Request>,
     /// Why the JSON body is not valid. Updated when the body changes.
     pub json_problem: Option<String>,
 }
@@ -133,6 +135,7 @@ impl Tab {
             response: ResponseState::Empty,
             download: None,
             sent_with: None,
+            sent: None,
             json_problem: None,
         };
         tab.check_json();
@@ -187,6 +190,7 @@ impl Tab {
     pub fn send(&mut self, engine: &mut Engine, context: &Context, force: bool) {
         self.move_query_to_params();
         self.cancel(engine);
+        self.sent = Some(self.request.clone());
         self.response = match self.prepare(context, force) {
             Ok(request) => ResponseState::Loading {
                 id: engine.send(request, context.cookies.as_ref()),

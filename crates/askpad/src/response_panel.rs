@@ -29,6 +29,8 @@ pub struct Shown {
     viewers: Option<(Viewer, Viewer)>,
     /// What happened to the variables that are taken from the response.
     pub captured: Vec<(String, Result<Source, String>)>,
+    /// When it arrived, for a response from the history.
+    pub from_history: Option<String>,
 }
 
 impl Shown {
@@ -45,6 +47,7 @@ impl Shown {
             raw: false,
             viewers,
             captured: Vec::new(),
+            from_history: None,
         }
     }
 }
@@ -132,6 +135,9 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
                 format!("{} decompressed", size(response.body.bytes.len() as u64))
             },
         );
+        if let Some(time) = &shown.from_history {
+            ui.weak(format!("From {time}"));
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Save").on_hover_text("Save the body").clicked() {
                 action = Some(Action::Save);

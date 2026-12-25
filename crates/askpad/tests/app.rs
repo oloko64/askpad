@@ -598,3 +598,31 @@ fn cookies_are_listed_and_deleted() {
     click(&mut harness, "Delete all");
     harness.get_by_label("No cookies yet");
 }
+
+#[test]
+fn sent_requests_are_in_the_history() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("first"));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Users");
+    request(&mut harness).variables = vec![Variable::new("host", server.uri())];
+    request(&mut harness).url = "{{host}}/users".into();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    request(&mut harness).url = "http://127.0.0.1:1/".into();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Could not connect");
+
+    choose(&mut harness, "Api", "History…");
+    harness.get_by_label("GET http://127.0.0.1:1/");
+    fill(&mut harness, "Filter history", "users 200");
+    assert!(harness.query_by_label("GET http://127.0.0.1:1/").is_none());
+    click(&mut harness, "GET {{host}}/users");
+    assert_eq!(request(&mut harness).url, "{{host}}/users");
+    harness.get_by_label_contains("From ");
+    harness.get_by_label("200 OK");
+
+    choose(&mut harness, "Api", "History…");
+    click(&mut harness, "Clear history");
+    harness.get_by_label("Requests that you send appear here");
+}

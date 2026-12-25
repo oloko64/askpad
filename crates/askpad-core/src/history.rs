@@ -167,6 +167,7 @@ impl SavedResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Body;
 
     fn response(body: &str) -> Response {
         SavedResponse {
@@ -192,11 +193,15 @@ mod tests {
             url: "{{base}}/x".into(),
             ..Request::default()
         };
-        history.add(&request, 1, Ok(&response("{\"a\":1}"))).unwrap();
+        history
+            .add(&request, 1, Ok(&response("{\"a\":1}")))
+            .unwrap();
         history.add(&request, 2, Err("no network")).unwrap();
         let large = "x".repeat(MAX_BODY_BYTES + 1);
         history.add(&request, 3, Ok(&response(&large))).unwrap();
-        request.description = "x".repeat(MAX_REQUEST_BYTES);
+        request.body = Body::Json {
+            text: "x".repeat(MAX_REQUEST_BYTES),
+        };
         history.add(&request, 4, Err("")).unwrap();
 
         let list = history.list();
@@ -208,7 +213,10 @@ mod tests {
         let body = result.unwrap().body;
         assert_eq!(body.bytes.as_slice(), b"{\"a\":1}");
         assert!(body.problem.is_none());
-        assert_eq!(history.load(list[2].id).unwrap().1.unwrap_err(), "no network");
+        assert_eq!(
+            history.load(list[2].id).unwrap().1.unwrap_err(),
+            "no network"
+        );
         let body = history.load(list[1].id).unwrap().1.unwrap().body;
         assert!(body.text.is_none() && body.problem.is_some());
         assert!(history.load(list[0].id).is_none());
@@ -225,7 +233,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = LocalStore::new(dir.path()).unwrap();
         let history = History::new(&local, None);
-        for time in 0..MAX_ENTRIES as i64 + 5 {
+        for time in (0..).take(MAX_ENTRIES + 5) {
             history.add(&Request::default(), time, Err("")).unwrap();
         }
         let list = history.list();

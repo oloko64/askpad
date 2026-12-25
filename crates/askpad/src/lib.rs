@@ -3,6 +3,7 @@ mod code_window;
 mod cookie_window;
 mod dialogs;
 mod fields;
+mod history_window;
 mod modals;
 mod request_panel;
 mod response_panel;
