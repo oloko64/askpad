@@ -97,6 +97,16 @@ impl Node {
         }
     }
 
+    /// Whether a request here has a variable that is secret.
+    pub fn has_secrets(&self) -> bool {
+        match self {
+            Self::Folder { children, .. } => children.iter().any(Self::has_secrets),
+            Self::Request { request, .. } => request
+                .as_ref()
+                .is_ok_and(|request| request.value.variables.iter().any(|v| v.secret)),
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Folder { folder, .. } => &folder.name,
@@ -295,8 +305,9 @@ impl Store {
         Ok(folder.join(name))
     }
 
-    /// Creates many items at once, at the end of a folder.
-    pub fn add_items(&mut self, folder: &Path, items: &[Item]) -> Result<()> {
+    /// Creates many items at once, at the end of a folder. The values of secrets are
+    /// left out. Returns the paths of the requests in the given order.
+    pub fn add_items(&mut self, folder: &Path, items: &[Item]) -> Result<Vec<PathBuf>> {
         let dir = self.existing_folder(folder)?;
         let mut order: Vec<_> = self
             .children(folder)
@@ -305,9 +316,14 @@ impl Store {
             .collect();
         let mut files = Vec::new();
         order.extend(write_items(&dir, items, &mut files)?);
+        let base = self.requests_dir();
+        let requests = files.iter().filter(|file| file_name(file) != FOLDER_FILE);
+        let requests = requests.filter_map(|file| file.strip_prefix(&base).ok());
+        let requests = requests.map(Path::to_owned).collect();
         files::sync_later(files);
         self.reload()?;
-        self.write_order(folder, order)
+        self.write_order(folder, order)?;
+        Ok(requests)
     }
 
     pub fn create_folder(&mut self, parent: &Path, name: &str) -> Result<PathBuf> {
@@ -760,7 +776,7 @@ fn write_items(dir: &Path, items: &[Item], files: &mut Vec<PathBuf>) -> Result<V
     for item in items {
         let name = match item {
             Item::Request(request) => {
-                let mut request = request.as_ref().clone();
+                let mut request = request.without_secrets();
                 or_untitled(&request.name.clone()).clone_into(&mut request.name);
                 let name = free_name(&taken, &format!("{}.json", slug(&request.name)));
                 let path = dir.join(&name);

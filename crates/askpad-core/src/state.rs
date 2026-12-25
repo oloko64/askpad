@@ -1,7 +1,11 @@
 //! What belongs to a collection but must not be shared with it: secrets,
 //! values taken from responses and the selected environment.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -34,6 +38,37 @@ pub fn environment_scope(file: &str) -> String {
     format!("environments/{file}")
 }
 
+/// The scope of a request, or the start of the scopes in a folder. The same on every system.
+pub fn request_scope(path: &Path) -> String {
+    let parts = path.iter().map(|part| part.to_string_lossy());
+    let parts: Vec<_> = std::iter::once("requests".into()).chain(parts).collect();
+    parts.join("/")
+}
+
+/// The secrets of a request or of all requests in a folder, with the rest of
+/// their scopes below it.
+pub type RequestValues = Vec<(String, Values)>;
+
+/// Where the values of secrets are kept. Names can repeat, for example to switch
+/// between two values. The row that is used gets the plain name, like a captured value.
+fn secret_keys(variables: &[Variable]) -> Vec<(usize, String)> {
+    let secrets = variables.iter().enumerate().filter(|(_, v)| v.secret);
+    let mut secrets: Vec<_> = secrets.collect();
+    secrets.sort_by_key(|(index, variable)| (!variable.enabled, Reverse(*index)));
+    let mut counts = BTreeMap::new();
+    let keys = secrets.into_iter().map(|(index, variable)| {
+        let name = variable.name.trim();
+        let count = counts.entry(name).or_insert(0);
+        *count += 1;
+        let key = match *count {
+            1 => name.to_owned(),
+            count => format!("{name}\n{count}"),
+        };
+        (index, key)
+    });
+    keys.collect()
+}
+
 /// The name of the file that holds the state of a collection.
 pub fn file_name(collection: Uuid) -> String {
     format!("collections/{collection}.json")
@@ -42,11 +77,8 @@ pub fn file_name(collection: Uuid) -> String {
 impl State {
     /// The variables of a scope with the values of this computer.
     pub fn apply(&self, scope: &str, variables: &[Variable]) -> Vec<Variable> {
-        let mut variables = variables.to_vec();
-        let Some(values) = self.values.get(scope) else {
-            return variables;
-        };
-        for (name, value) in values {
+        let (mut variables, captured) = self.load(scope, variables);
+        for (name, value) in &captured {
             let mut existing = variables
                 .iter_mut()
                 .filter(|variable| variable.enabled && variable.name.trim() == name)
@@ -135,19 +167,14 @@ impl State {
         captured: &Values,
     ) -> Vec<Variable> {
         let mut values = captured.clone();
-        let mut public = Vec::new();
-        for variable in variables {
-            let mut variable = variable.clone();
-            if variable.secret {
-                let value = std::mem::take(&mut variable.value);
-                let name = variable.name.trim().to_owned();
-                if value.is_empty() {
-                    values.remove(&name);
-                } else {
-                    values.insert(name, value);
-                }
+        let mut public = variables.to_vec();
+        for (index, key) in secret_keys(variables) {
+            let value = std::mem::take(&mut public[index].value);
+            if value.is_empty() {
+                values.remove(&key);
+            } else {
+                values.insert(key, value);
             }
-            public.push(variable);
         }
         if values.is_empty() {
             self.values.remove(scope);
@@ -161,12 +188,58 @@ impl State {
     pub fn load(&self, scope: &str, variables: &[Variable]) -> (Vec<Variable>, Values) {
         let mut captured = self.values.get(scope).cloned().unwrap_or_default();
         let mut variables = variables.to_vec();
-        for variable in variables.iter_mut().filter(|variable| variable.secret) {
-            if let Some(value) = captured.remove(variable.name.trim()) {
-                variable.value = value;
+        for (index, key) in secret_keys(&variables) {
+            if let Some(value) = captured.remove(&key) {
+                variables[index].value = value;
             }
         }
         (variables, captured)
+    }
+
+    /// Keeps the secrets of a request here. Returns what goes to its file.
+    pub fn store_request(&mut self, path: &Path, request: &Request) -> Request {
+        Request {
+            variables: self.store(&request_scope(path), &request.variables, &Values::new()),
+            ..request.clone()
+        }
+    }
+
+    /// The opposite of [`State::store_request`].
+    pub fn load_request(&self, path: &Path, request: &Request) -> Request {
+        Request {
+            variables: self.load(&request_scope(path), &request.variables).0,
+            ..request.clone()
+        }
+    }
+
+    /// The secrets of a request, or of all requests in a folder.
+    pub fn request_values(&self, path: &Path) -> RequestValues {
+        let start = request_scope(path);
+        let values = self.values.iter().filter_map(|(scope, values)| {
+            let rest = scope.strip_prefix(&start)?;
+            let is_inside = rest.is_empty() || rest.starts_with('/');
+            is_inside.then(|| (rest.to_owned(), values.clone()))
+        });
+        values.collect()
+    }
+
+    /// Removes the secrets of a request, or of all requests in a folder.
+    pub fn take_request_values(&mut self, path: &Path) -> RequestValues {
+        let taken = self.request_values(path);
+        let start = request_scope(path);
+        for (rest, _) in &taken {
+            self.values.remove(&format!("{start}{rest}"));
+        }
+        taken
+    }
+
+    /// Puts secrets at a path and replaces what is left there of an older request.
+    pub fn put_request_values(&mut self, path: &Path, values: RequestValues) {
+        self.take_request_values(path);
+        let start = request_scope(path);
+        for (rest, values) in values {
+            self.values.insert(format!("{start}{rest}"), values);
+        }
     }
 }
 
@@ -204,6 +277,48 @@ mod tests {
             shared
         );
         assert_eq!(state, State::default());
+    }
+
+    #[test]
+    fn rows_with_the_same_name_keep_their_own_secrets() {
+        let mut state = State::default();
+        let off = |value: &str| Variable {
+            enabled: false,
+            ..secret("token", value)
+        };
+        let edited = [off("test"), secret("token", "live"), off("old")];
+        let public = state.store(COLLECTION_SCOPE, &edited, &Values::new());
+        assert!(public.iter().all(|variable| variable.value.is_empty()));
+        assert_eq!(state.apply(COLLECTION_SCOPE, &public), edited);
+
+        // A secret that is turned off is not used.
+        let edited = [off("test")];
+        let public = state.store(COLLECTION_SCOPE, &edited, &Values::new());
+        assert_eq!(state.apply(COLLECTION_SCOPE, &public), edited);
+    }
+
+    #[test]
+    fn secrets_follow_their_requests() {
+        let mut state = State::default();
+        let request = Request {
+            variables: vec![Variable::new("id", "1"), secret("token", "hush")],
+            ..Request::default()
+        };
+        let [old, similar, new] = ["a/login.json", "a-b/login.json", "c/login.json"].map(Path::new);
+        for path in [old, similar] {
+            let public = state.store_request(path, &request);
+            assert_eq!(public, request.without_secrets());
+            assert_eq!(state.load_request(path, &public), request);
+        }
+        let public = request.without_secrets();
+        let values = state.take_request_values(Path::new("a"));
+        assert_eq!(values.len(), 1);
+        assert_eq!(state.load_request(old, &public), public);
+        assert_eq!(state.load_request(similar, &public), request);
+        state.put_request_values(Path::new("c"), values);
+        assert_eq!(state.load_request(new, &public), request);
+        state.put_request_values(Path::new("c"), Vec::new());
+        assert_eq!(state.load_request(new, &public), public);
     }
 
     #[test]

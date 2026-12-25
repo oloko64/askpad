@@ -55,6 +55,7 @@ use crate::{
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
 mod folder;
 mod locking;
+mod secrets;
 mod syncing;
 mod transfer;
 
@@ -405,7 +406,8 @@ impl App {
             }))
             .show(ui, |ui| {
                 let active = self.active;
-                let action = request_panel::sections(ui, &mut self.tabs[active]);
+                let is_locked = self.local.is_locked();
+                let action = request_panel::sections(ui, &mut self.tabs[active], is_locked);
                 self.request_action(ui, action);
             });
     }
@@ -577,19 +579,21 @@ impl App {
         }
     }
 
-    fn save_state(&mut self, root: &Path) {
+    /// Returns false if there was an error, which is shown.
+    fn save_state(&mut self, root: &Path) -> bool {
         if self.local.is_locked() {
-            return;
+            return true;
         }
         let Some(entry) = self.workspace.entry(root) else {
-            return;
+            return true;
         };
-        let Ok(store) = &entry.store else { return };
+        let Ok(store) = &entry.store else { return true };
         let saved = self.local.save(&state::file_name(store.id()), &entry.state);
-        if let Err(error) = saved {
+        if let Err(error) = &saved {
             self.toasts
                 .error(format!("Could not save the values: {error}"));
         }
+        saved.is_ok()
     }
 
     fn show_history(&mut self, root: Option<PathBuf>) {
@@ -755,6 +759,13 @@ impl App {
                     name: "New folder".into(),
                 });
             }
+            Action::Rename { root, path }
+            | Action::Duplicate { root, path }
+            | Action::Delete { root, path }
+                if self.has_locked_secrets(&root, &path) => {}
+            Action::Move {
+                root, path, folder, ..
+            } if path.parent() != Some(&folder) && self.has_locked_secrets(&root, &path) => {}
             Action::Rename { root, path } => {
                 let store = self.workspace.store(&root);
                 if let Some(node) = store.and_then(|store| store.node(&path)) {
@@ -765,6 +776,7 @@ impl App {
             Action::Duplicate { root, path } => {
                 let copy = self.change(&root, |store| store.duplicate(&path));
                 if let Some(copy) = copy {
+                    self.copy_secrets(&root, &path, &copy);
                     self.open(root, copy);
                 }
             }
@@ -878,16 +890,15 @@ impl App {
                 let Some(index) = self.index_of(tab) else {
                     return;
                 };
-                let mut request = self.tabs[index].for_file();
+                let mut request = self.tabs[index].without_captured();
                 name.trim().clone_into(&mut request.name);
-                let path = self.change(&root, |store| store.create_request(&folder, &request));
-                if let Some(path) = path {
+                if let Some((path, saved)) = self.create_with_secrets(&root, &folder, &request) {
                     self.workspace.reveal(&root, &path);
                     let tab = &mut self.tabs[index];
                     tab.request.name.clone_from(&request.name);
-                    tab.saved = request;
+                    tab.saved = saved;
                     tab.source = Some(FileSource { root, path });
-                    if close {
+                    if close && !tab.is_changed() {
                         let id = tab.id;
                         self.close(id);
                     }
@@ -951,9 +962,8 @@ impl App {
             self.save(id, close);
             return;
         }
-        let store = self.workspace.store(&source.root);
-        let current = store.and_then(|store| store.request(&source.path));
-        if current.is_some_and(|current| current.value == tab.saved) {
+        let current = self.workspace.request(&source.root, &source.path);
+        if current.is_some_and(|current| current == tab.saved) {
             self.write(id, close, false);
         } else {
             self.modal = Some(Modal::Conflict {
@@ -972,13 +982,11 @@ impl App {
         let Some(source) = self.tabs[index].source.clone() else {
             return;
         };
-        let request = self.tabs[index].for_file();
-        let result = self.change(&source.root, |store| {
-            store.save_request(&source.path, &request, force)
-        });
-        if result.is_some() {
-            self.tabs[index].saved = request;
-            if close {
+        let request = self.tabs[index].without_captured();
+        if let Some(saved) = self.save_with_secrets(&source, &request, force) {
+            let tab = &mut self.tabs[index];
+            tab.saved = saved;
+            if close && !tab.is_changed() {
                 self.close(id);
             }
         }
@@ -988,12 +996,10 @@ impl App {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        let store = tab
-            .source
-            .as_ref()
-            .and_then(|source| Some((self.workspace.store(&source.root)?, &source.path)));
-        if let Some(stored) = store.and_then(|(store, path)| store.request(path)) {
-            tab.replace(stored.value.clone());
+        let source = tab.source.as_ref();
+        let stored = source.and_then(|s| self.workspace.request(&s.root, &s.path));
+        if let Some(stored) = stored {
+            tab.replace(stored);
         } else {
             self.toasts.error("The file cannot be read");
         }
@@ -1026,7 +1032,7 @@ impl App {
                 continue;
             };
             if let Some(stored) = store.request(&source.path) {
-                tab.refresh(&stored.value);
+                tab.refresh(&entry.state.load_request(&source.path, &stored.value));
             } else if store.node(&source.path).is_none() {
                 gone.push(source.path.clone());
             }
@@ -1054,14 +1060,19 @@ impl App {
             .map_or_else(String::new, |node| node.name().to_owned());
         if let Some(deleted) = self.change(&root, |store| store.delete(path, &trash)) {
             self.detach(&root, path);
-            self.toasts
-                .undoable(format!("Deleted \"{name}\""), Undo { root, deleted });
+            let undo = Undo {
+                secrets: self.take_secrets(&root, path),
+                root,
+                deleted,
+            };
+            self.toasts.undoable(format!("Deleted \"{name}\""), undo);
         }
     }
 
     fn undo_delete(&mut self, undo: &Undo) {
         let restored = self.change(&undo.root, |store| store.restore(&undo.deleted));
         if let Some(path) = restored {
+            self.put_secrets(&undo.root, &path, undo.secrets.clone());
             self.workspace.reveal(&undo.root, &path);
         }
     }
@@ -1092,6 +1103,9 @@ impl App {
 
     /// Makes tabs follow a request or folder to its new path.
     fn moved(&mut self, root: &Path, old: &Path, new: &Path) {
+        if old != new {
+            self.move_secrets(root, old, new);
+        }
         for source in self.tabs.iter_mut().filter_map(|tab| tab.source.as_mut()) {
             if source.root == root
                 && let Ok(rest) = source.path.strip_prefix(old)
@@ -1122,11 +1136,9 @@ impl App {
             self.active = index;
             return;
         }
-        let store = self.workspace.store(&root);
-        let Some(stored) = store.and_then(|store| store.request(&path)) else {
+        let Some(request) = self.workspace.request(&root, &path) else {
             return;
         };
-        let request = stored.value.clone();
         let tab = Tab::open(self.next_tab, FileSource { root, path }, request);
         self.next_tab += 1;
         if self.tab().is_blank() {

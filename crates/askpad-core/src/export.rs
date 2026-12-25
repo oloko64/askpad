@@ -234,7 +234,8 @@ fn request(original: &Request, settings: &Settings, notes: &mut Notes) -> Value 
 fn fill_own_variables(request: &mut Request) {
     let variables: Vec<_> = std::mem::take(&mut request.variables)
         .into_iter()
-        .filter(|variable| variable.enabled)
+        // Without its value, the name of a secret says more than an empty text.
+        .filter(|variable| variable.enabled && !(variable.secret && variable.value.is_empty()))
         .collect();
     // Variables can name each other. A few rounds are enough, also for a cycle.
     for _ in 0..5 {

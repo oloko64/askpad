@@ -356,7 +356,7 @@ fn closing_a_changed_tab_asks_first() {
 fn add_row(harness: &mut TestHarness, name: &str, value: &str) {
     for (hint, text) in [("Name", name), ("Value", value)] {
         let fields: Vec<_> = harness
-            .get_all_by(|node| node.placeholder() == Some(hint))
+            .get_all_by(|node| node.placeholder().is_some_and(|p| p.starts_with(hint)))
             .collect();
         // Typing the name adds a new empty row below.
         let index = fields.len() - if hint == "Name" { 1 } else { 2 };
@@ -385,8 +385,6 @@ fn variables_are_used_and_can_differ_per_environment() {
     click(&mut harness, "Add environment");
     fill(&mut harness, "Environment name", "Dev");
     add_row(&mut harness, "id", "2");
-    harness.get_all_by_label("🔓").next().unwrap().click();
-    harness.run();
     click(&mut harness, "Save");
 
     let store = collection(&harness, "api");
@@ -994,8 +992,6 @@ fn an_export_warns_before_it_contains_secrets() {
 
     choose(&mut harness, "Shop", "Settings…");
     add_row(&mut harness, "token", "abc");
-    harness.get_all_by_label("🔓").next().unwrap().click();
-    harness.run();
     click(&mut harness, "Save");
     choose(&mut harness, "Shop", "Export…");
     let warning = "Everyone who gets the file can read them.";
@@ -1059,7 +1055,6 @@ fn harness_with_secrets(server: &MockServer) -> TestHarness {
     create_collection(&mut harness, "api");
     choose(&mut harness, "api", "Settings…");
     add_row(&mut harness, "token", "hush-secret");
-    click(&mut harness, "🔓");
     click(&mut harness, "Save");
     create_request(&mut harness, "api", "login");
     let sent = request(&mut harness);
@@ -1163,6 +1158,110 @@ fn collections_work_without_the_password() {
     let requests = runtime.block_on(server.received_requests()).unwrap();
     let last = &requests.last().unwrap().headers;
     assert_eq!(last["authorization"], "Bearer hush-secret");
+}
+
+/// The variables in the file of a request.
+fn variables_on_disk(harness: &TestHarness, path: &str) -> Vec<Variable> {
+    let store = collection(harness, "api");
+    store
+        .request(path.as_ref())
+        .unwrap()
+        .value
+        .variables
+        .clone()
+}
+
+/// A saved request `one` with a secret of its own.
+fn harness_with_own_secret() -> TestHarness {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "one");
+    click(&mut harness, "Variables");
+    add_row(&mut harness, "token", "hush-own");
+    harness.get_by_label("🔒");
+    shortcut(&mut harness, Key::S);
+    harness
+}
+
+#[test]
+fn variables_of_a_request_are_secret_unless_the_user_shares_them() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness_with_own_secret();
+    let on_disk = &variables_on_disk(&harness, "one.json")[0];
+    assert!(on_disk.secret && on_disk.value.is_empty(), "{on_disk:?}");
+
+    request(&mut harness).url = format!("{}/{{{{token}}}}", server.uri());
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[0].url.path(), "/hush-own");
+
+    // The lock moves the value into the file.
+    click(&mut harness, "🔒");
+    shortcut(&mut harness, Key::S);
+    let shared = Variable::new("token", "hush-own");
+    assert_eq!(variables_on_disk(&harness, "one.json"), [shared]);
+    click(&mut harness, "🔓");
+    shortcut(&mut harness, Key::S);
+    assert_eq!(variables_on_disk(&harness, "one.json")[0].value, "");
+    assert_eq!(request(&mut harness).variables[0].value, "hush-own");
+}
+
+#[test]
+fn secrets_of_a_request_survive_changes_of_its_file() {
+    let mut harness = harness_with_own_secret();
+    let value = |harness: &mut TestHarness| request(harness).variables[0].value.clone();
+
+    change_on_disk(&harness, "one.json", "https://theirs");
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    assert_eq!(request(&mut harness).url, "https://theirs");
+    assert_eq!(value(&mut harness), "hush-own");
+
+    choose(&mut harness, "one", "Rename…");
+    fill(&mut harness, "Name", "two");
+    harness.key_press(Key::Enter);
+    harness.run();
+    choose(&mut harness, "two", "Duplicate");
+    assert_eq!(value(&mut harness), "hush-own");
+    choose(&mut harness, "two", "Delete");
+    harness.get_by_label("Undo").click();
+    harness.run_steps(3);
+
+    let mut harness = restart(harness);
+    for name in ["two", "two copy"] {
+        click(&mut harness, name);
+        assert_eq!(request(&mut harness).name, name);
+        assert_eq!(value(&mut harness), "hush-own");
+        // Nothing is left to save.
+        shortcut(&mut harness, Key::W);
+        assert!(harness.query_by_label("Discard changes").is_none());
+    }
+}
+
+#[test]
+fn secrets_of_a_request_return_after_unlocking() {
+    let mut harness = harness_with_own_secret();
+    set_password(&mut harness);
+    assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    click(&mut harness, "one");
+    assert_eq!(request(&mut harness).variables[0].value, "");
+    choose(&mut harness, "one", "Delete");
+    harness.get_by_label_contains("Unlock your secrets first");
+    assert_eq!(names(&harness, "api"), ["one"]);
+    fill(&mut harness, "URL", "https://a.io");
+    shortcut(&mut harness, Key::S);
+
+    click(&mut harness, "Unlock…");
+    unlock(&mut harness, PASSWORD, "Collections");
+    let open = request(&mut harness);
+    assert_eq!(open.url, "https://a.io");
+    assert_eq!(open.variables[0].value, "hush-own");
+    shortcut(&mut harness, Key::W);
+    assert!(harness.query_by_label("Discard changes").is_none());
 }
 
 #[test]

@@ -6,7 +6,7 @@ use askpad_core::{
     bundle::{Bundle, Converted, EXTENSION, Item},
     export::{Format, write},
     import,
-    storage::{COLLECTION_FILE, slug},
+    storage::{COLLECTION_FILE, Node, slug},
 };
 use eframe::egui::Ui;
 
@@ -27,21 +27,23 @@ impl App {
             Some(node) => node.name().to_owned(),
             None => store.collection().name.clone(),
         };
-        let has_secrets = !self.local.is_locked()
-            && path.as_os_str().is_empty()
-            && (store.collection().variables.iter().any(|v| v.secret)
-                || store
-                    .environments()
-                    .iter()
+        let has_secrets = if path.as_os_str().is_empty() {
+            let environments = store.environments().iter();
+            store.collection().variables.iter().any(|v| v.secret)
+                || store.nodes().iter().any(Node::has_secrets)
+                || environments
                     .filter_map(|file| file.environment.as_ref().ok())
-                    .any(|environment| environment.value.variables.iter().any(|v| v.secret)));
+                    .any(|environment| environment.value.variables.iter().any(|v| v.secret))
+        } else {
+            store.node(&path).is_some_and(Node::has_secrets)
+        };
         self.modal = Some(Modal::Export {
             root,
             path,
             name,
             options: ExportOptions {
                 format: Format::Askpad,
-                has_secrets,
+                has_secrets: has_secrets && !self.local.is_locked(),
                 with_secrets: false,
             },
         });

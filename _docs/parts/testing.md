@@ -21,7 +21,7 @@ cargo test --workspace --locked
 
 Three tests are ignored by default: two measure time and need `--release`, and one builds a Rust project.
 
-Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `restart`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `connected_harness` (with a Git remote), `other_person`.
+Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `restart`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`.
 
 Things that cost time before:
 

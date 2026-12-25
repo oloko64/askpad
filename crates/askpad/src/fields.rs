@@ -40,23 +40,29 @@ pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Res
 
 /// A field that hides its text, unless it only names a variable.
 pub fn secret_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
-    if !references(text).is_empty() {
-        return text_field(ui, text, hint, width);
-    }
+    let names_variable = !references(text).is_empty();
     let id = ui.next_auto_id().with("reveal");
     let mut reveal = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
     ui.horizontal(|ui| {
         let gap = ui.spacing().item_spacing.x;
-        let coloring = if reveal {
+        let coloring = if reveal || names_variable {
             Coloring::Variables
         } else {
             Coloring::Hidden
         };
+        let button_width = if names_variable {
+            0.0
+        } else {
+            REVEAL_WIDTH + gap
+        };
         let response = edit(ui, text, coloring, |edit| {
             edit.hint_text(RichText::new(hint).weak())
                 .margin(egui::Margin::symmetric(7, 5))
-                .desired_width(width - 14.0 - REVEAL_WIDTH - gap)
+                .desired_width(width - 14.0 - button_width)
         });
+        if names_variable {
+            return response;
+        }
         let button = Button::selectable(reveal, "Show").min_size(Vec2::new(REVEAL_WIDTH, 0.0));
         if ui.add(button).clicked() {
             reveal = !reveal;
@@ -434,6 +440,7 @@ pub struct Parts<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Secrets {
     None,
+    /// New rows start as secret.
     Editable,
     /// Changing or removing one would lose its value.
     Locked,
@@ -473,6 +480,9 @@ pub fn table<R: Row>(ui: &mut Ui, id: &str, rows: &mut Vec<R>, value_hint: &str,
         let count = rows.len();
         for index in 0..=count {
             let mut blank = R::default();
+            if let Some(secret) = blank.parts().secret {
+                *secret = secrets == Secrets::Editable;
+            }
             let is_blank = index == count;
             let row = if is_blank {
                 &mut blank

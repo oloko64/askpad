@@ -75,7 +75,7 @@ Write `{{name}}` anywhere in a request. If a name is defined more than once, the
 2. the selected environment
 3. the collection
 
-Mark a variable as secret with the lock. Its value then stays on your computer, and the files of the collection only have its name. `{{$uuid}}`, `{{$timestamp}}` and `{{$isoTimestamp}}` give a new value each time.
+The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. Click the lock to share the value of one, or to make it secret again. `{{$uuid}}`, `{{$timestamp}}` and `{{$isoTimestamp}}` give a new value each time.
 
 ## Secrets and the password
 

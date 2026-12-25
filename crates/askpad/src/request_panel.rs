@@ -199,7 +199,7 @@ fn preview(ui: &mut Ui, request: &Request, context: &Context) {
     ui.add(egui::Label::new(RichText::new(url).small().weak()).truncate());
 }
 
-pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
+pub fn sections(ui: &mut Ui, tab: &mut Tab, is_locked: bool) -> Option<Action> {
     let mut action = None;
     let active = |rows: &[askpad_core::model::KeyValue]| {
         rows.iter()
@@ -275,12 +275,17 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         Section::Body => action = body_editor(ui, tab),
         Section::Variables => scrolled(ui, "variables", |ui| {
             ui.weak("Only for this request. They win over the environment and the collection.");
+            let secrets = if is_locked {
+                Secrets::Locked
+            } else {
+                Secrets::Editable
+            };
             table(
                 ui,
                 "variables",
                 &mut tab.request.variables,
                 "Value",
-                Secrets::None,
+                secrets,
             );
         }),
         Section::Extract => scrolled(ui, "extract", |ui| {

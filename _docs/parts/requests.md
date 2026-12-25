@@ -14,9 +14,11 @@
 
 **Sending.** `Tab::send` → `resolve` (settings of the collection, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
 
-**Variables.** The request wins over the environment, and the environment over the collection. `Resolver` replaces names and collects problems.
+**Variables.** The request wins over the environment, and the environment over the collection. `Resolver` replaces names and collects problems. New variables start as secret, unless the secrets are locked (`Secrets::Editable` in [fields.rs](../../crates/askpad/src/fields.rs)). Rows with the same name keep separate secrets (`secret_keys` in [state.rs](../../crates/askpad-core/src/state.rs)).
 
-**Captured values.** They go to the scope that has the name. If that is the request, `Tab::for_file` keeps them out of the file.
+**Captured values.** They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file.
+
+**History.** It keeps requests without the values of their secrets.
 
 ## Add a field to a request
 

@@ -74,6 +74,16 @@ impl Variable {
             secret: false,
         }
     }
+
+    /// The variable as others may see it.
+    #[must_use]
+    pub fn without_secret(&self) -> Self {
+        let mut variable = self.clone();
+        if variable.secret {
+            variable.value.clear();
+        }
+        variable
+    }
 }
 
 impl Default for Variable {
@@ -280,6 +290,16 @@ impl Request {
         } else {
             &self.method
         }
+    }
+
+    /// The request as it is written to its file.
+    #[must_use]
+    pub fn without_secrets(&self) -> Self {
+        let mut request = self.clone();
+        for variable in request.variables.iter_mut().filter(|v| v.secret) {
+            variable.value.clear();
+        }
+        request
     }
 }
 

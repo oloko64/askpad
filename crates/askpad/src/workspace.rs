@@ -10,6 +10,7 @@ use std::{
 use askpad_core::{
     cookies::Jar,
     local::LocalStore,
+    model::Request,
     state::{self, State},
     storage::{Error, Store},
 };
@@ -104,6 +105,13 @@ impl Workspace {
 
     pub fn store(&self, root: &Path) -> Option<&Store> {
         self.entry(root)?.store.as_ref().ok()
+    }
+
+    /// A request as it is on disk, with the values of its secrets.
+    pub fn request(&self, root: &Path, path: &Path) -> Option<Request> {
+        let entry = self.entry(root)?;
+        let stored = entry.store.as_ref().ok()?.request(path)?;
+        Some(entry.state.load_request(path, &stored.value))
     }
 
     pub fn store_mut(&mut self, root: &Path) -> Result<&mut Store, Error> {

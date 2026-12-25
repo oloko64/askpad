@@ -275,7 +275,9 @@ impl Scan {
                 .captures
                 .iter()
                 .any(|capture| capture.enabled && capture.variable.trim() == variable.name.trim());
-            if is_captured && is_literal(&variable.value) {
+            if variable.secret && !variable.value.is_empty() {
+                self.add(&field, "a secret", &variable.value);
+            } else if is_captured && is_literal(&variable.value) {
                 self.add(&field, "a value from a response", &variable.value);
             } else {
                 self.named(&field, &variable.name, &variable.value);
@@ -439,6 +441,10 @@ mod tests {
                 Variable::new("password", "pw"),
                 Variable::new("filled", "from a response"),
                 Variable::new("host", "a.io"),
+                Variable {
+                    secret: true,
+                    ..Variable::new("edited", "by hand")
+                },
             ];
             request.captures = vec![Capture {
                 variable: "filled".into(),
@@ -459,6 +465,7 @@ mod tests {
                 "Header \"Cookie\"",
                 "Variable \"password\"",
                 "Variable \"filled\"",
+                "Variable \"edited\"",
                 "Field \"client_secret\"",
             ]
         );

@@ -118,7 +118,7 @@ pub struct Tab {
     pub source: Option<Source>,
     /// The collection whose variables are used until there is a source.
     pub collection: Option<PathBuf>,
-    /// The request as it is on disk.
+    /// The request as it is on disk, with the values of its secrets.
     pub saved: Request,
     pub request: Request,
     /// Values that responses put into variables of the request. They are never
@@ -188,7 +188,7 @@ impl Tab {
         if !self.is_changed() && self.saved != *current {
             self.replace(current.clone());
         }
-        if self.for_file() == *current {
+        if self.without_captured() == *current {
             self.saved = current.clone();
         }
     }
@@ -201,9 +201,9 @@ impl Tab {
         self.check_json();
     }
 
-    /// The request as it is written to its file. Captured values become what they
-    /// were before, unless the user changed them since.
-    pub fn for_file(&self) -> Request {
+    /// The request as it is saved. Captured values become what they were before,
+    /// unless the user changed them since. The values of secrets are still in it.
+    pub fn without_captured(&self) -> Request {
         let mut request = self.request.clone();
         for variable in &mut request.variables {
             if self.captured.get(variable.name.trim()) == Some(&variable.value) {
@@ -220,7 +220,7 @@ impl Tab {
         if self.captured.is_empty() {
             return self.request != self.saved;
         }
-        self.for_file() != self.saved
+        self.without_captured() != self.saved
     }
 
     /// A new tab that was not used yet.

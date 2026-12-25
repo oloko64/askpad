@@ -30,10 +30,7 @@ impl App {
         let mut active = None;
         for (index, saved) in session.tabs.iter().cloned().enumerate() {
             let workspace = &self.workspace;
-            let find = |source: &crate::tab::Source| {
-                let stored = workspace.store(&source.root)?.request(&source.path)?;
-                Some(stored.value.clone())
-            };
+            let find = |source: &crate::tab::Source| workspace.request(&source.root, &source.path);
             let Some(tab) = saved.restore(self.next_tab, find) else {
                 continue;
             };
@@ -102,6 +99,7 @@ impl App {
                     for entry in &mut self.workspace.entries {
                         entry.load_local(&self.local);
                     }
+                    self.fill_secrets();
                     self.restore_session();
                 } else {
                     self.start();
