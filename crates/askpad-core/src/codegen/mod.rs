@@ -62,20 +62,28 @@ pub fn generate(language: Language, request: &PreparedRequest) -> String {
 }
 
 /// Writes the code for a request, either with the values of its variables or
-/// with the variables as they are written.
+/// with the variables as they are written. A token of OAuth 2 is only filled in with the
+/// values, and only if it is given.
 pub fn export(
     language: Language,
     request: &Request,
     collection: Option<&Collection>,
     scopes: &Scopes,
     with_values: bool,
+    token: Option<&str>,
 ) -> Result<String, String> {
     if request.is_websocket() {
         return Err("There is no code for WebSocket requests yet".into());
     }
     if with_values {
         let resolved = resolve(request, collection, scopes);
-        return Ok(generate(language, &prepare(&resolved.request)?));
+        let mut prepared = prepare(&resolved.request)?;
+        if prepared.token.is_some()
+            && let Some(token) = token
+        {
+            prepared.set_token(token);
+        }
+        return Ok(generate(language, &prepared));
     }
     // A typed secret is shown as the variable that it becomes when it is saved.
     let mut request = request.clone();
@@ -157,7 +165,7 @@ fn file_name(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Auth, Body, KeyValue, Options, Part, PartValue, Variable};
+    use crate::model::{Auth, Body, KeyValue, OAuth2, Options, Part, PartValue, Variable};
     use crate::variables::Source;
 
     fn show(name: &str, request: &Request) {
@@ -181,12 +189,45 @@ mod tests {
         for language in Language::ALL {
             let code = |with_values| {
                 let scopes = Scopes::default();
-                export(language, &request, Some(&collection), &scopes, with_values).unwrap()
+                export(
+                    language,
+                    &request,
+                    Some(&collection),
+                    &scopes,
+                    with_values,
+                    None,
+                )
+                .unwrap()
             };
             let hidden = code(false);
             assert!(!hidden.contains("hush"), "{hidden}");
             assert!(hidden.contains("{{xApiKey}}") && hidden.contains("{{token}}"));
             assert!(code(true).contains("hush-request"));
+        }
+    }
+
+    #[test]
+    fn a_token_is_only_copied_on_request() {
+        let request = Request {
+            url: "https://a.io".into(),
+            auth: Auth::OAuth2(Box::new(OAuth2 {
+                client_secret: "hush-secret".into(),
+                ..OAuth2::default()
+            })),
+            ..Request::default()
+        };
+        for language in Language::ALL {
+            let code = |with_values, token| {
+                let scopes = Scopes::default();
+                export(language, &request, None, &scopes, with_values, token).unwrap()
+            };
+            for code in [code(false, Some("hush-token")), code(true, None)] {
+                assert!(code.contains("Bearer <access token>"), "{code}");
+                assert!(!code.contains("hush"), "{code}");
+            }
+            let code = code(true, Some("hush-token"));
+            assert!(code.contains("Bearer hush-token"), "{code}");
+            assert!(!code.contains("hush-secret"), "{code}");
         }
     }
 
@@ -334,7 +375,7 @@ mod tests {
                 method: "GET".into(),
                 ..request(url)
             };
-            export(Language::Curl, &request, None, &scopes, false).unwrap()
+            export(Language::Curl, &request, None, &scopes, false, None).unwrap()
         };
         assert_eq!(url("{{base}}/x"), "curl -L '{{base}}/x'\n");
         assert_eq!(url("{{base}}"), "curl -L '{{base}}'\n");
@@ -351,6 +392,7 @@ mod tests {
             None,
             &scopes,
             false,
+            None,
         );
         let code = code.unwrap();
         assert!(code.contains("{{base}}/x?q={{q}}%20x"), "{code}");
@@ -366,7 +408,7 @@ mod tests {
             body: Body::None,
             ..request("{{base}}/x")
         };
-        let code = export(Language::Curl, &known, None, &scopes, true).unwrap();
+        let code = export(Language::Curl, &known, None, &scopes, true, None).unwrap();
         assert!(code.contains("'me:hunter2'") && code.contains("https://a.io/v1/x"));
     }
 }

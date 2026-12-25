@@ -13,6 +13,7 @@ use eframe::egui::{self, Align, Button, Context, Id, Layout, RichText, ScrollAre
 use crate::{
     fields::{self, Secrets, table},
     request_panel::{auth_editor, auth_label},
+    token_panel,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +125,7 @@ pub fn show(ctx: &Context, window: &mut Option<FolderSettings>) -> bool {
             Section::Auth => {
                 ui.weak("Used by every request and folder inside whose auth is \"Inherited\".");
                 auth_editor(ui, &mut current.auth, Some(&current.inherited));
+                token_panel::hint(ui, &current.auth);
             }
         });
     });

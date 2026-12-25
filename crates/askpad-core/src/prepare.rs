@@ -1,14 +1,15 @@
 //! Turns a stored request into the exact request that is sent. Code export
 //! starts from the same value, so exported code matches what the app does.
 
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::PathBuf, sync::Arc};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use url::Url;
 
 use crate::{
     certificates::Candidates,
-    model::{ApiKeyPlacement, Auth, Body, KeyValue, Options, PartValue, Request},
+    model::{ApiKeyPlacement, Auth, Body, KeyValue, OAuth2, Options, PartValue, Request},
+    oauth::{PLACEHOLDER, TokenSource},
     url::{encode_pairs, parse},
 };
 
@@ -24,6 +25,9 @@ pub struct PreparedRequest {
     pub options: Options,
     /// Client certificates that it can use, for this address or after a redirect.
     pub certificates: Candidates,
+    /// Where the `Authorization` header gets its token from, which is not known until the
+    /// request is sent.
+    pub token: Option<TokenSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +69,15 @@ impl PreparedRequest {
             .iter()
             .find(|(header, _)| header.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    /// Replaces [`PLACEHOLDER`].
+    pub fn set_token(&mut self, token: &str) {
+        let is_authorization = |name: &str| name.eq_ignore_ascii_case("authorization");
+        let mut headers = self.headers.iter_mut();
+        if let Some((_, value)) = headers.find(|(name, _)| is_authorization(name)) {
+            *value = format!("Bearer {token}");
+        }
     }
 }
 
@@ -117,6 +130,14 @@ pub fn prepare(request: &Request) -> Result<PreparedRequest, String> {
         body,
         options: request.options.clone(),
         certificates: Candidates::default(),
+        token: match &request.auth {
+            // Nothing is allowed or known yet, so this cannot be sent as it is.
+            Auth::OAuth2(settings) if !has_own_auth => {
+                let settings = OAuth2::clone(settings);
+                Some(TokenSource::new(settings, None, Arc::default()))
+            }
+            _ => None,
+        },
     };
     if let Some(content_type) = content_type
         && prepared.header("content-type").is_none()
@@ -148,6 +169,7 @@ fn apply_auth(
     match auth {
         Auth::Inherit | Auth::None => {}
         Auth::Bearer { token } => set_header("Authorization", format!("Bearer {}", token.trim())),
+        Auth::OAuth2(_) => set_header("Authorization", format!("Bearer {PLACEHOLDER}")),
         Auth::Basic { username, password } => {
             let credentials = BASE64_STANDARD.encode(format!("{username}:{password}"));
             set_header("Authorization", format!("Basic {credentials}"));

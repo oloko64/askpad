@@ -19,6 +19,7 @@ pub mod library;
 pub mod local;
 pub mod log;
 pub mod model;
+pub mod oauth;
 pub mod picture;
 pub mod prepare;
 pub mod resolve;

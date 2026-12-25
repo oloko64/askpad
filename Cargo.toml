@@ -66,6 +66,7 @@ secret-service = { version = "5", default-features = false }
 serde = { version = "1", features = ["derive"] }
 regex = "1"
 serde_json_path = "0.7"
+sha2 = "0.11"
 serde_norway = "0.9"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tempfile = "3"

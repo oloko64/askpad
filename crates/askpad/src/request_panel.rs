@@ -4,7 +4,8 @@ use askpad_core::{
     import::curl,
     json,
     model::{
-        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Message, Part, PartValue, Request,
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Message, OAuth2, Part, PartValue,
+        Request,
     },
 };
 use eframe::egui::{
@@ -14,7 +15,7 @@ use eframe::egui::{
 use crate::{
     fields::{Secrets, code_field, remove_button, secret_field, table, text_field},
     tab::{Context, Tab},
-    theme,
+    theme, token_panel,
 };
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -43,6 +44,7 @@ pub enum Action {
     ImportCurl(String),
     ChooseBodyFile,
     ChoosePartFile(usize),
+    Token(token_panel::Action),
 }
 
 pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> {
@@ -280,6 +282,7 @@ pub fn sections(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action>
         }),
         Section::Auth => scrolled(ui, "auth", |ui| {
             auth_editor(ui, &mut tab.request.auth, Some(&context.inherited_auth));
+            action = token_panel::status(ui, context, &tab.request).map(Action::Token);
         }),
         Section::Body if is_websocket => action = message_editor(ui, tab),
         Section::Body => action = body_editor(ui, tab),
@@ -337,6 +340,7 @@ pub fn auth_label(auth: &Auth) -> &'static str {
         Auth::Bearer { .. } => "Bearer token",
         Auth::Basic { .. } => "Basic",
         Auth::ApiKey { .. } => "API key",
+        Auth::OAuth2(_) => "OAuth 2",
     }
 }
 
@@ -358,6 +362,7 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, inherited: Option<&str>) {
             value: String::new(),
             placement: ApiKeyPlacement::Header,
         },
+        Auth::OAuth2(Box::<OAuth2>::default()),
     ];
     ComboBox::from_id_salt("auth")
         .width(150.0)
@@ -399,6 +404,7 @@ pub fn auth_editor(ui: &mut Ui, auth: &mut Auth, inherited: Option<&str>) {
                 ui.radio_value(placement, ApiKeyPlacement::Query, "Query");
             });
         }
+        Auth::OAuth2(settings) => token_panel::editor(ui, settings),
     }
 }
 

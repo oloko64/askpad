@@ -3,11 +3,13 @@
 use std::collections::HashSet;
 
 use serde_json::Value;
+use url::Url;
 
 use crate::{
     built_ins::is_built_in,
     bundle::Item,
-    model::{Auth, Body, KeyValue, PartValue, Request, Variable},
+    model::{Auth, Body, Grant, KeyValue, OAuth2, PartValue, Request, Variable},
+    oauth::is_loopback,
     resolve::{active_rows, add_headers},
 };
 
@@ -248,6 +250,38 @@ pub fn map_auth(auth: &mut Auth, change: &mut dyn FnMut(&mut String)) {
             change(name);
             change(value);
         }
+        Auth::OAuth2(settings) => {
+            for text in [
+                &mut settings.token_url,
+                &mut settings.authorization_url,
+                &mut settings.client_id,
+                &mut settings.client_secret,
+                &mut settings.scope,
+                &mut settings.redirect_url,
+            ] {
+                change(text);
+            }
+            for row in &mut settings.extra {
+                change(&mut row.name);
+                change(&mut row.value);
+            }
+        }
+    }
+}
+
+/// Fills in what other programs leave out, and says what must be changed for a login.
+pub fn finish_oauth2(settings: &mut OAuth2, place: &str, notes: &mut Notes) {
+    let default = OAuth2::default().redirect_url;
+    if settings.redirect_url.trim().is_empty() || settings.grant == Grant::ClientCredentials {
+        settings.redirect_url = default;
+    } else if Url::parse(&settings.redirect_url).is_ok_and(|url| !is_loopback(&url)) {
+        notes.add(
+            format!(
+                "The redirect address of the login must be on this computer, such as {default}. \
+                 Change it here and at the provider"
+            ),
+            place,
+        );
     }
 }
 

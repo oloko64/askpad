@@ -37,12 +37,16 @@ impl CodeWindow {
             self.code = Err(problem.clone());
             return;
         }
+        let source = self.context.token_source(&self.request);
+        let token = source.and_then(|(source, _)| source.token());
+        let token = token.filter(|token| !token.is_expired());
         let code = export(
             self.language,
             &self.request,
             self.context.collection.as_ref(),
             &self.context.scopes,
             self.with_values,
+            token.as_ref().map(|token| token.access.as_str()),
         );
         let needs_certificate = self.context.needs_certificate(&self.request);
         let code = code.map(|code| {

@@ -5,7 +5,7 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use crate::{
     json,
     log::Content,
-    model::{Auth, Body, Collection, KeyValue, Message, Part, PartValue, Request},
+    model::{Auth, Body, Collection, Grant, KeyValue, Message, OAuth2, Part, PartValue, Request},
     variables::{Problem, Resolver, Scopes},
 };
 
@@ -73,6 +73,26 @@ fn run(request: &Request, collection: Option<&Collection>, values: &mut Resolver
     }
 }
 
+/// The settings that a request gets its token with, if it has some.
+pub fn oauth2(
+    request: &Request,
+    collection: Option<&Collection>,
+    scopes: &Scopes,
+) -> Option<(OAuth2, Vec<Problem>)> {
+    let auth = match (&request.auth, collection) {
+        (Auth::Inherit, Some(collection)) => &collection.auth,
+        (auth, _) => auth,
+    };
+    if !matches!(auth, Auth::OAuth2(_)) {
+        return None;
+    }
+    let mut values = Resolver::new(scopes);
+    match resolve_auth(&mut values, auth) {
+        Auth::OAuth2(settings) => Some((*settings, values.problems)),
+        _ => None,
+    }
+}
+
 /// Fills in the variables of a WebSocket message.
 pub fn resolve_message(message: &Message, scopes: &Scopes) -> Result<Content, String> {
     let mut values = Resolver::new(scopes);
@@ -134,6 +154,28 @@ fn resolve_auth(values: &mut Resolver, auth: &Auth) -> Auth {
             value: values.resolve(value),
             placement: *placement,
         },
+        Auth::OAuth2(settings) => {
+            // The rest does not matter, so its variables do not either.
+            let mut login = |text: &str| match settings.grant {
+                Grant::AuthorizationCode => values.resolve(text),
+                Grant::ClientCredentials => String::new(),
+            };
+            let (authorization_url, redirect_url) = (
+                login(&settings.authorization_url),
+                login(&settings.redirect_url),
+            );
+            Auth::OAuth2(Box::new(OAuth2 {
+                grant: settings.grant,
+                token_url: values.resolve(&settings.token_url),
+                authorization_url,
+                client_id: values.resolve(&settings.client_id),
+                client_secret: values.resolve(&settings.client_secret),
+                scope: values.resolve(&settings.scope),
+                client_auth: settings.client_auth,
+                redirect_url,
+                extra: pairs(values, &settings.extra),
+            }))
+        }
     }
 }
 

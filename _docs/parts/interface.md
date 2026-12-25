@@ -8,6 +8,7 @@
 | The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
 | Small questions, such as names and "Save changes?" | [modals.rs](../../crates/askpad/src/modals.rs) (`Modal`), handled by `App::confirmed` and `App::answered` |
 | Variables, headers, auth and certificates of a collection | [settings.rs](../../crates/askpad/src/settings.rs), [certificate_panel.rs](../../crates/askpad/src/certificate_panel.rs) |
+| The settings of OAuth 2 and the state of a token | [token_panel.rs](../../crates/askpad/src/token_panel.rs), handled by `App::token_action` |
 | Headers and auth of a folder | [folder_settings.rs](../../crates/askpad/src/folder_settings.rs), [app/folders.rs](../../crates/askpad/src/app/folders.rs) |
 | Deleted items | [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) |
 | The ⚙ menu, theme, size, whether built-in variables are suggested | [preferences.rs](../../crates/askpad/src/preferences.rs) (`Preferences` lives in the egui `Context`), colors in [theme.rs](../../crates/askpad/src/theme.rs) |
@@ -19,7 +20,7 @@
 - Colors come from `theme.rs` and exist for dark and light. Look at both after a change.
 - Every field and button needs a name for screen readers, with `accessible_name` if it has no text. The tests use the same names.
 - A texture is created once and kept, as in `PictureView`. It must not be larger than `max_texture_side`.
-- The highlighted button is the safe choice. "Push anyway" is therefore never highlighted.
+- The highlighted button is the safe choice. "Push anyway" and "Allow this server" are therefore never highlighted.
 
 ## Add a window
 

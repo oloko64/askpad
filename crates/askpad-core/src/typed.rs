@@ -156,6 +156,10 @@ impl<'a> Hider<'a> {
                 }
             }
             Auth::ApiKey { value, .. } => self.secret("apiKey", value),
+            Auth::OAuth2(settings) => {
+                self.secret("clientSecret", &mut settings.client_secret);
+                self.rows(&mut settings.extra);
+            }
         }
     }
 
@@ -262,7 +266,7 @@ fn variable_name(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Capture, CaptureSource, Part};
+    use crate::model::{Capture, CaptureSource, OAuth2, Part};
 
     fn bearer(token: &str) -> Auth {
         Auth::Bearer {
@@ -327,6 +331,25 @@ mod tests {
         let before = request.clone();
         assert_eq!(hide(&mut request), [""; 0]);
         assert_eq!(request, before);
+    }
+
+    #[test]
+    fn a_typed_client_secret_becomes_a_variable() {
+        let mut request = Request {
+            auth: Auth::OAuth2(Box::new(OAuth2 {
+                client_id: "me".into(),
+                client_secret: "hush-1".into(),
+                extra: vec![KeyValue::new("api_key", "hush-2")],
+                ..OAuth2::default()
+            })),
+            ..Request::default()
+        };
+        assert_eq!(hide(&mut request), ["clientSecret", "apiKey"]);
+        let Auth::OAuth2(settings) = &request.auth else {
+            panic!("other auth");
+        };
+        assert_eq!(settings.client_id, "me");
+        assert_eq!(settings.client_secret, "{{clientSecret}}");
     }
 
     #[test]

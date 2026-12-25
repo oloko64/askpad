@@ -10,8 +10,8 @@ use askpad_core::{
     key_store::{Failure, MemoryKeyStore},
     local::{LocalStore, PREFERENCES_FILE},
     model::{
-        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, Environment, KeyValue,
-        Part, PartValue, Request, Variable,
+        ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, Environment, Grant,
+        KeyValue, OAuth2, Part, PartValue, Request, Variable,
     },
     storage::Store,
     sync::repository,
@@ -1789,6 +1789,187 @@ fn files_with(harness: &TestHarness, text: &str) -> Vec<String> {
 }
 
 /// A collection with a secret, a cookie and a login token in the history.
+/// A server that gives tokens under `/token` and refuses requests to `/refused`.
+fn token_server() -> (tokio::runtime::Runtime, MockServer) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(async {
+        let server = MockServer::start().await;
+        let answer = |request: &wiremock::Request| match request.url.path() {
+            "/token" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "hush-access", "token_type": "Bearer", "expires_in": 86_400,
+            })),
+            "/refused" => ResponseTemplate::new(401),
+            _ => ResponseTemplate::new(200),
+        };
+        let mock = Mock::given(any()).respond_with(answer);
+        mock.mount(&server).await;
+        server
+    });
+    (runtime, server)
+}
+
+fn count_received(runtime: &tokio::runtime::Runtime, server: &MockServer, path: &str) -> usize {
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    received.iter().filter(|r| r.url.path() == path).count()
+}
+
+#[test]
+fn a_token_is_fetched_with_a_send_and_stays_hidden() {
+    let (runtime, server) = token_server();
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    choose(&mut harness, "api", "Settings…");
+    harness.get_all_by_label("Auth").last().unwrap().click();
+    harness.run();
+    click(&mut harness, "Auth type");
+    click(&mut harness, "OAuth 2");
+    fill(
+        &mut harness,
+        "Token address",
+        &format!("{}/token", server.uri()),
+    );
+    fill(&mut harness, "Client ID", "me");
+    fill(&mut harness, "Client secret", "hush-client");
+    harness.get_by_label_contains("After saving, get the token");
+    click(&mut harness, "Save");
+
+    create_request(&mut harness, "api", "Orders");
+    request(&mut harness).url = format!("{}/orders", server.uri());
+    harness.run();
+    click(&mut harness, "Auth");
+    harness.get_by_label("No token yet");
+    assert_eq!(count_received(&runtime, &server, "/token"), 0);
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    wait_for(&mut harness, "The token is valid until");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[1].headers["authorization"], "Bearer hush-access");
+
+    assert!(harness.query_by_label_contains("hush-access").is_none());
+    click(&mut harness, "Show access token");
+    harness.get_by_label_contains("hush-access");
+    click(&mut harness, "Code");
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Bearer <access token>")
+            .is_some()
+    );
+    click(&mut harness, "Close");
+    shortcut(&mut harness, Key::S);
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+
+    // The token is still there after a restart, and is not fetched again.
+    let mut harness = restart(harness);
+    click(&mut harness, "Auth");
+    wait_for(&mut harness, "The token is valid until");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(count_received(&runtime, &server, "/token"), 1);
+
+    // A refused token is not a reason to send again.
+    request(&mut harness).url = format!("{}/refused", server.uri());
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "The token was refused");
+    assert_eq!(count_received(&runtime, &server, "/token"), 1);
+    harness
+        .get_all_by_label("Get a new token")
+        .next()
+        .unwrap()
+        .click();
+    wait_for(&mut harness, "Got a new token");
+    assert_eq!(count_received(&runtime, &server, "/token"), 2);
+    assert_eq!(count_received(&runtime, &server, "/refused"), 1);
+
+    click(&mut harness, "Forget token");
+    harness.get_by_label("No token yet");
+    let mut harness = restart(harness);
+    click(&mut harness, "Auth");
+    harness.get_by_label("No token yet");
+}
+
+#[test]
+fn a_login_opens_the_browser_and_can_be_canceled() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "Orders");
+    let sent = request(&mut harness);
+    sent.url = "http://127.0.0.1:9/orders".into();
+    sent.auth = Auth::OAuth2(Box::new(OAuth2 {
+        grant: Grant::AuthorizationCode,
+        token_url: "https://login.example.com/token".into(),
+        authorization_url: "https://login.example.com/authorize".into(),
+        client_id: "me".into(),
+        redirect_url: "http://127.0.0.1:0/callback".into(),
+        ..OAuth2::default()
+    }));
+    harness.run();
+    click(&mut harness, "Auth •");
+    // The first server needs no question if the user asks for the token.
+    harness.get_by_label("Get token").click();
+    let start = Instant::now();
+    let opened = loop {
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        let opened = commands.iter().find_map(|command| match command {
+            eframe::egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        });
+        if let Some(opened) = opened {
+            break opened;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "no browser");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(opened.starts_with("https://login.example.com/authorize?response_type=code"));
+    wait_for(&mut harness, "Copy address");
+    click(&mut harness, "Stop waiting");
+    harness.get_by_label("Get token");
+
+    // Send never opens the browser by itself.
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "This request needs a login");
+    assert_eq!(harness.get_all_by_label("Get token").count(), 2);
+}
+
+#[test]
+fn a_login_goes_to_a_new_server_only_after_a_question() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "Orders");
+    let sent = request(&mut harness);
+    sent.url = "http://127.0.0.1:9/orders".into();
+    sent.auth = Auth::OAuth2(Box::new(OAuth2 {
+        token_url: "http://login.invalid:8080/token".into(),
+        client_secret: "hush".into(),
+        ..OAuth2::default()
+    }));
+    harness.run();
+    click(&mut harness, "Auth •");
+    for button in ["Send", "Get token"] {
+        click(&mut harness, button);
+        harness.get_by_label("http://login.invalid:8080");
+        harness.get_by_label_contains("is not encrypted");
+        click(&mut harness, "Cancel");
+    }
+    click(&mut harness, "Send");
+    click(&mut harness, "Allow this server");
+    wait_for(&mut harness, "Could not connect to login.invalid");
+
+    // The answer is remembered, but only for this server.
+    let mut harness = restart(harness);
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Could not connect to login.invalid");
+    let Auth::OAuth2(settings) = &mut request(&mut harness).auth else {
+        panic!("other auth");
+    };
+    settings.token_url = "https://evil.invalid/token".into();
+    harness.run();
+    click(&mut harness, "Send");
+    harness.get_by_label("https://evil.invalid");
+}
+
 fn harness_with_secrets(server: &MockServer) -> TestHarness {
     let mut harness = harness();
     create_collection(&mut harness, "api");

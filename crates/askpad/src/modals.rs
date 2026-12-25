@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use askpad_core::{bundle::Encrypted, export::Format, import::curl, storage::Node};
+use askpad_core::{bundle::Encrypted, export::Format, import::curl, oauth::Server, storage::Node};
 use eframe::egui::{
     self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
 };
@@ -73,12 +73,25 @@ pub enum Modal {
     QuitLocked {
         changed: usize,
     },
+    /// A login would go to servers that the user has not confirmed.
+    TokenServers {
+        tab: u64,
+        servers: Vec<Server>,
+        next: NextStep,
+    },
     /// The file was changed by another program since it was opened.
     Conflict {
         tab: u64,
         name: String,
         close: bool,
     },
+}
+
+/// What goes on after the servers are confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStep {
+    Send { force: bool },
+    GetToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +158,7 @@ impl Modal {
             Self::SaveAs { .. } => "Save request",
             Self::CloseChanged { .. } | Self::QuitLocked { .. } => "Unsaved changes",
             Self::Conflict { .. } => "Changed on disk",
+            Self::TokenServers { .. } => "Not sent yet",
         }
     }
 
@@ -160,6 +174,8 @@ impl Modal {
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::Conflict { .. } => "Keep mine",
             Self::QuitLocked { .. } => "Quit without saving",
+            Self::TokenServers { servers, .. } if servers.len() > 1 => "Allow these servers",
+            Self::TokenServers { .. } => "Allow this server",
         }
     }
 
@@ -177,6 +193,7 @@ impl Modal {
             | Self::ImportCurl { .. }
             | Self::CloseChanged { .. }
             | Self::QuitLocked { .. }
+            | Self::TokenServers { .. }
             | Self::Conflict { .. } => None,
         }
     }
@@ -268,12 +285,17 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
                 }
             }
             Modal::SaveAs { target, .. } => target_field(ui, target, workspace),
+            Modal::TokenServers { servers, .. } => token_servers(ui, servers),
             _ => {}
         }
         ui.add_space(10.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let label = RichText::new(current.confirm_label()).strong();
-            let button = Button::new(label).fill(ui.visuals().selection.bg_fill);
+            let mut button = Button::new(label);
+            // The highlighted button is always the safe choice.
+            if !matches!(current, Modal::TokenServers { .. }) {
+                button = button.fill(ui.visuals().selection.bg_fill);
+            }
             let is_complete = current.is_complete();
             confirmed = ui.add_enabled(is_complete, button).clicked() || (is_complete && submitted);
             if !matches!(current, Modal::Imported(_)) {
@@ -302,6 +324,26 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         *modal = None;
     }
     None
+}
+
+fn token_servers(ui: &mut Ui, servers: &[Server]) {
+    ui.label("To get an access token, askpad would send your login to:");
+    ui.add_space(4.0);
+    for server in servers {
+        ui.monospace(&server.origin);
+    }
+    ui.add_space(4.0);
+    if servers.iter().any(|server| !server.is_encrypted) {
+        ui.colored_label(
+            theme::warning(ui.visuals().dark_mode),
+            "http:// is not encrypted. Others on the network can read the client secret and \
+             the token.",
+        );
+    }
+    ui.weak(
+        "askpad asks once for each server of a collection, because others who share it can \
+         change the address.",
+    );
 }
 
 fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {

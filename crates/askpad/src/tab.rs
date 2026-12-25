@@ -16,8 +16,9 @@ use askpad_core::{
     json,
     log::State,
     model::{Auth, Body, Collection, KeyValue, Request},
+    oauth::{TokenSource, Tokens},
     prepare::{PreparedRequest, prepare},
-    resolve::{preview, resolve},
+    resolve::{oauth2, preview, resolve},
     socket::Socket,
     url::split_query,
     variables::{HIDDEN, Problem, Scopes, references, with_dots},
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     request_panel::Section, response_panel::Shown, socket_panel::SocketView,
-    stream_panel::StreamView,
+    stream_panel::StreamView, token_panel::Pending,
 };
 
 pub enum ResponseState {
@@ -56,6 +57,10 @@ pub struct Context {
     pub scopes: Arc<Scopes>,
     pub cookies: Option<Arc<Jar>>,
     pub certificates: Candidates,
+    pub tokens: Arc<Tokens>,
+    /// File name of the selected environment.
+    pub environment: Option<String>,
+    pub pending_tokens: Vec<Pending>,
     /// Files that must not be sent before the user agreed.
     pub unconfirmed_files: BTreeSet<String>,
 }
@@ -66,6 +71,15 @@ impl Context {
         let resolved = resolve(request, self.collection.as_ref(), &self.scopes);
         prepare(&resolved.request)
             .is_ok_and(|request| self.certificates.choose(&request.url).is_some())
+    }
+
+    /// Where the token of a request comes from, if it uses OAuth 2, and the problems with
+    /// the variables of its settings.
+    pub fn token_source(&self, request: &Request) -> Option<(TokenSource, Vec<Problem>)> {
+        let (settings, problems) = oauth2(request, self.collection.as_ref(), &self.scopes)?;
+        let environment = self.environment.as_deref();
+        let source = TokenSource::new(settings, environment, Arc::clone(&self.tokens));
+        Some((source, problems))
     }
 
     /// The address that is sent, for showing it while it is typed. It has no secrets.
@@ -176,6 +190,8 @@ pub struct Tab {
     pub sent_with: Option<String>,
     /// The request that the response belongs to.
     pub sent: Option<Request>,
+    /// Whether the last request had a token of OAuth 2.
+    pub sent_token: bool,
     /// Why the JSON body is not valid. Updated when the body changes.
     pub json_problem: Option<String>,
 }
@@ -195,6 +211,7 @@ impl Tab {
             download: None,
             sent_with: None,
             sent: None,
+            sent_token: false,
             json_problem: None,
         };
         tab.check_json();
@@ -275,7 +292,9 @@ impl Tab {
         self.move_query_to_params();
         self.cancel(engine);
         self.sent = Some(self.request.clone());
-        self.response = match self.prepare(context, force) {
+        let prepared = self.prepare(context, force);
+        self.sent_token = prepared.as_ref().is_ok_and(|sent| sent.token.is_some());
+        self.response = match prepared {
             Ok(request) if self.request.is_websocket() => {
                 let socket = engine.connect(request, context.cookies.as_ref());
                 ResponseState::Socket(Box::new(SocketView::new(socket)))
@@ -307,6 +326,14 @@ impl Tab {
         }
         let mut prepared = prepare(&resolved.request).map_err(ResponseState::Failed)?;
         prepared.certificates = context.certificates.clone();
+        if prepared.token.is_some() {
+            if context.scopes.is_locked {
+                let problem = "This request needs an access token. Unlock your secrets first";
+                return Err(ResponseState::Failed(problem.into()));
+            }
+            let source = context.token_source(&self.request);
+            prepared.token = source.map(|(source, _)| source);
+        }
         Ok(prepared)
     }
 

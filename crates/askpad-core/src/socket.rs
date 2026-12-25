@@ -186,6 +186,7 @@ async fn stopped(commands: &mut UnboundedReceiver<Command>) {
 }
 
 async fn connect(mut trip: Trip, protocols: Vec<String>) -> Result<(WebSocket, Response), String> {
+    trip.authorize().await?;
     let start = Instant::now();
     let answer = loop {
         let request = trip.request().await?.upgrade();

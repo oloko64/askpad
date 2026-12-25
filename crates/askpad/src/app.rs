@@ -18,6 +18,7 @@ use askpad_core::{
     local::{LocalStore, PREFERENCES_FILE, default_collections_dir},
     log::State,
     model::{Body, Collection, PartValue, Request},
+    oauth::Tokens,
     resolve::resolve_message,
     state,
     storage::{Error, Store},
@@ -54,6 +55,7 @@ use crate::{
     tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
     toasts::Toasts,
+    token_panel::{self, Pending},
     workspace::{Entry, Workspace},
 };
 
@@ -65,6 +67,7 @@ mod folders;
 mod locking;
 mod secrets;
 mod syncing;
+mod tokens;
 mod transfer;
 
 const SESSION_FILE: &str = "session.json";
@@ -175,6 +178,9 @@ pub struct App {
     is_started: bool,
     /// The user agreed to lose changes.
     may_quit: bool,
+    pending_tokens: Vec<Pending>,
+    /// For requests without a collection. They are never written.
+    loose_tokens: Arc<Tokens>,
 }
 
 impl App {
@@ -216,6 +222,8 @@ impl App {
             session_checked: Instant::now(),
             is_started: false,
             may_quit: false,
+            pending_tokens: Vec::new(),
+            loose_tokens: Arc::default(),
         })
     }
 
@@ -224,7 +232,7 @@ impl App {
             return;
         }
         self.guard_drafts(ui);
-        self.receive_responses();
+        self.receive_responses(ui);
         self.receive_paths(ui);
         self.receive_transfers();
         let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
@@ -448,6 +456,9 @@ impl App {
                 self.confirm_files(self.active);
                 self.send(true);
             }
+            Some(response_panel::Action::GetToken) => {
+                self.token_action(token_panel::Action::Get);
+            }
             None => {}
         }
     }
@@ -489,6 +500,7 @@ impl App {
                 let language = self.session.language;
                 self.code = Some(CodeWindow::new(request, context, language));
             }
+            Some(request_panel::Action::Token(action)) => self.token_action(action),
             Some(request_panel::Action::ChooseBodyFile) => {
                 self.dialogs.pick_file(ui.ctx(), Purpose::BodyFile { tab });
             }
@@ -501,6 +513,9 @@ impl App {
     }
 
     fn send(&mut self, force: bool) {
+        if self.asks_for_servers(force) {
+            return;
+        }
         let context = self.context(self.active);
         let root = self.tab().root().map(Path::to_owned);
         let entry = root.and_then(|root| self.workspace.entry(&root));
@@ -595,6 +610,9 @@ impl App {
             problem,
             scopes: Arc::new(scopes),
             cookies: entry.map(|entry| Arc::clone(&entry.cookies)),
+            tokens: Arc::clone(entry.map_or(&self.loose_tokens, |entry| &entry.tokens)),
+            environment: entry.and_then(|entry| entry.state.environment.clone()),
+            pending_tokens: self.pending_tokens.clone(),
             unconfirmed_files: state.unconfirmed_files,
         }
     }
@@ -989,6 +1007,9 @@ impl App {
             modal @ Modal::ImportPassword { .. } => self.open_import(ui.ctx(), modal),
             Modal::CloseChanged { tab, .. } => self.save(tab, true),
             Modal::Conflict { tab, close, .. } => self.write(tab, close, true),
+            Modal::TokenServers { tab, servers, next } => {
+                self.servers_confirmed(tab, &servers, next);
+            }
         }
     }
 
@@ -1346,7 +1367,7 @@ impl App {
         })
     }
 
-    fn receive_responses(&mut self) {
+    fn receive_responses(&mut self, ui: &Ui) {
         self.record_connections();
         while let Some(event) = self.engine.poll() {
             self.save_cookies();
@@ -1368,12 +1389,17 @@ impl App {
                                 let sent = self.tabs[index].sent.as_ref();
                                 let mut shown = Shown::new(*response, sent);
                                 shown.captured = captured;
+                                shown.is_token_refused =
+                                    shown.response.status == 401 && self.tabs[index].sent_token;
                                 ResponseState::Done(Box::new(shown))
                             }
                             Err(error) => ResponseState::Failed(error),
                         };
                     }
                 }
+                http::Event::LoginStarted { id, url } => self.login_started(ui, id, &url),
+                http::Event::TokenReceived { id, result } => self.token_received(id, result),
+                http::Event::TokensChanged => self.save_tokens(),
                 http::Event::Downloaded { id, result } => {
                     for tab in &mut self.tabs {
                         if tab.download == Some(id) {

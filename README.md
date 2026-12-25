@@ -29,6 +29,7 @@
 | **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth, images are shown, and server-sent events appear while they arrive |
 | **Variables** | `{{name}}` in the address, parameters, headers, auth and body, with environments |
 | **Folders** | Headers and auth for all requests of a folder or a collection |
+| **OAuth 2** | Client credentials, and a login in your browser (authorization code with PKCE). Tokens are renewed when you send |
 | **Certificates** | Client certificates (mutual TLS) per host, from PEM, PFX and P12 files |
 | **Flow** | Values from a response can go into a variable, for example a token after a login |
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
@@ -95,7 +96,7 @@ Email addresses, phone numbers, URLs and IP addresses are reserved for examples,
 
 ## Secrets and the password
 
-Secrets, client certificates, cookies, the history, deleted items and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
+Secrets, client certificates, access tokens, cookies, the history, deleted items and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
 
 For more protection, set a password under "⚙", "Protection of secrets…". Your secrets then need both the key store and the password, and askpad asks for it at the start. You can also continue without it: your collections work, but their secrets stay locked. You can remove the password at any time, and your secrets stay encrypted.
 
@@ -104,6 +105,17 @@ Some Linux systems have no key store. There, askpad needs a password.
 **Your secrets open only on this computer.** Another computer cannot open them, and neither can this one after its system was installed again, not even with the password. To move them, export your collections with their secrets. Nobody can recover a forgotten password or a lost key. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) has the details.
 
 Deleted requests, folders and environments can be restored under "⚙", "Deleted items…", but without the values of their secrets.
+
+## OAuth 2
+
+Choose "OAuth 2" under "Auth" of a request, a folder or a collection, and enter what your provider gave you. Variables work in all fields.
+
+- **Client credentials** is for programs. askpad gets a token when you send the first request.
+- **Login in the browser** is for people. Click "Get token" and log in. The provider must know the redirect address, `http://127.0.0.1:9876/callback` if you do not change it.
+
+"Auth" of a request shows whether there is a token and how long it is valid. If it has expired, the next request renews it. askpad never renews it in the background. Each environment has its own tokens, and you can delete them with "Forget token".
+
+Before askpad sends your login to a server for the first time, it asks you. It also asks when somebody who shares the collection changes the address.
 
 ## Client certificates
 
@@ -146,7 +158,7 @@ Use the "+" menu of the sidebar, or drop a file onto the window.
 | Bruno | A folder with `opencollection.yml` |
 | curl | Paste a command into the URL field |
 
-After an import, askpad lists what it could not take over, such as scripts. A request that sends a file from your computer asks before the first time.
+After an import, askpad lists what it could not take over, such as scripts. The settings of OAuth 2 are taken over, but you get your own token. A request that sends a file from your computer asks before the first time.
 
 Collections, folders and requests can be exported for askpad or for Postman (v2.1), which most other API clients can read too. The values of secrets are left out. For askpad, you can include them: the file is then encrypted with a password that you choose, and askpad asks for it during the import. This is also the way to move your secrets to another computer.
 

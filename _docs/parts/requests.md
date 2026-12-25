@@ -9,6 +9,7 @@
 | Splitting a typed address and building the final one | [url.rs](../../crates/askpad-core/src/url.rs) |
 | Sending, downloads, canceling | [http.rs](../../crates/askpad-core/src/http.rs) (`Engine`), [prepare.rs](../../crates/askpad-core/src/prepare.rs) |
 | Values taken from responses | [capture.rs](../../crates/askpad-core/src/capture.rs), `App::capture` in [app.rs](../../crates/askpad/src/app.rs) |
+| Tokens of OAuth 2 | [oauth/](../../crates/askpad-core/src/oauth/mod.rs) (`Tokens`, `TokenSource`), [token_panel.rs](../../crates/askpad/src/token_panel.rs), [app/tokens.rs](../../crates/askpad/src/app/tokens.rs) |
 | WebSocket | [socket.rs](../../crates/askpad-core/src/socket.rs), [socket_panel.rs](../../crates/askpad/src/socket_panel.rs) |
 | Server-sent events | [stream.rs](../../crates/askpad-core/src/stream.rs), the parser in [sse.rs](../../crates/askpad-core/src/sse.rs), [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) |
 | The log of a connection, and its limits | [log.rs](../../crates/askpad-core/src/log.rs), [message_list.rs](../../crates/askpad/src/message_list.rs) |
@@ -19,6 +20,17 @@
 **Sending.** `Tab::send` → `resolve` (settings of the collection and its folders from `App::context`, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
 
 **Auth and headers from outside.** The innermost folder wins, then the collection. `tab::Context::collection` has them merged, `inherited_auth` says where the auth comes from, and `problem` blocks sending and copying code if a folder cannot be read. `App::move_item` tells the user when a move changes them.
+
+**OAuth 2.** `Auth::OAuth2` only says how to get a token.
+
+- `prepare` puts `oauth::PLACEHOLDER` into the `Authorization` header and a `TokenSource` into `PreparedRequest::token`. `Tab::prepare` connects it with the tokens of the collection. A header that was typed by hand wins, and then there is no `TokenSource`.
+- `Trip::authorize` replaces the placeholder in the task of the engine, before the request is sent. `TokenSource::access` uses the known token, or gets a new one first. The call to the token server runs in a task of its own, so canceling the send does not lose a new refresh token. One lock per `Key` lets requests at the same time share one refresh.
+- A `Key` is a hash of the filled-in settings and the environment, so another environment or setting never gets the token.
+- A send never opens the browser. If a login is needed, the error has `NEEDS_LOGIN`, and the response shows "Get token". `Engine::get_token` does the login: `Event::LoginStarted` has the address for the browser, `Event::TokenReceived` is the end. `Event::TokensChanged` says that a send got a token that must be saved.
+- `Login` listens only on this computer, and only until the answer with the right `state`.
+- A login goes only to servers that the user confirmed (`TokenSource::unconfirmed`, `Tokens::allow`). The core checks it again, so a new way to send cannot forget it. The first click on "Get token" is enough for servers with https.
+- `Connection::post_form` uses the certificates of the request, but no cookies, and follows no redirect. Only `error` and `error_description` of an answer are shown, without the secrets that were sent.
+- After a 401, askpad only offers a new token. It never sends the request again by itself.
 
 **Client certificates.** `Tab::prepare` adds the ones that the request can use. See [certificates.md](certificates.md).
 

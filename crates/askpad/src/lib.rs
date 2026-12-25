@@ -26,5 +26,6 @@ mod tab;
 mod tab_bar;
 mod theme;
 mod toasts;
+mod token_panel;
 pub mod viewer;
 mod workspace;

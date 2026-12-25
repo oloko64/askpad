@@ -17,7 +17,7 @@
 
 **Settings of folders.** `Store::settings_for` returns the collection with the headers and auth of all folders around an item already merged (`Inherited`), so nothing else needs to know folders. It fails if one of them cannot be read, and then nothing is sent: the request would otherwise get the auth of something else.
 
-**Versions of files.** In memory, `version` is always `FORMAT_VERSION`. When a file is written, `Versioned::needed_version` in [model.rs](../../crates/askpad-core/src/model.rs) chooses the lowest one that is safe. A setting that older versions would remove or not understand needs `EXTENDED_VERSION`, so that they refuse to change the file. The test is `folders_keep_their_settings`.
+**Versions of files.** In memory, `version` is always `FORMAT_VERSION`. When a file is written, `Versioned::needed_version` in [model.rs](../../crates/askpad-core/src/model.rs) chooses the lowest one that is safe. A setting that older versions would remove or not understand needs `EXTENDED_VERSION`, so that they refuse to change the file. The tests are `folders_keep_their_settings` and `only_files_with_new_settings_get_a_higher_version`.
 
 **The trash.** `Store::delete` first saves the item in the [Trash](../../crates/askpad-core/src/trash.rs) and then removes its files. Without the key this fails and nothing is deleted. [app/deleted.rs](../../crates/askpad/src/app/deleted.rs) and [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) restore items.
 
@@ -50,6 +50,7 @@ In the user data folder (`LocalStore::for_user`), never shared:
 | `session.json` | Open tabs and drafts (`Session`) | Encrypted |
 | `collections/<id>.json` | Secrets, captured values, selected environment | Encrypted |
 | `cookies/<id>.json` | Cookies | Encrypted |
+| `tokens/<id>.json` | Access tokens and refresh tokens of OAuth 2, and the servers that may get a login (`Tokens`) | Encrypted |
 | `certificates/<id>.json` | Client certificates with their keys | Encrypted |
 | `history/<id>/` | Sent requests and their responses | Encrypted |
 | `trash/` | Deleted requests, folders and environments (`Packed`) | Encrypted |

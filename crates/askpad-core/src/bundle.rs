@@ -639,6 +639,13 @@ mod tests {
         for bundle in [
             with_folder(Vec::new(), Auth::None),
             with_folder(vec![KeyValue::new("a", "b")], Auth::Inherit),
+            Bundle {
+                items: vec![Item::Request(Box::new(Request {
+                    auth: Auth::OAuth2(Box::default()),
+                    ..Request::default()
+                }))],
+                ..Bundle::default()
+            },
         ] {
             assert_eq!(version(&bundle), 3);
             assert_eq!(import::read(&bundle.to_json()).unwrap().bundle, bundle);

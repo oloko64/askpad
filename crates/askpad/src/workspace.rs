@@ -12,6 +12,7 @@ use askpad_core::{
     cookies::Jar,
     local::LocalStore,
     model::Request,
+    oauth::Tokens,
     state::{self, State},
     storage::{Error, Store},
 };
@@ -23,6 +24,7 @@ pub struct Entry {
     pub store: Result<Store, Error>,
     pub state: State,
     pub cookies: Arc<Jar>,
+    pub tokens: Arc<Tokens>,
     /// Empty while they are locked.
     pub certificates: Arc<Vec<Certificate>>,
     pub is_open: bool,
@@ -42,11 +44,19 @@ impl Entry {
         }
     }
 
+    pub fn save_tokens(&self, local: &LocalStore) -> io::Result<()> {
+        match &self.store {
+            Ok(store) => self.tokens.save(local, store.id()),
+            Err(_) => Ok(()),
+        }
+    }
+
     pub fn load(root: PathBuf, local: &LocalStore) -> Self {
         let mut entry = Self {
             store: Store::load(&root),
             state: State::default(),
             cookies: Arc::default(),
+            tokens: Arc::default(),
             certificates: Arc::default(),
             root,
             is_open: true,
@@ -63,6 +73,7 @@ impl Entry {
             .load(&state::file_name(store.id()))
             .unwrap_or_default();
         self.certificates = Arc::new(certificates::load(local, store.id()));
+        self.tokens = Arc::new(Tokens::load(local, store.id()));
         let cookies = local.load(&cookie_file(store.id()));
         self.cookies = Arc::new(cookies.map_or_else(Jar::default, |saved| Jar::load(&saved)));
     }

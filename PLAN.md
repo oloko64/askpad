@@ -204,7 +204,7 @@ This is too large for one change. Each milestone ends with an app that works and
 ## Out of scope
 
 - Scripts, assertions and a collection runner. Response-to-variable covers the common login case.
-- OAuth 2 flows, client certificates, AWS signatures, and a custom proxy setting. The system proxy works.
+- AWS signatures and a custom proxy setting. The system proxy works. Client certificates and OAuth 2 came after version 1, but without the password and implicit grants, which are not safe enough.
 - gRPC, GraphQL schema browsing and completion, and GraphQL subscriptions.
 - Accounts, cloud sync and team features. Git covers sharing, only with a click.
 - OpenAPI import. It is the best candidate for after v1.

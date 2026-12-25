@@ -239,6 +239,12 @@ impl Scan {
             Auth::Bearer { token } => self.secret("Bearer token", token),
             Auth::Basic { password, .. } => self.secret("Password", password),
             Auth::ApiKey { value, .. } => self.secret("API key", value),
+            Auth::OAuth2(settings) => {
+                self.secret("Client secret", &settings.client_secret);
+                self.text("Token address", &settings.token_url);
+                self.text("Login address", &settings.authorization_url);
+                self.rows("Token parameter", &settings.extra);
+            }
         }
     }
 
@@ -373,7 +379,7 @@ fn is_literal(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Capture, CaptureSource, Message, Part};
+    use crate::model::{Capture, CaptureSource, Message, OAuth2, Part};
 
     fn fields(path: &str, value: &impl serde::Serialize) -> Vec<String> {
         let text = serde_json::to_string_pretty(value).unwrap();
@@ -603,6 +609,22 @@ mod tests {
             password: "hunter2".into(),
         };
         assert_eq!(fields("api/collection.json", &collection), ["Password"]);
+    }
+
+    #[test]
+    fn a_client_secret_is_found() {
+        let auth = |secret: &str, key: &str| {
+            in_request(|request| {
+                request.auth = Auth::OAuth2(Box::new(OAuth2 {
+                    client_secret: secret.into(),
+                    extra: vec![KeyValue::new("api_key", key)],
+                    ..OAuth2::default()
+                }));
+            })
+        };
+        assert_eq!(auth("{{secret}}", "{{key}}"), [""; 0]);
+        let found = ["Client secret", "Token parameter \"api_key\""];
+        assert_eq!(auth("hunter2", "hunter3"), found);
     }
 
     #[test]

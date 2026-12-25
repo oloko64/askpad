@@ -1522,6 +1522,34 @@ mod tests {
     }
 
     #[test]
+    fn only_files_with_new_settings_get_a_higher_version() {
+        let Fixture {
+            dir: _dir,
+            mut store,
+        } = fixture();
+        let version = |path: &Path| {
+            let text = fs::read_to_string(path).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["version"].clone()
+        };
+        let oauth2 = Auth::OAuth2(Box::default());
+        let request = Request {
+            auth: oauth2.clone(),
+            ..named("new")
+        };
+        let new = store.create_request(TOP.as_ref(), &request).unwrap();
+        let old = store.create_request(TOP.as_ref(), &named("old")).unwrap();
+        assert_eq!(version(&store.requests_dir().join(&new)), 2);
+        assert_eq!(version(&store.requests_dir().join(&old)), 1);
+        assert_eq!(store.request(&new).unwrap().value, request);
+
+        let file = store.root().join(COLLECTION_FILE);
+        assert_eq!(version(&file), 1);
+        let change = |collection: &mut Collection| collection.auth = oauth2;
+        store.update_collection(change).unwrap();
+        assert_eq!(version(&file), 2);
+    }
+
+    #[test]
     fn paths_cannot_leave_the_collection() {
         let Fixture { dir, mut store } = fixture();
         for path in ["../../evil.json", "/tmp/evil.json", "a/../../evil.json"] {

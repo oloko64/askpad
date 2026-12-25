@@ -5,14 +5,14 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    Notes, Parent, as_text, content_type, drop_content_type, is_set, list, map_auth, map_request,
-    map_settings, path_params, percent_decoded, text, text_body,
+    Notes, Parent, as_text, content_type, drop_content_type, finish_oauth2, is_set, list, map_auth,
+    map_request, map_settings, path_params, percent_decoded, text, text_body,
 };
 use crate::{
     bundle::{Bundle, Converted, Item, Settings, or_untitled},
     model::{
-        ApiKeyPlacement, Auth, Body, Environment, KeyValue, Message, Part, PartValue, Request,
-        Variable,
+        ApiKeyPlacement, Auth, Body, ClientAuth, Environment, Grant, KeyValue, Message, OAuth2,
+        Part, PartValue, Request, Variable,
     },
     url::split_query,
 };
@@ -409,6 +409,9 @@ fn auth(json: &Value, place: &str, notes: &mut Notes) -> Option<Auth> {
                 placement: ApiKeyPlacement::Header,
             },
         },
+        "oauth2" if !value("accessTokenUrl").is_empty() => {
+            oauth2(json, place, notes).map_or(Auth::None, Auth::OAuth2)
+        }
         "oauth2" if !value("accessToken").is_empty() => {
             notes.add("OAuth 2 settings (the current token was kept)", place);
             Auth::Bearer {
@@ -420,6 +423,40 @@ fn auth(json: &Value, place: &str, notes: &mut Notes) -> Option<Auth> {
             Auth::None
         }
     })
+}
+
+/// `None` for a way to get a token that askpad does not have.
+fn oauth2(json: &Value, place: &str, notes: &mut Notes) -> Option<Box<OAuth2>> {
+    let value = |key: &str| text(json, key);
+    let grant = match &*value("grantType") {
+        "client_credentials" => Grant::ClientCredentials,
+        "" | "authorization_code" => Grant::AuthorizationCode,
+        other => {
+            notes.add(format!("OAuth 2 with the grant {other}"), place);
+            return None;
+        }
+    };
+    let extra = ["audience", "resource"].map(|name| KeyValue::new(name, value(name)));
+    let mut settings = OAuth2 {
+        grant,
+        token_url: value("accessTokenUrl"),
+        authorization_url: value("authorizationUrl"),
+        client_id: value("clientId"),
+        client_secret: value("clientSecret"),
+        scope: value("scope"),
+        client_auth: if is_set(json, "credentialsInBody") {
+            ClientAuth::Body
+        } else {
+            ClientAuth::Basic
+        },
+        redirect_url: value("redirectUrl"),
+        extra: extra
+            .into_iter()
+            .filter(|row| !row.value.is_empty())
+            .collect(),
+    };
+    finish_oauth2(&mut settings, place, notes);
+    Some(Box::new(settings))
 }
 
 /// Turns `{{ _.name }}` into `{{name}}` and the tags that askpad knows into
@@ -904,6 +941,38 @@ environments:
         assert_eq!(read(json!({ "type": "ntlm" })), Some(Auth::None));
         assert_eq!(read(json!({})), None);
         assert_eq!(notes.into_lines(), ["Auth of the type ntlm: a"]);
+    }
+
+    #[test]
+    fn oauth2_settings_are_kept() {
+        let json = json!({
+            "type": "oauth2",
+            "grantType": "authorization_code",
+            "accessTokenUrl": "https://a.io/token",
+            "authorizationUrl": "https://a.io/authorize",
+            "clientId": "me",
+            "clientSecret": "{{ _.secret }}",
+            "credentialsInBody": true,
+            "audience": "x",
+            "resource": "",
+            "redirectUrl": "http://localhost:7000/cb",
+            "usePkce": false,
+        });
+        let mut notes = Notes::default();
+        let expected = OAuth2 {
+            grant: Grant::AuthorizationCode,
+            token_url: "https://a.io/token".into(),
+            authorization_url: "https://a.io/authorize".into(),
+            client_id: "me".into(),
+            client_secret: "{{ _.secret }}".into(),
+            client_auth: ClientAuth::Body,
+            redirect_url: "http://localhost:7000/cb".into(),
+            extra: vec![KeyValue::new("audience", "x")],
+            ..OAuth2::default()
+        };
+        let found = auth(&json, "a", &mut notes);
+        assert_eq!(found, Some(Auth::OAuth2(Box::new(expected))));
+        assert_eq!(notes.into_lines(), [""; 0]);
     }
 
     #[test]

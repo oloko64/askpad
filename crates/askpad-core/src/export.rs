@@ -13,7 +13,10 @@ use uuid::Uuid;
 use crate::{
     bundle::{Bundle, Converted, Encrypted, Item},
     import::common::{Notes, map_request, map_variables},
-    model::{ApiKeyPlacement, Auth, Body, Environment, KeyValue, PartValue, Request, Variable},
+    model::{
+        ApiKeyPlacement, Auth, Body, ClientAuth, Environment, Grant, KeyValue, PartValue, Request,
+        Variable,
+    },
     resolve::{active_rows, add_headers},
     url::encode_pairs,
     vault,
@@ -390,6 +393,54 @@ fn auth(auth: &Auth) -> Option<Value> {
             };
             settings("apikey", &[("key", name), ("value", value), ("in", place)])
         }
+        Auth::OAuth2(own) => {
+            let (grant, is_login) = match own.grant {
+                Grant::ClientCredentials => ("client_credentials", false),
+                Grant::AuthorizationCode => ("authorization_code_with_pkce", true),
+            };
+            let place = match own.client_auth {
+                ClientAuth::Basic => "header",
+                ClientAuth::Body => "body",
+            };
+            let mut pairs = vec![
+                ("grant_type", grant),
+                ("accessTokenUrl", &*own.token_url),
+                ("clientId", &own.client_id),
+                ("clientSecret", &own.client_secret),
+                ("scope", &own.scope),
+                ("client_authentication", place),
+                ("addTokenTo", "header"),
+            ];
+            if is_login {
+                pairs.extend([
+                    ("authUrl", &*own.authorization_url),
+                    ("redirect_uri", &own.redirect_url),
+                    ("challengeAlgorithm", "S256"),
+                ]);
+            }
+            let mut json = settings("oauth2", &pairs);
+            let mut add = |key: &str, place: &str| {
+                let rows = own.extra.iter().map(|row| {
+                    json!({
+                        "key": row.name,
+                        "value": row.value,
+                        "enabled": row.enabled,
+                        "send_as": place,
+                    })
+                });
+                let rows: Value = rows.collect();
+                if let Some(list) = json["oauth2"].as_array_mut() {
+                    list.push(json!({ "key": key, "value": rows, "type": "any" }));
+                }
+            };
+            if !own.extra.is_empty() {
+                add("tokenRequestParams", "request_body");
+                if is_login {
+                    add("authRequestParams", "request_url");
+                }
+            }
+            json
+        }
     })
 }
 
@@ -455,7 +506,7 @@ mod tests {
     use crate::{
         bundle::Settings,
         import,
-        model::{Message, Part},
+        model::{Message, OAuth2, Part},
     };
 
     fn converted(items: Vec<Item>, settings: Settings) -> Converted {
@@ -651,6 +702,40 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    #[test]
+    fn oauth2_is_written_for_postman() {
+        for grant in [Grant::ClientCredentials, Grant::AuthorizationCode] {
+            let is_login = grant == Grant::AuthorizationCode;
+            let mut settings = OAuth2 {
+                grant,
+                token_url: "https://a.io/token".into(),
+                client_id: "me".into(),
+                client_secret: "{{secret}}".into(),
+                scope: "read".into(),
+                client_auth: ClientAuth::Body,
+                extra: vec![KeyValue::new("audience", "x")],
+                ..OAuth2::default()
+            };
+            if is_login {
+                settings.authorization_url = "https://a.io/authorize".into();
+                settings.redirect_url = "http://127.0.0.1:7000/cb".into();
+            }
+            let auth = Auth::OAuth2(Box::new(settings));
+            let bundle = converted(
+                Vec::new(),
+                Settings {
+                    auth: auth.clone(),
+                    ..Settings::default()
+                },
+            );
+            let (text, notes) = postman_collection(bundle, "Api");
+            assert_eq!(notes, [""; 0]);
+            let read = import::read(&text).unwrap();
+            assert_eq!(read.bundle.collection.unwrap().auth, auth);
+            assert_eq!(read.notes, [""; 0]);
+        }
     }
 
     #[test]

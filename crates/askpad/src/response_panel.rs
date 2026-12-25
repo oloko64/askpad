@@ -7,6 +7,7 @@ use askpad_core::{
         MAX_BODY_BYTES, MAY_NEED_CERTIFICATE, NEEDS_CERTIFICATE, REFUSES_CERTIFICATE, Response,
     },
     model::{Body, Request},
+    oauth::NEEDS_LOGIN,
     sync::leaks::is_secret_header,
     variables::Source,
 };
@@ -39,6 +40,8 @@ pub struct Shown {
     image: Option<Result<PictureView, String>>,
     /// What happened to the variables that are taken from the response.
     pub captured: Vec<(String, Result<Source, String>)>,
+    /// The server did not accept the token of OAuth 2.
+    pub is_token_refused: bool,
     /// Servers report the errors of GraphQL with the status 200.
     graphql_errors: usize,
     /// The text that is searched, while the search bar is open.
@@ -70,6 +73,7 @@ impl Shown {
             viewers,
             image: image.map(|image| image.map(PictureView::new)),
             captured: Vec::new(),
+            is_token_refused: false,
             graphql_errors,
             search: None,
             focus_search: false,
@@ -99,6 +103,7 @@ pub enum Action {
     Save,
     Download,
     SendAnyway,
+    GetToken,
 }
 
 /// Shows why there is no response, and what can help.
@@ -146,7 +151,16 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         }
         ResponseState::Failed(error) => {
             failure(ui, error);
-            None
+            let mut action = None;
+            if error.contains(NEEDS_LOGIN) {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    if ui.button("Get token").clicked() {
+                        action = Some(Action::GetToken);
+                    }
+                });
+            }
+            action
         }
         ResponseState::Blocked(problems) => {
             let mut action = None;
@@ -268,6 +282,15 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
         }
     });
 
+    if shown.is_token_refused {
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::warning(dark), "The token was refused");
+            // Sending again is left to the user, because it can change something twice.
+            if ui.button("Get a new token").clicked() {
+                action = Some(Action::GetToken);
+            }
+        });
+    }
     captures(ui, &shown.captured);
     let mut close_search = false;
     match shown.section {

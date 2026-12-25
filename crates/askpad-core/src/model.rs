@@ -177,9 +177,96 @@ pub enum Auth {
         #[serde(default)]
         placement: ApiKeyPlacement,
     },
+    #[serde(rename = "oauth2")]
+    OAuth2(Box<OAuth2>),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Grant {
+    #[default]
+    ClientCredentials,
+    /// With PKCE. The user logs in with the browser.
+    AuthorizationCode,
+}
+
+/// How the client ID and the client secret are sent to the token server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientAuth {
+    #[default]
+    Basic,
+    Body,
+}
+
+/// How to get a token. The tokens themselves are in [`crate::oauth::Tokens`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OAuth2 {
+    pub grant: Grant,
+    pub token_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub authorization_url: String,
+    pub client_id: String,
+    /// Empty for clients that have none, which is common with PKCE.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub client_auth: ClientAuth,
+    /// An address on this computer, where askpad waits for the end of the login.
+    pub redirect_url: String,
+    /// Such as `audience` or `resource`, which some servers need.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<KeyValue>,
+}
+
+impl Default for OAuth2 {
+    fn default() -> Self {
+        Self {
+            grant: Grant::default(),
+            token_url: String::new(),
+            authorization_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            scope: String::new(),
+            client_auth: ClientAuth::default(),
+            redirect_url: "http://127.0.0.1:9876/callback".into(),
+            extra: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for OAuth2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2")
+            .field("grant", &self.grant)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &shown(&self.client_secret))
+            .field("extra", &self.extra)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A text that can be a secret, for debug output. A variable is fine, and helps to find a
+/// mistake.
+fn shown(text: &str) -> &str {
+    if !text.is_empty() && references(text).is_empty() {
+        "Hidden"
+    } else {
+        text
+    }
 }
 
 impl Auth {
+    fn needed_version(&self) -> u32 {
+        match self {
+            Self::OAuth2(_) => EXTENDED_VERSION,
+            _ => FORMAT_VERSION,
+        }
+    }
+
     pub fn is_inherited(&self) -> bool {
         *self == Self::Inherit
     }
@@ -187,19 +274,14 @@ impl Auth {
 
 impl fmt::Debug for Auth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // A variable is fine, and helps to find a mistake.
-        let show = |text: &str| {
-            let is_hidden = !text.is_empty() && references(text).is_empty();
-            (if is_hidden { "Hidden" } else { text }).to_owned()
-        };
         match self {
             Self::Inherit => f.write_str("Inherit"),
             Self::None => f.write_str("None"),
-            Self::Bearer { token } => f.debug_tuple("Bearer").field(&show(token)).finish(),
+            Self::Bearer { token } => f.debug_tuple("Bearer").field(&shown(token)).finish(),
             Self::Basic { username, password } => f
                 .debug_tuple("Basic")
-                .field(&show(username))
-                .field(&show(password))
+                .field(&shown(username))
+                .field(&shown(password))
                 .finish(),
             Self::ApiKey {
                 name,
@@ -208,9 +290,10 @@ impl fmt::Debug for Auth {
             } => f
                 .debug_tuple("ApiKey")
                 .field(name)
-                .field(&show(value))
+                .field(&shown(value))
                 .field(placement)
                 .finish(),
+            Self::OAuth2(settings) => settings.fmt(f),
         }
     }
 }
@@ -400,6 +483,10 @@ impl Versioned for Request {
     fn version_mut(&mut self) -> &mut u32 {
         &mut self.version
     }
+
+    fn needed_version(&self) -> u32 {
+        self.auth.needed_version()
+    }
 }
 
 impl Default for Request {
@@ -465,6 +552,10 @@ pub struct Collection {
 impl Versioned for Collection {
     fn version_mut(&mut self) -> &mut u32 {
         &mut self.version
+    }
+
+    fn needed_version(&self) -> u32 {
+        self.auth.needed_version()
     }
 }
 

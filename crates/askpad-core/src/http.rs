@@ -17,9 +17,9 @@ use std::{
 use reqwest::{
     Client, RequestBuilder, StatusCode,
     header::{
-        ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
-        HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL,
-        TRANSFER_ENCODING, USER_AGENT,
+        ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+        COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION,
+        SEC_WEBSOCKET_PROTOCOL, TRANSFER_ENCODING, USER_AGENT,
     },
     multipart::{Form, Part},
     redirect::Policy,
@@ -27,13 +27,16 @@ use reqwest::{
 use tokio::{io::AsyncWriteExt, runtime::Runtime, task::AbortHandle};
 use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{
     VERSION,
-    certificates::Identity,
+    certificates::{Candidates, Identity},
     cookies::Jar,
     decode,
     document::{Document, Syntax},
+    model::Options,
+    oauth::TokenSource,
     picture::{self, Picture},
     prepare::{PreparedBody, PreparedPartValue, PreparedRequest},
     socket::Socket,
@@ -61,6 +64,8 @@ const CERTIFICATE_ALERTS: [&str; 9] = [
     "UnknownCA",
 ];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_TOKEN_BYTES: usize = 1024 * 1024;
 
 /// Identifies one send. Every send gets a new one, so a late answer can be told
 /// apart from the current one.
@@ -79,6 +84,16 @@ pub enum Event {
         id: SendId,
         result: Result<u64, String>,
     },
+    /// The address that must be opened in the browser for [`Engine::get_token`].
+    LoginStarted { id: SendId, url: String },
+    /// The end of [`Engine::get_token`].
+    TokenReceived {
+        id: SendId,
+        result: Result<(), String>,
+    },
+    /// Tokens changed as a part of a send and must be saved. Can arrive after it was
+    /// canceled.
+    TokensChanged,
 }
 
 #[derive(Clone)]
@@ -346,6 +361,26 @@ impl Engine {
         socket
     }
 
+    /// Gets a new token, whether there is one or not. The login in the browser is a part of
+    /// it, if the settings ask for one.
+    pub fn get_token(
+        &mut self,
+        source: TokenSource,
+        options: &Options,
+        certificates: Candidates,
+    ) -> SendId {
+        let connection = Connection {
+            clients: self.clients.clone(),
+            verify_certificates: options.verify_certificates,
+            certificates,
+        };
+        self.spawn(move |id, reporter| async move {
+            let open = |url| reporter.send(Event::LoginStarted { id, url });
+            let result = source.obtain(connection, open).await;
+            reporter.send(Event::TokenReceived { id, result });
+        })
+    }
+
     /// Closes kept connections and forgets their certificates. Running requests go on.
     pub fn forget_clients(&mut self) {
         self.clients = Clients::default();
@@ -365,6 +400,7 @@ impl Engine {
             http1_only,
             redirects: 0,
             request,
+            reporter: self.reporter(),
         }
     }
 
@@ -383,12 +419,17 @@ impl Engine {
     pub fn poll(&mut self) -> Option<Event> {
         loop {
             let event = self.receiver.try_recv().ok()?;
-            // A stream is stopped with its handle from now on.
-            let (Event::Finished { id, .. }
-            | Event::Streaming { id, .. }
-            | Event::Downloaded { id, .. }) = &event;
             // A canceled send may already have put its event in the queue.
-            if self.running.remove(id).is_some() {
+            let is_wanted = match &event {
+                Event::TokensChanged => true,
+                Event::LoginStarted { id, .. } => self.is_running(*id),
+                // A stream is stopped with its handle from now on.
+                Event::Finished { id, .. }
+                | Event::Streaming { id, .. }
+                | Event::Downloaded { id, .. }
+                | Event::TokenReceived { id, .. } => self.running.remove(id).is_some(),
+            };
+            if is_wanted {
                 return Some(event);
             }
         }
@@ -400,18 +441,22 @@ impl Engine {
     {
         self.next_id += 1;
         let id = SendId(self.next_id);
-        let reporter = Reporter {
-            sender: self.sender.clone(),
-            wake: Arc::clone(&self.wake),
-        };
         let runtime = self.runtime.as_ref().expect("runtime lives until drop");
-        let handle = runtime.spawn(task(id, reporter));
+        let handle = runtime.spawn(task(id, self.reporter()));
         self.running.insert(id, handle.abort_handle());
         id
+    }
+
+    fn reporter(&self) -> Reporter {
+        Reporter {
+            sender: self.sender.clone(),
+            wake: Arc::clone(&self.wake),
+        }
     }
 }
 
 /// Puts events into the queue of the engine.
+#[derive(Clone)]
 struct Reporter {
     sender: Sender<Event>,
     wake: Wake,
@@ -471,9 +516,28 @@ pub(crate) struct Trip {
     accept_encoding: HeaderValue,
     http1_only: bool,
     redirects: usize,
+    reporter: Reporter,
 }
 
 impl Trip {
+    /// Puts the token into the request, if it needs one. This can take a call to the token
+    /// server.
+    pub async fn authorize(&mut self) -> Result<(), String> {
+        let Some(source) = self.request.token.take() else {
+            return Ok(());
+        };
+        let connection = Connection {
+            clients: self.clients.clone(),
+            verify_certificates: self.request.options.verify_certificates,
+            certificates: self.request.certificates.clone(),
+        };
+        let reporter = self.reporter.clone();
+        let changed = move || reporter.send(Event::TokensChanged);
+        let token = source.access(connection, changed).await?;
+        self.request.set_token(&token);
+        Ok(())
+    }
+
     fn is_guided(&self) -> bool {
         !self.request.certificates.is_empty()
     }
@@ -556,6 +620,60 @@ impl Trip {
     }
 }
 
+/// The way to a token server. It has no cookies, and follows no redirect, which would take
+/// the login to another server.
+pub(crate) struct Connection {
+    clients: Clients,
+    verify_certificates: bool,
+    certificates: Candidates,
+}
+
+pub(crate) struct FormAnswer {
+    pub status: u16,
+    pub body: Zeroizing<Vec<u8>>,
+}
+
+impl Connection {
+    pub async fn post_form(
+        &self,
+        url: Url,
+        authorization: Option<Zeroizing<String>>,
+        body: Zeroizing<String>,
+    ) -> Result<FormAnswer, String> {
+        let certificate = self.certificates.choose(&url);
+        let options = ClientOptions {
+            follow_redirects: false,
+            verify_certificates: self.verify_certificates,
+            http1_only: false,
+            jar: None,
+            certificate: certificate.map(Identity::id),
+        };
+        let client = self.clients.get(options, None, certificate)?;
+        let mut request = client
+            .post(url)
+            .timeout(TOKEN_TIMEOUT)
+            .header(USER_AGENT, format!("askpad/{VERSION}"))
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body.as_bytes().to_vec());
+        if let Some(authorization) = authorization {
+            request = request.header(AUTHORIZATION, authorization.as_str());
+        }
+        let answer = request.send().await;
+        let mut answer = answer.map_err(|error| describe(&error))?;
+        let status = answer.status().as_u16();
+        let mut body = Zeroizing::new(Vec::new());
+        while let Some(chunk) = answer.chunk().await.map_err(|error| describe(&error))? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_TOKEN_BYTES {
+                return Err("The answer of the token server is too long".into());
+            }
+        }
+        Ok(FormAnswer { status, body })
+    }
+}
+
 enum Answer {
     Whole(Box<Response>),
     /// The response without its body, which follows.
@@ -563,6 +681,7 @@ enum Answer {
 }
 
 async fn fetch(mut trip: Trip) -> Result<Answer, String> {
+    trip.authorize().await?;
     let start = Instant::now();
     let mut response = trip.send().await?;
     let first_byte = start.elapsed();
@@ -690,6 +809,7 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> String {
 
 async fn download(mut trip: Trip, path: &Path) -> Result<u64, String> {
     let file_error = |error: std::io::Error| format!("Could not write {}: {error}", path.display());
+    trip.authorize().await?;
     let mut response = trip.send().await?;
     let mut file = tokio::fs::File::create(path).await.map_err(file_error)?;
     let mut written = 0;
