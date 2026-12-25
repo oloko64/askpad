@@ -1,25 +1,39 @@
+<div align="center">
+
+<img src="assets/icon.svg" width="112" alt="">
+
 # askpad
 
-A small desktop API client. No account, no cloud, and your requests are plain JSON files that you own.
+**A small desktop API client. No account, no cloud, and your requests are plain JSON files that you own.**
+
+[Install](#install) · [Features](#features) · [Share with Git](#share-collections-with-git) · [Security](SECURITY.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dark.png">
-  <img src="docs/light.png" alt="A list of collections, a GET request with parameters, and its JSON response">
+  <img src="docs/light.png" width="900" alt="A list of collections, a GET request with parameters, and its JSON response">
 </picture>
+
+</div>
+
+## Why askpad
+
+- **Your files.** One folder per collection and one readable JSON file per request. Copy them, compare them, or keep them in Git.
+- **Your secrets stay with you.** Their values are never written to those files, and a password can encrypt them on your computer.
+- **Nothing happens behind your back.** No telemetry and no update check. It sends, pulls and pushes only when you ask for it. By itself, it only asks your Git remote for news, if you set one up.
+- **Native and small.** It is written in Rust, without a browser inside.
 
 ## Features
 
-- HTTP, GraphQL and WebSocket requests
-- All collections in a folder that you choose, as files that work well with Git
-- Pull and push that folder with a click, with a check for secrets before every push
-- An optional password that encrypts your secrets
-- Dark and light theme
-- `{{variables}}` in the address, parameters, headers, auth and body
-- Values from a response can go into a variable, for example a token after a login
-- Copy a request as curl, JavaScript, Python, Rust or Go
-- Import from Postman, Insomnia, Bruno and curl, and export for Postman
-- Cookies and a history per collection
-- Large responses stay smooth
+| | |
+|---|---|
+| **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth |
+| **Variables** | `{{name}}` in the address, parameters, headers, auth and body, with environments |
+| **Flow** | Values from a response can go into a variable, for example a token after a login |
+| **Code** | Copy a request as curl, JavaScript, Python, Rust or Go |
+| **Import and export** | Postman, Insomnia, Bruno and curl in, Postman out |
+| **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |
+| **Privacy** | An optional password that encrypts secrets, cookies, the history and open tabs |
+| **Comfort** | Dark and light theme, tabs that survive a restart, cookies and a history per collection |
 
 ## Install
 
@@ -76,6 +90,11 @@ askpad shows every collection in one folder, which you choose under "⚙", "Coll
 1. Click "Start Git…" below the list of collections, and paste the address of an empty repository. If the folder is a repository already, askpad finds it.
 2. "Push" shows the changed files and everything that looks like a secret. Nothing is sent before you confirm.
 3. "Pull" gets the changes of others.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/push-dark.png">
+  <img src="docs/push-light.png" width="520" alt="The window before a push warns about a token in a request">
+</picture>
 
 askpad looks for new changes at the start and when you come back to the window, but it never pulls or pushes by itself. The values of secrets are never part of the files. Values of other variables are, so mark a variable as secret if others must not see it.
 

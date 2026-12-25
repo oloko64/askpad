@@ -1,6 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <rect x="16" y="16" width="224" height="224" rx="52" fill="#336fc4"/>
-  <rect x="56" y="60" width="144" height="110" rx="24" fill="#fff"/>
-  <path d="M84 160v46l46-46z" fill="#fff" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>
-  <path d="M88 98h80M88 132h48" stroke="#336fc4" stroke-width="16" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4f8df0"/>
+      <stop offset="1" stop-color="#2a4fb8"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#back)"/>
+  <path d="M80 52h96a32 32 0 0 1 32 32v66a32 32 0 0 1-32 32h-46l-37 32a6 6 0 0 1-10-5v-27h-3a32 32 0 0 1-32-32V84a32 32 0 0 1 32-32z" fill="#fff"/>
+  <g fill="none" stroke="#2f5fc9" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M106 82h-4a12 12 0 0 0-12 12v11a12 12 0 0 1-12 12a12 12 0 0 1 12 12v11a12 12 0 0 0 12 12h4"/>
+    <path d="M150 82h4a12 12 0 0 1 12 12v11a12 12 0 0 0 12 12a12 12 0 0 0-12 12v11a12 12 0 0 1-12 12h-4"/>
+  </g>
+  <circle cx="128" cy="117" r="12" fill="#f2a33a"/>
 </svg>
