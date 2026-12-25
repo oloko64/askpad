@@ -1232,6 +1232,89 @@ fn a_filter_shows_a_part_of_the_response() {
 }
 
 #[test]
+fn headers_are_readable() {
+    let long_name = format!("x-{}", "long-name-".repeat(12));
+    let sources = ["https://images.example.com"; 12].join(" ");
+    let cookie = format!("session={}", "abcdef ".repeat(30).trim());
+    let response = ResponseTemplate::new(200)
+        .insert_header("access-control-expose-headers", "same-site")
+        .insert_header("content-security-policy", sources.as_str())
+        .insert_header("set-cookie", cookie.as_str())
+        .insert_header(long_name.as_str(), "value-of-long")
+        .insert_header("x-last", "end");
+    let (_runtime, server) = server(response);
+    let mut harness = harness();
+    harness.set_size(eframe::egui::Vec2::new(1200.0, 760.0));
+    harness.run();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.get_by_label_contains("Headers ").click();
+    harness.run();
+    for shown_cookie in ["••••••••", &cookie] {
+        let mut rows = [
+            ("access-control-expose-headers", "same-site"),
+            ("content-security-policy", &sources),
+            ("set-cookie", shown_cookie),
+            (&long_name, "value-of-long"),
+            ("x-last", "end"),
+        ]
+        .map(|(name, value)| [name, value].map(|text| harness.get_by_label(text).rect()));
+        let is_one_line = |rect: eframe::egui::Rect| rect.height() < 20.0;
+        assert!(
+            is_one_line(rows[0][0]) && is_one_line(rows[1][0]),
+            "{rows:?}"
+        );
+        // The rest wraps, so that everything stays in the window.
+        assert!(
+            !is_one_line(rows[1][1]) && !is_one_line(rows[3][0]),
+            "{rows:?}"
+        );
+        for [name, value] in rows {
+            assert!(
+                name.right() < value.left() && value.right() < 1200.0,
+                "{name:?} {value:?}"
+            );
+            let difference = name.top() - value.top();
+            assert!(difference.abs() < 3.0, "{name:?} {value:?}");
+        }
+        rows.sort_by(|a, b| a[0].top().total_cmp(&b[0].top()));
+        for pair in rows.windows(2) {
+            let end = pair[0][0].bottom().max(pair[0][1].bottom());
+            let next = pair[1][0].top().min(pair[1][1].top());
+            assert!(end <= next, "rows overlap: {pair:?}");
+        }
+        if shown_cookie != cookie {
+            click(&mut harness, "Show set-cookie");
+        }
+    }
+}
+
+#[test]
+fn the_response_fits_into_every_window() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("the body"));
+    for (width, height) in [
+        (720.0, 420.0),
+        (720.0, 800.0),
+        (1000.0, 760.0),
+        (1200.0, 760.0),
+    ] {
+        let mut harness = harness();
+        harness.set_size(eframe::egui::Vec2::new(width, height));
+        harness.run();
+        request(&mut harness).url = server.uri();
+        click(&mut harness, "Send");
+        wait_for(&mut harness, "200 OK");
+        harness.run();
+        let body = harness.get_by_label("the body").rect();
+        assert!(body.height() > height * 0.2, "{width}x{height}: {body:?}");
+        // The smallest window with the largest text.
+        harness.set_size(eframe::egui::Vec2::new(240.0, 140.0));
+        harness.run();
+    }
+}
+
+#[test]
 fn only_json_has_a_filter() {
     let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("plain text"));
     let mut harness = harness();

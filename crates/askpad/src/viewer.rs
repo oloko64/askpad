@@ -393,13 +393,13 @@ impl Viewer {
     }
 
     fn vertical_bar(&mut self, ui: &Ui, id: Id, rect: Rect, visible_rows: f64, max_top: f64) {
-        if max_top <= 0.0 {
-            return;
-        }
         let track = Rect::from_min_max(
             Pos2::new(rect.right() - BAR_SIZE, rect.top()),
             Pos2::new(rect.right(), rect.bottom() - BAR_SIZE),
         );
+        if max_top <= 0.0 || track.height() < MIN_HANDLE {
+            return;
+        }
         let share = (visible_rows / self.document.row_count() as f64) as f32;
         let handle = (track.height() * share).clamp(MIN_HANDLE, track.height());
         let travel = track.height() - handle;
@@ -419,13 +419,13 @@ impl Viewer {
     }
 
     fn horizontal_bar(&mut self, ui: &Ui, id: Id, text_rect: Rect, width: f32, max_left: f32) {
-        if max_left <= 0.0 {
-            return;
-        }
         let track = Rect::from_min_max(
             text_rect.left_bottom(),
             text_rect.right_bottom() + Vec2::new(0.0, BAR_SIZE),
         );
+        if max_left <= 0.0 || track.width() < MIN_HANDLE {
+            return;
+        }
         let handle = (track.width() * text_rect.width() / width).max(MIN_HANDLE);
         let travel = track.width() - handle;
         let response = ui.interact(track, id.with("horizontal"), Sense::click_and_drag());

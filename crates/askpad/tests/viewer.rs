@@ -52,6 +52,22 @@ fn drag_selects_across_rows() {
 }
 
 #[test]
+fn a_tiny_view_does_not_crash() {
+    let lines = vec!["a long line ".repeat(50); 50].join("\n");
+    let mut harness = harness(Document::new(lines, Syntax::Plain));
+    for size in [0.0, 1.0, 13.0, 25.0, 40.0, 60.0] {
+        for size in [
+            Vec2::new(800.0, size),
+            Vec2::new(size, 600.0),
+            Vec2::splat(size),
+        ] {
+            harness.set_size(size);
+            harness.run();
+        }
+    }
+}
+
+#[test]
 fn select_all_and_copy_include_rows_that_are_not_drawn() {
     let mut harness = harness(numbered_lines(5_000));
     click(&mut harness, Pos2::new(100.0, 100.0));
