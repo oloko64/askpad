@@ -1078,6 +1078,166 @@ fn a_token_from_a_response_is_used_by_the_next_request() {
     assert_eq!(store.collection().variables, []);
 }
 
+/// A place in a row of the body, some characters after the line number.
+fn point_in_body(harness: &TestHarness, part: &str, row: usize) -> eframe::egui::Pos2 {
+    let rect = harness.get_by_label_contains(part).rect();
+    rect.min + eframe::egui::Vec2::new(90.0, 8.0 + 14.0 * row as f32)
+}
+
+fn press_secondary(harness: &mut TestHarness, pos: eframe::egui::Pos2) {
+    harness.hover_at(pos);
+    harness.run();
+    for pressed in [true, false] {
+        harness.event(Event::PointerButton {
+            pos,
+            button: eframe::egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+    }
+    harness.run();
+}
+
+fn copied(harness: &TestHarness) -> Option<String> {
+    let commands = &harness.output().platform_output.commands;
+    commands.iter().find_map(|command| match command {
+        eframe::egui::OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+const ORDERS: &str =
+    r#"{"orders":[{"id":123456789012345678901,"note":null},{"id":7,"note":"ab"}]}"#;
+
+#[test]
+fn a_value_of_the_response_becomes_a_variable() {
+    let (runtime, server) = server(ResponseTemplate::new(200).set_body_string(ORDERS));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Orders");
+    request(&mut harness).url = format!("{}/orders", server.uri());
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+
+    // Row 0 is "{", row 3 has the first id.
+    let pos = point_in_body(&harness, "\"orders\"", 3);
+    press_secondary(&mut harness, pos);
+    harness.get_by_label("$.orders[0].id");
+    click(&mut harness, "Use as variable…");
+    harness.get_by_label_contains("stays on this computer");
+    fill(&mut harness, "Name", "order");
+    click(&mut harness, "Add rule");
+    harness.get_by_label("✔ order");
+    assert_eq!(
+        request(&mut harness).captures,
+        [Capture {
+            variable: "order".into(),
+            source: CaptureSource::Body("$.orders[0].id".into()),
+            enabled: true,
+        }]
+    );
+    assert_eq!(count_received(&runtime, &server, "/orders"), 1);
+
+    // The same name replaces the rule, but says so.
+    let pos = point_in_body(&harness, "\"orders\"", 4);
+    press_secondary(&mut harness, pos);
+    harness.get_by_label("$.orders[0].note");
+    assert!(
+        harness
+            .get_by_label("Use as variable…")
+            .accesskit_node()
+            .is_disabled()
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+    let below = point_in_body(&harness, "\"orders\"", 7);
+    press_secondary(&mut harness, below);
+    harness.get_by_label("$.orders[1].id");
+    click(&mut harness, "Use as variable…");
+    fill(&mut harness, "Name", "order");
+    harness.get_by_label("Replaces the rule that takes $.orders[0].id");
+    click(&mut harness, "Cancel");
+    assert_eq!(request(&mut harness).captures.len(), 1);
+
+    // After a change of the request, the response does not belong to it any more.
+    request(&mut harness).method = "POST".into();
+    press_secondary(&mut harness, below);
+    click(&mut harness, "Use as variable…");
+    click(&mut harness, "Add rule");
+    wait_for(&mut harness, "The rule is added");
+    assert!(harness.query_by_label("✔ id").is_none());
+
+    shortcut(&mut harness, Key::S);
+    click(&mut harness, "New tab");
+    request(&mut harness).url = format!("{}/{{{{order}}}}", server.uri());
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(
+        count_received(&runtime, &server, "/123456789012345678901"),
+        1
+    );
+    assert_eq!(files_with(&harness, "123456789012345678901"), [""; 0]);
+}
+
+#[test]
+fn a_filter_shows_a_part_of_the_response() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string(ORDERS));
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+    click(&mut harness, "Filter");
+    fill(&mut harness, "Filter with a JSONPath", "$.orders[*].id");
+    wait_for(&mut harness, "2 matches");
+    harness.get_by_label("[\n  123456789012345678901,\n  7\n]");
+    harness.get_by_label("Copy").click();
+    harness.step();
+    assert_eq!(
+        copied(&harness).unwrap(),
+        "[\n  123456789012345678901,\n  7\n]"
+    );
+
+    // The keyboard is enough: a search finds the value, and a button has the menu.
+    shortcut(&mut harness, Key::F);
+    fill(&mut harness, "Find in the response", "7\n");
+    harness.run();
+    click(&mut harness, "Close search");
+    fill(&mut harness, "Filter with a JSONPath", "orders[1]");
+    wait_for(&mut harness, "1 match");
+    shortcut(&mut harness, Key::F);
+    fill(&mut harness, "Find in the response", "ab");
+    click(&mut harness, "Value ⏷");
+    harness.get_by_label("$.orders[1].note");
+    harness.get_by_label("Copy value").click();
+    harness.step();
+    assert_eq!(copied(&harness).unwrap(), "ab");
+    harness.run();
+
+    fill(&mut harness, "Filter with a JSONPath", "$.orders[");
+    harness.get_by_label_contains("$.orders[: ");
+    fill(&mut harness, "Filter with a JSONPath", "$.nope");
+    wait_for(&mut harness, "Nothing matches this path");
+    click(&mut harness, "Close filter");
+    harness.get_by_label_contains("\"orders\": [");
+
+    click(&mut harness, "Raw");
+    assert!(harness.query_by_label("Filter").is_none());
+}
+
+#[test]
+fn only_json_has_a_filter() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("plain text"));
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "plain text");
+    assert!(harness.query_by_label("Filter").is_none());
+    assert!(harness.query_by_label("Value ⏷").is_none());
+}
+
 #[test]
 fn a_large_number_from_a_response_stays_exact() {
     let body = r#"{"id":123456789012345678901}"#;

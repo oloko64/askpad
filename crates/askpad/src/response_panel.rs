@@ -6,6 +6,7 @@ use askpad_core::{
     http::{
         MAX_BODY_BYTES, MAY_NEED_CERTIFICATE, NEEDS_CERTIFICATE, REFUSES_CERTIFICATE, Response,
     },
+    locate::Location,
     model::{Body, Request},
     oauth::NEEDS_LOGIN,
     sync::leaks::is_secret_header,
@@ -17,6 +18,7 @@ use eframe::egui::{
 
 use crate::{
     fields::{self, DOTS, reveal_button},
+    json_filter::{self, FilterBar, TargetCache},
     picture_view::PictureView,
     socket_panel, stream_panel,
     tab::{ResponseState, Tab},
@@ -47,6 +49,9 @@ pub struct Shown {
     /// The text that is searched, while the search bar is open.
     search: Option<String>,
     focus_search: bool,
+    /// Works only on the formatted body.
+    filter: Option<FilterBar>,
+    target: TargetCache,
     /// When it arrived, for a response from the history.
     pub from_history: Option<String>,
 }
@@ -77,6 +82,8 @@ impl Shown {
             graphql_errors,
             search: None,
             focus_search: false,
+            filter: None,
+            target: TargetCache::default(),
             from_history: None,
         }
     }
@@ -95,15 +102,45 @@ impl Shown {
             pretty.find("");
             raw.find("");
         }
+        if let Some((viewer, _)) = self.filter.as_mut().and_then(FilterBar::matches) {
+            viewer.find("");
+        }
+    }
+
+    fn can_filter(&self) -> bool {
+        let is_whole = !self.response.body.truncated && !self.response.body.bytes.is_empty();
+        let is_json = |(pretty, _): &(Viewer, Viewer)| json_filter::has_paths(pretty.document());
+        is_whole && self.viewers.as_ref().is_some_and(is_json)
+    }
+
+    fn open_filter(&mut self, ui: &Ui, path: String) {
+        match (&mut self.filter, &self.viewers) {
+            (Some(filter), _) => filter.set_path(path),
+            (None, Some((pretty, _))) => {
+                self.filter = Some(FilterBar::new(ui, pretty.document(), path));
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Adds results of rules that ran again.
+    pub fn update_captured(&mut self, results: Vec<(String, Result<Source, String>)>) {
+        for (name, result) in results {
+            match self.captured.iter_mut().find(|(known, _)| *known == name) {
+                Some(known) => known.1 = result,
+                None => self.captured.push((name, result)),
+            }
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Save,
     Download,
     SendAnyway,
     GetToken,
+    UseAsVariable(Location),
 }
 
 /// Shows why there is no response, and what can help.
@@ -225,7 +262,9 @@ pub fn captures(ui: &mut Ui, captured: &[(String, Result<Source, String>)]) {
 
 fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
     let mut action = None;
+    let can_filter = shown.can_filter() && !shown.raw;
     let response = &shown.response;
+    let is_filtered = can_filter && shown.filter.as_mut().is_some_and(|f| f.matches().is_some());
     let dark = ui.visuals().dark_mode;
     ui.horizontal(|ui| {
         status(ui, response);
@@ -250,21 +289,29 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
             ui.weak(format!("From {time}"));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Save").on_hover_text("Save the body").clicked() {
+            let (save, copy) = if is_filtered {
+                ("Save the whole body", "Copy what the filter shows")
+            } else {
+                ("Save the body", "Copy the body")
+            };
+            if ui.button("Save").on_hover_text(save).clicked() {
                 action = Some(Action::Save);
             }
-            if let Some((_, raw)) = &shown.viewers
-                && ui.button("Copy").on_hover_text("Copy the body").clicked()
+            if let Some((pretty, raw)) = &shown.viewers
+                && ui.button("Copy").on_hover_text(copy).clicked()
             {
-                let viewer = if shown.raw {
-                    raw
-                } else {
-                    &shown.viewers.as_ref().expect("checked above").0
+                let filtered = shown.filter.as_mut().and_then(FilterBar::matches);
+                let viewer = match filtered {
+                    Some((viewer, _)) if is_filtered => viewer,
+                    _ if shown.raw => raw,
+                    _ => pretty,
                 };
                 ui.copy_text(viewer.document().text().to_owned());
             }
         });
     });
+    let mut toggle_filter = false;
+    let mut chosen = None;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut shown.section, Section::Body, "Body");
         let headers = format!("Headers {}", response.headers.len());
@@ -274,10 +321,32 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
             .text
             .as_ref()
             .is_some_and(|text| !std::sync::Arc::ptr_eq(&text.pretty, &text.raw));
-        if shown.section == Section::Body && formatted {
+        if shown.section == Section::Body {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.selectable_value(&mut shown.raw, true, "Raw");
-                ui.selectable_value(&mut shown.raw, false, "Pretty");
+                if formatted {
+                    ui.selectable_value(&mut shown.raw, true, "Raw");
+                    ui.selectable_value(&mut shown.raw, false, "Pretty");
+                }
+                let Some((pretty, _)) = shown.viewers.as_ref().filter(|_| can_filter) else {
+                    return;
+                };
+                toggle_filter = ui
+                    .selectable_label(shown.filter.is_some(), "Filter")
+                    .on_hover_text("Show only what a JSONPath matches")
+                    .clicked();
+                let filtered = shown.filter.as_mut().and_then(FilterBar::matches);
+                let (viewer, matches) = match filtered {
+                    Some((viewer, matches)) => (&*viewer, Some(&*matches)),
+                    None => (pretty, None),
+                };
+                ui.add_enabled_ui(viewer.place().is_some(), |ui| {
+                    ui.menu_button("Value ⏷", |ui| {
+                        chosen = json_filter::menu(ui, viewer, matches, &mut shown.target);
+                    })
+                    .response
+                    .on_hover_text("Use the value that you clicked or found")
+                    .on_disabled_hover_text("Click or find a value in the body first");
+                });
             });
         }
     });
@@ -293,6 +362,7 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
     }
     captures(ui, &shown.captured);
     let mut close_search = false;
+    let mut close_filter = false;
     match shown.section {
         Section::Headers => headers(ui, response),
         Section::Body => {
@@ -321,16 +391,38 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
                     ui.weak("The body is empty");
                 }),
                 Some((pretty, raw)) => {
-                    let viewer = if shown.raw { raw } else { pretty };
+                    let mut filtered = None;
+                    if can_filter && let Some(filter) = &mut shown.filter {
+                        close_filter = !filter.ui(ui);
+                        filtered = filter.matches();
+                    }
+                    let (viewer, matches) = match filtered {
+                        Some((viewer, matches)) => (viewer, Some(&*matches)),
+                        None if shown.raw => (raw, None),
+                        None => (pretty, None),
+                    };
                     if let Some(text) = &mut shown.search {
                         let focus = std::mem::take(&mut shown.focus_search);
                         close_search = !search_bar(ui, text, viewer, focus);
                     }
-                    egui::Frame::new()
-                        .fill(ui.visuals().extreme_bg_color)
-                        .corner_radius(4)
-                        .inner_margin(egui::Margin::symmetric(0, 6))
-                        .show(ui, |ui| viewer.ui(ui));
+                    if matches.is_some_and(|matches| matches.total == 0) {
+                        message(ui, |ui| {
+                            ui.weak("Nothing matches this path");
+                        });
+                    } else {
+                        let text = egui::Frame::new()
+                            .fill(ui.visuals().extreme_bg_color)
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(0, 6))
+                            .show(ui, |ui| viewer.ui(ui))
+                            .inner;
+                        if can_filter {
+                            text.context_menu(|ui| {
+                                let target = &mut shown.target;
+                                chosen = json_filter::menu(ui, viewer, matches, target);
+                            });
+                        }
+                    }
                 }
                 None => match &mut shown.image {
                     Some(Ok(picture)) => picture.ui(ui),
@@ -347,6 +439,19 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
     }
     if close_search {
         shown.close_search();
+    }
+    match (toggle_filter, shown.filter.is_some()) {
+        (true, false) => shown.open_filter(ui, String::new()),
+        (true, true) => shown.filter = None,
+        (false, _) if close_filter => shown.filter = None,
+        _ => {}
+    }
+    match chosen {
+        Some(json_filter::Action::Filter(path)) => shown.open_filter(ui, path),
+        Some(json_filter::Action::UseAsVariable(location)) => {
+            action = Some(Action::UseAsVariable(location));
+        }
+        None => {}
     }
     action
 }

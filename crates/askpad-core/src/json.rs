@@ -74,7 +74,12 @@ fn hide_variables(text: &str) -> (String, Vec<(String, String)>) {
     (out, variables)
 }
 
-fn reindent(text: &str) -> String {
+/// A value for reading and copying: a string without its quotes, everything else indented.
+pub fn plain(value: &str) -> String {
+    serde_json::from_str(value).unwrap_or_else(|_| reindent(value))
+}
+
+pub(crate) fn reindent(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + text.len() / 2);
     let mut depth = 0;
@@ -144,7 +149,7 @@ fn newline(out: &mut String, depth: usize) {
     }
 }
 
-fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
     while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
         i += 1;
     }
@@ -153,7 +158,7 @@ fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
 
 /// Index just past the closing quote of the string that opens at `start`, or
 /// the end of the input if the string is not closed.
-fn string_end(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn string_end(bytes: &[u8], start: usize) -> usize {
     string_rest_end(bytes, start + 1).unwrap_or(bytes.len())
 }
 
@@ -293,6 +298,13 @@ mod tests {
     fn formatting_twice_changes_nothing() {
         let once = format(r#"[{"a" : "b"} , true,-1e5]"#).unwrap();
         assert_eq!(format(&once).unwrap(), once);
+    }
+
+    #[test]
+    fn copied_strings_have_no_quotes() {
+        assert_eq!(plain(r#""a\"\u00e9""#), "a\"é");
+        assert_eq!(plain("1.50"), "1.50");
+        assert_eq!(plain("[1]"), "[\n  1\n]");
     }
 
     #[test]

@@ -9,7 +9,6 @@ use std::{
 
 use askpad_core::{
     bundle::files_of,
-    capture,
     certificates::{self, Candidates},
     codegen::Language,
     history::History,
@@ -23,7 +22,6 @@ use askpad_core::{
     state,
     storage::{Error, Store},
     trash::Trash,
-    variables::Source,
 };
 use eframe::egui::{
     self, Align, CentralPanel, ComboBox, Context, Event, Frame, Key, Layout, Margin, Modifiers,
@@ -61,6 +59,7 @@ use crate::{
 
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
+mod captures;
 mod deleted;
 mod folder;
 mod folders;
@@ -458,6 +457,9 @@ impl App {
             }
             Some(response_panel::Action::GetToken) => {
                 self.token_action(token_panel::Action::Get);
+            }
+            Some(response_panel::Action::UseAsVariable(location)) => {
+                self.ask_for_variable(&location);
             }
             None => {}
         }
@@ -1007,6 +1009,9 @@ impl App {
             modal @ Modal::ImportPassword { .. } => self.open_import(ui.ctx(), modal),
             Modal::CloseChanged { tab, .. } => self.save(tab, true),
             Modal::Conflict { tab, close, .. } => self.write(tab, close, true),
+            Modal::UseAsVariable {
+                tab, path, name, ..
+            } => self.use_as_variable(tab, path, &name),
             Modal::TokenServers { tab, servers, next } => {
                 self.servers_confirmed(tab, &servers, next);
             }
@@ -1375,7 +1380,8 @@ impl App {
                 http::Event::Streaming { id, stream } => {
                     if let Some(index) = self.waiting_tab(id) {
                         self.record(index, Ok(&stream.response));
-                        let captured = self.capture(index, &stream.response);
+                        let rules = self.tabs[index].request.captures.clone();
+                        let captured = self.capture(index, &rules, &stream.response);
                         let view = StreamView::new(*stream, captured);
                         self.tabs[index].response = ResponseState::Stream(Box::new(view));
                     }
@@ -1385,7 +1391,8 @@ impl App {
                         self.record(index, result.as_deref().map_err(String::as_str));
                         self.tabs[index].response = match result {
                             Ok(response) => {
-                                let captured = self.capture(index, &response);
+                                let rules = self.tabs[index].request.captures.clone();
+                                let captured = self.capture(index, &rules, &response);
                                 let sent = self.tabs[index].sent.as_ref();
                                 let mut shown = Shown::new(*response, sent);
                                 shown.captured = captured;
@@ -1415,50 +1422,6 @@ impl App {
                 }
             }
         }
-    }
-
-    /// Puts parts of a response into variables, as the request asks for.
-    fn capture(
-        &mut self,
-        index: usize,
-        response: &http::Response,
-    ) -> Vec<(String, Result<Source, String>)> {
-        let tab = &mut self.tabs[index];
-        // A failed login must not replace a good token.
-        if tab.request.captures.is_empty() || !response.is_success() {
-            return Vec::new();
-        }
-        let root = tab.root().map(Path::to_owned);
-        let environment = tab.sent_with.clone();
-        let mut captured = Vec::new();
-        let mut results = Vec::new();
-        for (name, value) in capture::run(&tab.request.captures, response) {
-            let own = tab
-                .request
-                .variables
-                .iter_mut()
-                .find(|variable| variable.enabled && variable.name.trim() == name);
-            let result = value.and_then(|value| {
-                if let Some(own) = own {
-                    captured.push((name.clone(), value.clone()));
-                    own.value = value;
-                    return Ok(Source::Request);
-                }
-                let entry = root
-                    .as_ref()
-                    .and_then(|root| self.workspace.entry_mut(root))
-                    .ok_or("Save the request in a collection first")?;
-                let store = entry.store.as_ref().map_err(ToString::to_string)?;
-                let environment = environment.as_deref();
-                Ok(entry.state.capture(store, environment, &name, value))
-            });
-            results.push((name, result));
-        }
-        self.tabs[index].captured.extend(captured);
-        if let Some(root) = root {
-            self.save_state(&root);
-        }
-        results
     }
 
     fn receive_paths(&mut self, ui: &Ui) {

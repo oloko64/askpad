@@ -31,7 +31,7 @@
 | **Folders** | Headers and auth for all requests of a folder or a collection |
 | **OAuth 2** | Client credentials, and a login in your browser (authorization code with PKCE). Tokens are renewed when you send |
 | **Certificates** | Client certificates (mutual TLS) per host, from PEM, PFX and P12 files |
-| **Flow** | Values from a response can go into a variable, for example a token after a login |
+| **Flow** | Filter a JSON response with a JSONPath. Right-click a value to put it into a variable, for example a token after a login |
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
 | **Import and export** | Postman, Insomnia, Bruno and curl in, Postman out |
 | **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |

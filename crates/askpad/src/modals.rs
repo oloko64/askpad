@@ -79,6 +79,14 @@ pub enum Modal {
         servers: Vec<Server>,
         next: NextStep,
     },
+    /// Adds a rule that takes a value from the response.
+    UseAsVariable {
+        tab: u64,
+        path: String,
+        name: String,
+        /// The variables that rules fill already, and what they take.
+        rules: Vec<(String, String)>,
+    },
     /// The file was changed by another program since it was opened.
     Conflict {
         tab: u64,
@@ -159,6 +167,7 @@ impl Modal {
             Self::CloseChanged { .. } | Self::QuitLocked { .. } => "Unsaved changes",
             Self::Conflict { .. } => "Changed on disk",
             Self::TokenServers { .. } => "Not sent yet",
+            Self::UseAsVariable { .. } => "Use as variable",
         }
     }
 
@@ -176,7 +185,18 @@ impl Modal {
             Self::QuitLocked { .. } => "Quit without saving",
             Self::TokenServers { servers, .. } if servers.len() > 1 => "Allow these servers",
             Self::TokenServers { .. } => "Allow this server",
+            Self::UseAsVariable { .. } if self.replaced_rule().is_some() => "Replace rule",
+            Self::UseAsVariable { .. } => "Add rule",
         }
+    }
+
+    /// What the rule takes that would be replaced.
+    fn replaced_rule(&self) -> Option<&str> {
+        let Self::UseAsVariable { name, rules, .. } = self else {
+            return None;
+        };
+        let known = rules.iter().find(|(known, _)| known == name.trim());
+        known.map(|(_, source)| source.as_str())
     }
 
     fn name_mut(&mut self) -> Option<&mut String> {
@@ -186,7 +206,8 @@ impl Modal {
             | Self::NewRequest { name, .. }
             | Self::NewFolder { name, .. }
             | Self::Rename { name, .. }
-            | Self::SaveAs { name, .. } => Some(name),
+            | Self::SaveAs { name, .. }
+            | Self::UseAsVariable { name, .. } => Some(name),
             Self::Export { .. }
             | Self::Imported(_)
             | Self::ImportPassword { .. }
@@ -246,7 +267,20 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         if let Some(name) = current.name_mut() {
             submitted |= name_field(ui, name);
         }
+        if let Some(source) = current.replaced_rule() {
+            ui.colored_label(
+                theme::warning(ui.visuals().dark_mode),
+                format!("Replaces the rule that takes {source}"),
+            );
+        }
         match current {
+            Modal::UseAsVariable { path, .. } => {
+                ui.add(egui::Label::new(RichText::new(&*path).monospace()).truncate());
+                ui.weak(
+                    "Every successful response puts its value into this variable. \
+                     The value is secret and stays on this computer.",
+                );
+            }
             Modal::NewCollection { folder, .. } => {
                 ui.weak(format!("Gets its own folder in {folder}"));
             }

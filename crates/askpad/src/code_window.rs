@@ -103,7 +103,9 @@ pub fn show(ctx: &Context, window: &mut CodeWindow) -> bool {
                     .fill(ui.visuals().extreme_bg_color)
                     .corner_radius(4)
                     .inner_margin(egui::Margin::symmetric(0, 6))
-                    .show(ui, |ui| viewer.ui(ui));
+                    .show(ui, |ui| {
+                        viewer.ui(ui);
+                    });
             }
             Err(error) => {
                 ui.add_space(12.0);

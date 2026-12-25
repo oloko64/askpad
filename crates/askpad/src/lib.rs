@@ -8,6 +8,7 @@ mod fields;
 mod folder_settings;
 mod folder_window;
 mod history_window;
+mod json_filter;
 mod message_list;
 mod modals;
 mod password;

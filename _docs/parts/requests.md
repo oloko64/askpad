@@ -8,7 +8,8 @@
 | Filling a request with its collection and variables | [resolve.rs](../../crates/askpad-core/src/resolve.rs) |
 | Splitting a typed address and building the final one | [url.rs](../../crates/askpad-core/src/url.rs) |
 | Sending, downloads, canceling | [http.rs](../../crates/askpad-core/src/http.rs) (`Engine`), [prepare.rs](../../crates/askpad-core/src/prepare.rs) |
-| Values taken from responses | [capture.rs](../../crates/askpad-core/src/capture.rs), `App::capture` in [app.rs](../../crates/askpad/src/app.rs) |
+| Values taken from responses | [capture.rs](../../crates/askpad-core/src/capture.rs), [app/captures.rs](../../crates/askpad/src/app/captures.rs) |
+| Filtering JSON, and the path of a value | [filter.rs](../../crates/askpad-core/src/filter.rs), [locate.rs](../../crates/askpad-core/src/locate.rs), [json_filter.rs](../../crates/askpad/src/json_filter.rs) |
 | Tokens of OAuth 2 | [oauth/](../../crates/askpad-core/src/oauth/mod.rs) (`Tokens`, `TokenSource`), [token_panel.rs](../../crates/askpad/src/token_panel.rs), [app/tokens.rs](../../crates/askpad/src/app/tokens.rs) |
 | WebSocket | [socket.rs](../../crates/askpad-core/src/socket.rs), [socket_panel.rs](../../crates/askpad/src/socket_panel.rs) |
 | Server-sent events | [stream.rs](../../crates/askpad-core/src/stream.rs), the parser in [sse.rs](../../crates/askpad-core/src/sse.rs), [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) |
@@ -38,7 +39,11 @@
 
 **Hidden values.** `Resolver::preview` puts `HIDDEN` in the place of secrets, and `with_dots` makes that readable. Use it for everything that is only shown. Lists use `reveal_button` and `DOTS` from [fields.rs](../../crates/askpad/src/fields.rs), and `is_secret_header` decides which headers of a response are hidden.
 
-**Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file. `capture::find` copies numbers, lists and objects from the text of the response, because `serde_json::Value` rounds large and exact numbers.
+**Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file. `capture::find` copies numbers, lists and objects from the text of the response, because `serde_json::Value` rounds large and exact numbers. "Use as variable…" adds a rule and runs only that one (`App::use_as_variable`). If the request changed since it was sent, or the response is from the history, it only adds the rule.
+
+**Places in JSON.** `location_at` finds the path of a byte offset, and `ranges_of` finds the places of many paths in one pass. Both work on the text, so nothing is rounded, and both take the last of two equal names, as `serde_json` does. `location_at` must not call itself for each level, because a response can be nested deeper than the stack allows.
+
+**The filter.** `Filter` has a thread that reads the body once and answers only the newest path. It cuts the matches out of the text, at most 10,000. `Matches::location` turns a path in the matches into the path in the body. The filter works on the formatted body and is not saved.
 
 **Server-sent events.** If the response has the type `text/event-stream`, `Engine` reports `Event::Streaming` instead of `Event::Finished`, as soon as the headers are there. From then on, the `Stream` in it owns the connection: `stop` or dropping it ends the task, and `Engine::cancel` no longer does. The timeout (`Limit`) counts until then, and for other responses until the end of the body. `StreamDecoder` decompresses each part as it arrives. askpad never connects again by itself.
 

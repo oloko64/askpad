@@ -1,13 +1,12 @@
 //! Takes values out of a response, so that later requests can use them.
 
-use std::collections::BTreeMap;
-
-use serde_json::{Value, value::RawValue};
-use serde_json_path::{JsonPath, NormalizedPath, PathElement};
+use serde_json::Value;
+use serde_json_path::JsonPath;
 
 use crate::{
     http::Response,
     json,
+    locate::ranges_of,
     model::{Capture, CaptureSource},
 };
 
@@ -40,8 +39,8 @@ pub fn run(captures: &[Capture], response: &Response) -> Vec<(String, Result<Str
         .collect()
 }
 
-/// `text` is what `json` was read from.
-fn find(json: &Value, text: &[u8], path: &str) -> Result<String, String> {
+/// Reads a `JSONPath`. The `$` at the start can be left out. Also returns the whole path.
+pub(crate) fn parse(path: &str) -> Result<(JsonPath, String), String> {
     let path = path.trim();
     let full = if path.starts_with('$') {
         path.to_owned()
@@ -51,6 +50,12 @@ fn find(json: &Value, text: &[u8], path: &str) -> Result<String, String> {
         format!("$.{path}")
     };
     let parsed = JsonPath::parse(&full).map_err(|error| format!("{path}: {error}"))?;
+    Ok((parsed, full))
+}
+
+/// `text` is what `json` was read from.
+fn find(json: &Value, text: &[u8], path: &str) -> Result<String, String> {
+    let (parsed, full) = parse(path)?;
     let found = parsed.query_located(json);
     let Some(found) = found.first() else {
         return Err(format!("The body has nothing at {full}"));
@@ -60,29 +65,14 @@ fn find(json: &Value, text: &[u8], path: &str) -> Result<String, String> {
         Value::String(text) => Ok(text.clone()),
         Value::Bool(value) => Ok(value.to_string()),
         // `Value` rounds large and exact numbers.
-        Value::Number(_) | Value::Array(_) | Value::Object(_) => original(text, found.location())
-            .map(json::compact)
-            .map_err(|error| format!("The value at {full} cannot be read: {error}")),
+        Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            let range = ranges_of(text, &[found.location().into()]).pop().flatten();
+            range
+                .and_then(|range| std::str::from_utf8(&text[range]).ok())
+                .map(json::compact)
+                .ok_or_else(|| format!("The value at {full} cannot be read"))
+        }
     }
-}
-
-/// The value at a place, as it is written in the text.
-fn original<'a>(text: &'a [u8], place: &NormalizedPath) -> serde_json::Result<&'a str> {
-    let mut value: &RawValue = serde_json::from_slice(text)?;
-    for element in place.iter() {
-        let inner = match element {
-            PathElement::Name(name) => {
-                let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(value.get())?;
-                fields.remove(*name)
-            }
-            PathElement::Index(index) => {
-                let items: Vec<&RawValue> = serde_json::from_str(value.get())?;
-                items.get(*index).copied()
-            }
-        };
-        value = inner.ok_or_else(|| serde::de::Error::custom("it is not there"))?;
-    }
-    Ok(value.get())
 }
 
 #[cfg(test)]
