@@ -11,7 +11,8 @@ use askpad_core::{
 };
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Galley, Id, Key, Pos2, Rect,
-    Sense, TextFormat, TextStyle, Ui, UiBuilder, Vec2,
+    Sense, TextFormat, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
+    accesskit::Role,
     text::{CCursor, LayoutJob},
 };
 
@@ -186,6 +187,11 @@ impl Viewer {
             .map(|row| (row, self.layout_row(ui, row, &font)))
             .collect();
 
+        response.widget_info(|| {
+            let visible = first.min(last)..last;
+            let text: Vec<_> = visible.map(|row| self.document.row_text(row)).collect();
+            WidgetInfo::labeled(Role::Label, true, text.join("\n"))
+        });
         if let Some(pos) = response.interact_pointer_pos() {
             let offset = rows
                 .iter()

@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use askpad::app::App;
 use askpad_core::{
@@ -817,4 +820,95 @@ fn the_theme_and_the_size_are_kept() {
     let harness = restart(harness);
     assert!(!harness.ctx.global_style().visuals.dark_mode);
     assert!((harness.ctx.zoom_factor() - 1.25).abs() < 0.01);
+}
+
+/// What a new user does, only with the mouse and the keyboard.
+#[test]
+fn the_main_flow_works_from_an_empty_app() {
+    let reply = serde_json::json!({ "greeting": "hello from the server" });
+    let (runtime, server) = server(ResponseTemplate::new(200).set_body_json(reply));
+    let mut harness = harness();
+    harness.get_by_label_contains("Requests are saved in collections");
+    click(&mut harness, "Create a collection");
+    fill(&mut harness, "Name", "Shop");
+    harness.key_press(Key::Enter);
+    harness.run();
+    click(&mut harness, "Add");
+    click(&mut harness, "New collection…");
+    fill(&mut harness, "Name", "Other");
+    click(&mut harness, "Create");
+
+    choose(&mut harness, "Shop", "Settings…");
+    add_row(&mut harness, "host", &server.uri());
+    add_row(&mut harness, "bearer", "from-collection");
+    click(&mut harness, "Save");
+
+    create_request(&mut harness, "Shop", "Greeting");
+    fill(&mut harness, "URL", "{{host}}/hello");
+    click(&mut harness, "Headers");
+    add_row(&mut harness, "Authorization", "Bearer {{bearer}}");
+    shortcut(&mut harness, Key::S);
+    assert_eq!(names(&harness, "shop"), ["Greeting"]);
+
+    shortcut(&mut harness, Key::Enter);
+    wait_for(&mut harness, "200 OK");
+    harness.get_by_label_contains("hello from the server");
+
+    // The variable of the request wins, also after a restart without saving it.
+    click(&mut harness, "Variables");
+    add_row(&mut harness, "bearer", "from-request");
+    let mut harness = restart(harness);
+    harness.run();
+    harness.get_by_label("Other");
+    assert_eq!(request(&mut harness).variables.len(), 1);
+    let store = collection(&harness, "shop");
+    let saved = store.request(Path::new("greeting.json")).unwrap();
+    assert_eq!(saved.value.variables, []);
+    shortcut(&mut harness, Key::Enter);
+    wait_for(&mut harness, "200 OK");
+
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    let sent: Vec<_> = received
+        .iter()
+        .map(|request| request.headers["authorization"].to_str().unwrap())
+        .collect();
+    assert_eq!(sent, ["Bearer from-collection", "Bearer from-request"]);
+}
+
+#[test]
+fn an_export_warns_before_it_contains_secrets() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Shop");
+    choose(&mut harness, "Shop", "Export…");
+    assert!(
+        harness
+            .query_by_label("Include the values of secrets")
+            .is_none()
+    );
+    click(&mut harness, "Cancel");
+
+    choose(&mut harness, "Shop", "Settings…");
+    add_row(&mut harness, "token", "abc");
+    harness.get_all_by_label("🔓").next().unwrap().click();
+    harness.run();
+    click(&mut harness, "Save");
+    choose(&mut harness, "Shop", "Export…");
+    let warning = "Everyone who gets the file can read them.";
+    assert!(harness.query_by_label(warning).is_none());
+    click(&mut harness, "Include the values of secrets");
+    harness.get_by_label(warning);
+}
+
+#[test]
+fn tabs_are_switched_with_the_keyboard() {
+    let mut harness = harness();
+    request(&mut harness).name = "First".into();
+    shortcut(&mut harness, Key::T);
+    request(&mut harness).name = "Second".into();
+    harness.key_press_modifiers(Modifiers::CTRL, Key::Tab);
+    harness.run();
+    assert_eq!(request(&mut harness).name, "First");
+    harness.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
+    harness.run();
+    assert_eq!(request(&mut harness).name, "Second");
 }
