@@ -405,11 +405,18 @@ pub fn push(folder: &Path, message: &str, accepted: &[Finding]) -> Result<()> {
     if !outgoing(&git, folder, &repository)?.iter().all(is_accepted) {
         return Err(Error::NotReviewed);
     }
-    let Some(remote) = &repository.remote else {
-        return Err(Error::Other("Add a remote first".into()));
+    let (Some(remote), Some(head)) = (&repository.remote, &repository.head) else {
+        return Err(Error::Other("There is nothing to push".into()));
     };
-    let target = format!("HEAD:refs/heads/{}", repository.remote_branch);
-    git.run(&["push", "--quiet", "--set-upstream", remote, &target])?;
+    let branch = format!("refs/heads/{}", repository.remote_branch);
+    // Not `HEAD`, which another program could move after the check.
+    git.run(&["push", "--quiet", remote, &format!("{head}:{branch}")])?;
+    // So that `git pull` works in a terminal as well.
+    let setting = |name: &str| format!("branch.{}.{name}", repository.branch);
+    if git.ask(&["config", &setting("merge")])?.is_none() {
+        git.run(&["config", "--local", &setting("remote"), remote])?;
+        git.run(&["config", "--local", &setting("merge"), &branch])?;
+    }
     Ok(())
 }
 
@@ -690,6 +697,8 @@ mod tests {
         push_all(&ann);
         let status = repository(&ann);
         assert!(!status.has_something_to_push() && status.remote_head == status.head);
+        let upstream = place.git("ann", &["rev-parse", "--abbrev-ref", "main@{upstream}"]);
+        assert_eq!(upstream, "origin/main");
 
         let bob = place.person("bob");
         assert_eq!(repository(&bob).behind, 1);
