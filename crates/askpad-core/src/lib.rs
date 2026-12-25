@@ -34,6 +34,7 @@ pub mod stream;
 pub mod sync;
 pub mod trash;
 pub mod typed;
+pub mod updates;
 pub mod url;
 pub mod variables;
 pub mod vault;

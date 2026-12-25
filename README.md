@@ -19,7 +19,7 @@
 
 - **Your files.** One folder per collection and one readable JSON file per request. Copy them, compare them, or keep them in Git.
 - **Your secrets stay with you.** Their values are never written to those files, and they are always encrypted on your computer.
-- **Nothing happens behind your back.** No telemetry and no update check. It sends, pulls and pushes only when you ask for it. By itself, it only asks your Git remote for news, if you set one up.
+- **Nothing happens behind your back.** No telemetry, and it looks for updates only when you click. It sends, pulls and pushes only when you ask for it. By itself, it only asks your Git remote for news, if you set one up.
 - **Native and small.** It is written in Rust, without a browser inside.
 
 ## Features
@@ -42,7 +42,7 @@
 
 ## Install
 
-Download the file for your system and its `.sha256` file from the [releases page](https://github.com/oloko64/askpad/releases).
+Download the file for your system and its `.sha256` file from the [releases page](https://github.com/oloko64/askpad/releases). Later, "⚙", "About…", "Check for updates" says whether there is a newer version. askpad does not install it by itself.
 
 ### Linux
 

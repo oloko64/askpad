@@ -105,6 +105,7 @@ pub enum Item {
     Password,
     Deleted,
     History,
+    About,
 }
 
 pub fn menu(ui: &mut Ui, is_locked: bool) -> Option<Item> {
@@ -156,7 +157,9 @@ pub fn menu(ui: &mut Ui, is_locked: bool) -> Option<Item> {
         });
     });
     ui.separator();
-    ui.weak(format!("askpad {}", askpad_core::VERSION));
+    if ui.button("About…").clicked() {
+        item = Some(Item::About);
+    }
     if new != old {
         new.apply(&ctx);
     }
