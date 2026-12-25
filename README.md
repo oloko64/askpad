@@ -44,6 +44,26 @@ Download the file for your system and its `.sha256` file from the [releases page
 
 ### Linux
 
+There are two files with the same program. Both need a 64-bit x86 system with glibc 2.35 or newer, such as Ubuntu 22.04.
+
+**AppImage:** one file that you start directly. A download is not executable, so allow it first:
+
+```bash
+sha256sum --check askpad-*.AppImage.sha256
+```
+
+```bash
+chmod +x askpad-*.AppImage
+```
+
+```bash
+./askpad-*.AppImage
+```
+
+If it does not start because your system has no FUSE, add `--appimage-extract-and-run` to the last command.
+
+**Archive:** it also has an icon and a `.desktop` file for your application menu.
+
 ```bash
 sha256sum --check askpad-*.tar.gz.sha256
 ```
@@ -55,8 +75,6 @@ tar --extract --gzip --file askpad-*.tar.gz
 ```bash
 ./askpad-*-linux-x86_64/askpad
 ```
-
-It needs a 64-bit x86 system with glibc 2.35 or newer, such as Ubuntu 22.04. The archive also has an icon and a `.desktop` file for your application menu.
 
 ### Windows and macOS
 
