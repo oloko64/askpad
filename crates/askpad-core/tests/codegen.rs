@@ -20,7 +20,9 @@ const TRICKY: &str =
     "{\n  \"a\": \"it's \\\"x\\\" ${y} `z` \\\\ %s ação 日本\",\n\t\"b\": '\"\"\"'\n}\"";
 
 fn cases(dir: &Path) -> Vec<Request> {
-    let file = dir.join("it's a \"file\".txt");
+    // Windows does not allow quotation marks in names.
+    let quote = if cfg!(windows) { "" } else { "\"" };
+    let file = dir.join(format!("it's a {quote}file{quote}.txt"));
     fs::write(&file, "file\ncontent \u{1F600}").unwrap();
     let file = file.display().to_string();
     let part = |name: &str, value, content_type: &str| Part {
@@ -181,7 +183,8 @@ fn succeeds(program: &str, arguments: &[&str]) -> bool {
 
 fn is_installed(language: Language) -> bool {
     match language {
-        Language::Curl => succeeds("curl", &["--version"]),
+        // The code is for the shells of Linux and macOS.
+        Language::Curl => cfg!(unix) && succeeds("curl", &["--version"]),
         Language::Python => succeeds("python3", &["-c", "import requests"]),
         // Older versions have no `openAsBlob`.
         Language::JavaScript => succeeds(
