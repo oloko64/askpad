@@ -2,13 +2,15 @@
 
 use std::{
     collections::HashSet,
+    f32::consts::FRAC_1_SQRT_2,
     path::{Path, PathBuf},
 };
 
 use askpad_core::storage::{Node, Store};
 use eframe::egui::{
-    self, Align, Align2, Button, CursorIcon, FontId, Id, Layout, Rect, Response, RichText,
-    ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo, accesskit::Role,
+    self, Align, Align2, Button, CursorIcon, FontId, Id, Key, KeyboardShortcut, Label, Layout,
+    Modifiers, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2,
+    WidgetInfo, accesskit::Role,
 };
 
 use crate::{
@@ -32,6 +34,7 @@ pub enum Action {
         root: PathBuf,
         path: PathBuf,
     },
+    Search,
     Folder,
     Password,
     Deleted,
@@ -99,7 +102,6 @@ pub fn ui(
     let is_locked = view.is_locked;
     let mut action = None;
     ui.horizontal(|ui| {
-        ui.strong("Collections");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.menu_button("+", |ui| {
                 if ui.button("New collection…").clicked() {
@@ -138,6 +140,18 @@ pub fn ui(
             menu.response
                 .on_hover_text("Theme, size, folder, password and shortcuts")
                 .accessible_name("Preferences");
+            let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
+            let shortcut = ui.ctx().format_shortcut(&shortcut);
+            if search_button(ui)
+                .on_hover_text(format!("Open a request ({shortcut})"))
+                .accessible_name("Search requests")
+                .clicked()
+            {
+                action = Some(Action::Search);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(RichText::new("Collections").strong()).truncate());
+            });
         });
     });
     ui.add_space(2.0);
@@ -168,6 +182,19 @@ pub fn ui(
             }
         });
     action
+}
+
+/// The magnifying glass is drawn, because not every system has a font with it.
+fn search_button(ui: &mut Ui) -> Response {
+    let response = ui.add(Button::new("").min_size(Vec2::new(26.0, 26.0)));
+    let stroke = Stroke::new(1.5, ui.style().interact(&response).text_color());
+    let center = response.rect.center() - Vec2::splat(1.5);
+    let radius = 4.5;
+    let edge = center + Vec2::splat(radius * FRAC_1_SQRT_2);
+    ui.painter().circle_stroke(center, radius, stroke);
+    ui.painter()
+        .line_segment([edge, edge + Vec2::splat(4.0)], stroke);
+    response
 }
 
 /// A button for what cannot be read or changed while the secrets are locked.

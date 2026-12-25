@@ -383,7 +383,7 @@ impl App {
             self.ask_to_close(self.tab().id);
         }
         if pressed(Key::K) {
-            self.quick_open = Some(QuickOpen::new(&self.workspace));
+            self.search_requests();
         }
         if pressed(Key::F)
             && let ResponseState::Done(shown) = &mut self.tabs[self.active].response
@@ -397,6 +397,10 @@ impl App {
         } else if step_tab(Modifiers::CTRL) {
             self.active = (self.active + 1) % count;
         }
+    }
+
+    fn search_requests(&mut self) {
+        self.quick_open = Some(QuickOpen::new(&self.workspace));
     }
 
     fn request_and_response(&mut self, ui: &mut Ui, context: &tab::Context) {
@@ -768,6 +772,7 @@ impl App {
                 });
             }
             Action::CloseCollection(root) => self.close_collection(root),
+            Action::Search => self.search_requests(),
             Action::Folder => self.open_folder_window(),
             Action::RenameCollection(root) => {
                 let name = self

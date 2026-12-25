@@ -16,7 +16,7 @@ use askpad_core::{
     storage::Store,
     sync::repository,
 };
-use eframe::egui::{Event, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role};
+use eframe::egui::{Event, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role, pos2};
 use egui_kittest::{
     Harness,
     kittest::{AccessKitNode, By, NodeT, Queryable},
@@ -2307,6 +2307,38 @@ fn a_request_is_found_by_its_name() {
     harness.run();
     assert!(harness.query_by_label("Find a request").is_none());
     assert_eq!(request(&mut harness).name, "Create order");
+
+    click(&mut harness, "Search requests");
+    harness.event(Event::Text("ping".into()));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("Find a request").is_none());
+    assert_eq!(request(&mut harness).name, "Ping");
+}
+
+#[test]
+fn the_buttons_above_the_collections_fit() {
+    let mut harness = harness();
+    // Makes the sidebar as narrow as it can be.
+    let edge = harness.get_by_label("Search requests").rect().center().y + 300.0;
+    let border = harness.get_by_label("Add").rect().right() + 10.0;
+    harness.drag_at(pos2(border, edge));
+    harness.run();
+    harness.hover_at(pos2(20.0, edge));
+    harness.run();
+    harness.drop_at(pos2(20.0, edge));
+    harness.run();
+    let rect = |label| harness.get_by_label(label).rect();
+    let row = ["Collections", "Search requests", "Preferences", "Add"].map(rect);
+    assert!(
+        row[3].right() < border - 10.0,
+        "the sidebar is not narrower"
+    );
+    assert!(
+        row.windows(2).all(|pair| pair[0].right() <= pair[1].left()),
+        "{row:?}"
+    );
 }
 
 #[test]

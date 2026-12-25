@@ -190,7 +190,7 @@ Collections, folders and requests can be exported for askpad or for Postman (v2.
 | Ctrl+S | Save |
 | Ctrl+N, Ctrl+W | New tab, close tab |
 | Ctrl+Tab | Next tab |
-| Ctrl+K | Open a request by name |
+| Ctrl+K | Open a request by name, like the magnifying glass next to ⚙ |
 | Ctrl+F | Find in the response |
 | Ctrl++, Ctrl+- | Larger, smaller |
 
