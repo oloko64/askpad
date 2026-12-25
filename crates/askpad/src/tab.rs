@@ -1,12 +1,14 @@
 //! One open request with its response.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
 
 use askpad_core::{
+    bundle::files_of,
     cookies::Jar,
     http::{Engine, SendId},
     json,
@@ -41,6 +43,8 @@ pub struct Context {
     pub collection: Option<Collection>,
     pub scopes: Arc<Scopes>,
     pub cookies: Option<Arc<Jar>>,
+    /// Files that must not be sent before the user agreed.
+    pub unconfirmed_files: BTreeSet<String>,
 }
 
 impl Context {
@@ -214,7 +218,12 @@ impl Tab {
         context: &Context,
         force: bool,
     ) -> Result<PreparedRequest, ResponseState> {
-        let resolved = resolve(&self.request, context.collection.as_ref(), &context.scopes);
+        let mut resolved = resolve(&self.request, context.collection.as_ref(), &context.scopes);
+        let files = files_of(&self.request).into_iter();
+        let unconfirmed = files.filter(|file| context.unconfirmed_files.contains(*file));
+        resolved
+            .problems
+            .extend(unconfirmed.map(|file| Problem::ImportedFile(file.to_owned())));
         if !resolved.problems.is_empty() && !force {
             return Err(ResponseState::Blocked(resolved.problems));
         }

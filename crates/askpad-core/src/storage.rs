@@ -13,6 +13,7 @@
 //! hide the others, and a file that changed on disk is never overwritten silently.
 
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fmt, fs,
     io::{self, Write},
@@ -23,7 +24,10 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use crate::model::{Collection, Environment, FORMAT_VERSION, Folder, Request};
+use crate::{
+    bundle::{Item, or_untitled},
+    model::{Collection, Environment, FORMAT_VERSION, Folder, Request},
+};
 
 const COLLECTION_FILE: &str = "collection.json";
 const FOLDER_FILE: &str = "folder.json";
@@ -289,6 +293,25 @@ impl Store {
         Ok(folder.join(name))
     }
 
+    /// Creates many items at once, at the end of a folder.
+    pub fn add_items(&mut self, folder: &Path, items: &[Item]) -> Result<()> {
+        let dir = self.existing_folder(folder)?;
+        let mut order: Vec<_> = self
+            .children(folder)
+            .iter()
+            .map(|node| file_name(node.path()))
+            .collect();
+        let mut files = Vec::new();
+        order.extend(write_items(&dir, items, &mut files)?);
+        std::thread::spawn(move || {
+            for file in files {
+                let _ = file.sync_all();
+            }
+        });
+        self.reload()?;
+        self.write_order(folder, order)
+    }
+
     pub fn create_folder(&mut self, parent: &Path, name: &str) -> Result<PathBuf> {
         let dir = self.existing_folder(parent)?;
         let file_name = unique_name(&dir, name, "")?;
@@ -487,7 +510,10 @@ impl Store {
             index.unwrap_or(order.len()).min(order.len()),
             name.to_owned(),
         );
+        self.write_order(folder, order)
+    }
 
+    fn write_order(&mut self, folder: &Path, order: Vec<String>) -> Result<()> {
         if folder.as_os_str().is_empty() {
             self.update_collection(|collection| collection.order = order)?;
         } else if let Some(Node::Folder {
@@ -730,6 +756,44 @@ pub fn slug(name: &str) -> String {
     }
 }
 
+/// Writes new files into a folder. Returns their names in the given order.
+fn write_items(dir: &Path, items: &[Item], files: &mut Vec<fs::File>) -> Result<Vec<String>> {
+    let mut taken = taken_names(dir);
+    let mut names = Vec::new();
+    for item in items {
+        let name = match item {
+            Item::Request(request) => {
+                let mut request = request.as_ref().clone();
+                or_untitled(&request.name.clone()).clone_into(&mut request.name);
+                let name = free_name(&taken, &format!("{}.json", slug(&request.name)));
+                files.push(write_new(&dir.join(&name), &request)?);
+                name
+            }
+            Item::Folder { name, items } => {
+                let file_name = free_name(&taken, &slug(name));
+                let folder = dir.join(&file_name);
+                fs::create_dir(&folder).map_err(io_error("create", &folder))?;
+                let settings = Folder {
+                    order: write_items(&folder, items, files)?,
+                    ..Folder::new(or_untitled(name))
+                };
+                files.push(write_new(&folder.join(FOLDER_FILE), &settings)?);
+                file_name
+            }
+        };
+        taken.insert(name.to_lowercase());
+        names.push(name);
+    }
+    Ok(names)
+}
+
+fn write_new<T: Serialize>(path: &Path, value: &T) -> Result<fs::File> {
+    let mut file = fs::File::create_new(path).map_err(io_error("create", path))?;
+    file.write_all(to_text(value)?.as_bytes())
+        .map_err(io_error("write", path))?;
+    Ok(file)
+}
+
 fn unique_name(dir: &Path, name: &str, suffix: &str) -> Result<String> {
     if name.trim().is_empty() {
         return Err(Error::Other("The name is empty".into()));
@@ -739,12 +803,20 @@ fn unique_name(dir: &Path, name: &str, suffix: &str) -> Result<String> {
 
 /// Adds a number to a file name if it is taken, ignoring upper and lower case.
 fn free_file_name(dir: &Path, name: &str) -> String {
-    let taken: Vec<String> = fs::read_dir(dir)
+    free_name(&taken_names(dir), name)
+}
+
+/// The names in a folder in lower case.
+fn taken_names(dir: &Path) -> HashSet<String> {
+    fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
-        .collect();
+        .collect()
+}
+
+fn free_name(taken: &HashSet<String>, name: &str) -> String {
     let is_free = |name: &str| !taken.contains(&name.to_lowercase());
     if is_free(name) {
         return name.to_owned();

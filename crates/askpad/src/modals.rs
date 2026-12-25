@@ -7,10 +7,19 @@ use eframe::egui::{
     self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
 };
 
-use crate::workspace::Workspace;
+use crate::{theme, workspace::Workspace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
+    Export {
+        root: PathBuf,
+        /// Empty for the whole collection.
+        path: PathBuf,
+        name: String,
+        /// `None` if there are no secrets.
+        with_secrets: Option<bool>,
+    },
+    Imported(Summary),
     ImportCurl {
         text: String,
     },
@@ -56,6 +65,18 @@ pub enum Modal {
     },
 }
 
+/// What an import did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub collection: String,
+    pub requests: usize,
+    pub environments: usize,
+    /// Files that the requests would send.
+    pub files: Vec<String>,
+    /// What could not be taken over.
+    pub notes: Vec<String>,
+}
+
 pub enum Outcome {
     Confirmed(Modal),
     /// The second choice, such as closing without saving.
@@ -66,6 +87,8 @@ pub enum Outcome {
 impl Modal {
     fn title(&self) -> &'static str {
         match self {
+            Self::Export { .. } => "Export",
+            Self::Imported(_) => "Import finished",
             Self::ImportCurl { .. } => "Paste a curl command",
             Self::NewCollection { .. } => "New collection",
             Self::RenameCollection { .. } => "Rename collection",
@@ -85,6 +108,8 @@ impl Modal {
             }
             Self::Rename { .. } | Self::RenameCollection { .. } => "Rename",
             Self::ImportCurl { .. } => "Import",
+            Self::Export { .. } => "Choose file…",
+            Self::Imported(_) => "OK",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::Conflict { .. } => "Keep mine",
         }
@@ -98,7 +123,11 @@ impl Modal {
             | Self::NewFolder { name, .. }
             | Self::Rename { name, .. }
             | Self::SaveAs { name, .. } => Some(name),
-            Self::ImportCurl { .. } | Self::CloseChanged { .. } | Self::Conflict { .. } => None,
+            Self::Export { .. }
+            | Self::Imported(_)
+            | Self::ImportCurl { .. }
+            | Self::CloseChanged { .. }
+            | Self::Conflict { .. } => None,
         }
     }
 
@@ -168,6 +197,10 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
                         .accessible_name("Command");
                     });
             }
+            Modal::Export {
+                name, with_secrets, ..
+            } => export_options(ui, name, with_secrets),
+            Modal::Imported(summary) => import_summary(ui, summary),
             Modal::SaveAs { target, .. } => target_field(ui, target, workspace),
             _ => {}
         }
@@ -177,7 +210,9 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             let button = Button::new(label).fill(ui.visuals().selection.bg_fill);
             let is_complete = current.is_complete();
             confirmed = ui.add_enabled(is_complete, button).clicked() || (is_complete && submitted);
-            canceled = ui.button("Cancel").clicked();
+            if !matches!(current, Modal::Imported(_)) {
+                canceled = ui.button("Cancel").clicked();
+            }
             let discard = match current {
                 Modal::CloseChanged { .. } => Some("Discard changes"),
                 Modal::Conflict { .. } => Some("Load from disk"),
@@ -200,6 +235,56 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         *modal = None;
     }
     outcome
+}
+
+fn export_options(ui: &mut Ui, name: &str, with_secrets: &mut Option<bool>) {
+    ui.label(format!(
+        "\"{name}\" becomes one JSON file that askpad can import."
+    ));
+    let Some(with_secrets) = with_secrets else {
+        return;
+    };
+    ui.add_space(4.0);
+    ui.checkbox(with_secrets, "Include the values of secrets");
+    if *with_secrets {
+        ui.colored_label(
+            theme::warning(ui.visuals().dark_mode),
+            "Everyone who gets the file can read them.",
+        );
+    }
+}
+
+fn import_summary(ui: &mut Ui, summary: &Summary) {
+    let count = |count: usize, name: &str| {
+        let end = if count == 1 { "" } else { "s" };
+        format!("{count} {name}{end}")
+    };
+    let requests = count(summary.requests, "request");
+    let environments = count(summary.environments, "environment");
+    ui.label(format!(
+        "Added {requests} and {environments} to \"{}\".",
+        summary.collection
+    ));
+    let mut list = |title: &str, lines: &[String]| {
+        if lines.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.strong(title);
+        egui::ScrollArea::vertical()
+            .id_salt(title)
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for line in lines {
+                    ui.label(format!("• {line}"));
+                }
+            });
+    };
+    list("Not taken over", &summary.notes);
+    list("Files that these requests send", &summary.files);
+    if !summary.files.is_empty() {
+        ui.weak("You are asked before one of them is sent for the first time.");
+    }
 }
 
 fn was_submitted(ui: &Ui, field: &egui::Response) -> bool {

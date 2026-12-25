@@ -1,0 +1,200 @@
+//! Import and export.
+
+use std::path::{Path, PathBuf};
+
+use askpad_core::{
+    bundle::{Bundle, Converted, EXTENSION, Item},
+    import,
+    storage::slug,
+};
+use eframe::egui::Ui;
+
+use super::{App, Purpose};
+use crate::{
+    modals::{Modal, Summary},
+    tab::Tab,
+    workspace::Entry,
+};
+
+const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
+
+impl App {
+    /// Asks how to export a collection, or an item for a path that is not empty.
+    pub(super) fn ask_to_export(&mut self, root: PathBuf, path: PathBuf) {
+        let Some(store) = self.workspace.store(&root) else {
+            return;
+        };
+        let name = match store.node(&path) {
+            Some(node) => node.name().to_owned(),
+            None => store.collection().name.clone(),
+        };
+        let has_secrets = path.as_os_str().is_empty()
+            && (store.collection().variables.iter().any(|v| v.secret)
+                || store
+                    .environments()
+                    .iter()
+                    .filter_map(|file| file.environment.as_ref().ok())
+                    .any(|environment| environment.value.variables.iter().any(|v| v.secret)));
+        self.modal = Some(Modal::Export {
+            root,
+            path,
+            name,
+            with_secrets: has_secrets.then_some(false),
+        });
+    }
+
+    pub(super) fn choose_export_file(
+        &mut self,
+        ui: &Ui,
+        root: PathBuf,
+        path: PathBuf,
+        name: &str,
+        with_secrets: bool,
+    ) {
+        let file = format!("{}.{EXTENSION}", slug(name));
+        let purpose = Purpose::Export {
+            root,
+            path,
+            with_secrets,
+        };
+        self.dialogs.save_file(ui.ctx(), purpose, &file);
+    }
+
+    pub(super) fn export(&mut self, root: &Path, path: &Path, with_secrets: bool, target: &Path) {
+        let Some(entry) = self.workspace.entry(root) else {
+            return;
+        };
+        let Ok(store) = &entry.store else { return };
+        let Converted { bundle, notes } = Bundle::collect(store, &entry.state, path, with_secrets);
+        match std::fs::write(target, bundle.to_json()) {
+            Ok(()) => self
+                .toasts
+                .info(format!("Exported to {}", target.display())),
+            Err(error) => self
+                .toasts
+                .error(format!("Could not write {}: {error}", target.display())),
+        }
+        for note in notes {
+            self.toasts.error(format!("Left out: {note}"));
+        }
+    }
+
+    /// Imports a file, or opens a folder with a collection.
+    pub fn import(&mut self, path: &Path) {
+        if path.is_dir() {
+            self.open_collection(path);
+            return;
+        }
+        match read_file(path) {
+            Ok(converted) => self.add_import(converted),
+            Err(error) => self.toasts.error(error),
+        }
+    }
+
+    fn add_import(&mut self, converted: Converted) {
+        let Converted { bundle, notes } = converted;
+        let mut summary = Summary {
+            requests: bundle.count_requests(),
+            environments: bundle.environments.len(),
+            files: bundle.files().into_iter().collect(),
+            notes,
+            ..Summary::default()
+        };
+        let target = self
+            .tab()
+            .root()
+            .or(self.workspace.entries.first().map(|e| e.root.as_path()))
+            .map(Path::to_owned)
+            .filter(|_| bundle.collection.is_none());
+        let result = match target {
+            Some(root) => self.add_to_collection(&root, bundle),
+            None => self.create_from(bundle),
+        };
+        match result {
+            Ok(name) => {
+                summary.collection = name;
+                self.modal = Some(Modal::Imported(summary));
+            }
+            Err(error) => self.toasts.error(format!("Could not import: {error}")),
+        }
+    }
+
+    fn add_to_collection(&mut self, root: &Path, bundle: Bundle) -> Result<String, String> {
+        let entry = self
+            .workspace
+            .entry_mut(root)
+            .ok_or("The collection is not open")?;
+        let store = entry.store.as_mut().map_err(|error| error.to_string())?;
+        // A single request is what the user wants to see next.
+        let is_single = matches!(bundle.items[..], [Item::Request(_)]);
+        bundle
+            .add_to(store, &mut entry.state, Path::new(""))
+            .map_err(|error| error.to_string())?;
+        entry.is_open = true;
+        let name = store.collection().name.clone();
+        let last = store.nodes().last().map(|node| node.path().to_owned());
+        self.save_state(root);
+        if let Some(path) = last.filter(|_| is_single) {
+            self.open(root.to_owned(), path);
+        }
+        Ok(name)
+    }
+
+    fn create_from(&mut self, bundle: Bundle) -> Result<String, String> {
+        let (store, state) = bundle
+            .create(&self.session.collections_dir)
+            .map_err(|error| error.to_string())?;
+        let root = store.root().to_owned();
+        let name = store.collection().name.clone();
+        let is_first = self.workspace.entries.is_empty();
+        self.workspace
+            .open(&root, &self.local)
+            .map_err(|error| error.to_string())?;
+        if let Some(Entry { state: current, .. }) = self.workspace.entry_mut(&root) {
+            *current = state;
+        }
+        self.save_state(&root);
+        if is_first && self.tab().is_blank() {
+            let id = self.tab().id;
+            self.tabs[self.active] = Tab {
+                collection: Some(root),
+                ..Tab::new(id, askpad_core::model::Request::default())
+            };
+        }
+        self.save_session();
+        Ok(name)
+    }
+
+    /// The files of an imported collection may be sent after the user agreed once.
+    pub(super) fn confirm_files(&mut self, index: usize) {
+        let tab = &self.tabs[index];
+        let Some(root) = tab.root().map(Path::to_owned) else {
+            return;
+        };
+        let files: Vec<_> = askpad_core::bundle::files_of(&tab.request)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let Some(entry) = self.workspace.entry_mut(&root) else {
+            return;
+        };
+        let before = entry.state.unconfirmed_files.len();
+        for file in files {
+            entry.state.unconfirmed_files.remove(&file);
+        }
+        if entry.state.unconfirmed_files.len() != before {
+            self.save_state(&root);
+        }
+    }
+}
+
+fn read_file(path: &Path) -> Result<Converted, String> {
+    let name = path.display();
+    let describe = |error: std::io::Error| format!("Could not read {name}: {error}");
+    if std::fs::metadata(path).map_err(describe)?.len() > MAX_FILE_BYTES {
+        return Err(format!("{name} is too large to be a collection"));
+    }
+    let bytes = std::fs::read(path).map_err(describe)?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{name} is not a text file"))?;
+    import::read(&text)
+}

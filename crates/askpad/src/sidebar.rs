@@ -24,6 +24,12 @@ pub enum Action {
     NewCollection,
     OpenCollection,
     ImportCurl,
+    Import,
+    /// An empty path stands for the whole collection.
+    Export {
+        root: PathBuf,
+        path: PathBuf,
+    },
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
@@ -85,6 +91,9 @@ pub fn ui(
                     action = Some(Action::OpenCollection);
                 }
                 ui.separator();
+                if ui.button("Import file…").clicked() {
+                    action = Some(Action::Import);
+                }
                 if ui.button("Paste curl command…").clicked() {
                     action = Some(Action::ImportCurl);
                 }
@@ -167,6 +176,12 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>) -> Option<A
             }
             if ui.button("Cookies…").clicked() {
                 action = Some(Action::Cookies(root.clone()));
+            }
+            if ui.button("Export…").clicked() {
+                action = Some(Action::Export {
+                    root: root.clone(),
+                    path: top(),
+                });
             }
             if ui.button("Rename…").clicked() {
                 action = Some(Action::RenameCollection(root.clone()));
@@ -380,6 +395,12 @@ fn node_menu(
         }
         if ui.button("Duplicate").clicked() {
             action = Some(Action::Duplicate {
+                root: root.clone(),
+                path: path.clone(),
+            });
+        }
+        if ui.button("Export…").clicked() {
+            action = Some(Action::Export {
                 root: root.clone(),
                 path: path.clone(),
             });

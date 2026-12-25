@@ -42,6 +42,8 @@ pub enum Problem {
     TooLong,
     /// The body was valid JSON until the values were inserted.
     BrokenJson,
+    /// A file that was named by an imported request.
+    ImportedFile(String),
 }
 
 impl fmt::Display for Problem {
@@ -51,6 +53,9 @@ impl fmt::Display for Problem {
             Self::NoValue(name) => write!(f, "The secret {{{{{name}}}}} has no value yet"),
             Self::Cycle(names) => write!(f, "Variables refer to themselves: {}", names.join(" → ")),
             Self::TooLong => f.write_str("The variables expand to too much text"),
+            Self::ImportedFile(path) => {
+                write!(f, "This request was imported and sends the file {path}")
+            }
             Self::BrokenJson => {
                 f.write_str("The JSON body is not valid once the values are filled in")
             }

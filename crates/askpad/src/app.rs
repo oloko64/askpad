@@ -46,6 +46,8 @@ use crate::{
 
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
+mod transfer;
+
 const SESSION_FILE: &str = "session.json";
 /// Changes are written to the session at most this often.
 const SESSION_INTERVAL: Duration = Duration::from_secs(2);
@@ -78,12 +80,27 @@ impl Default for Session {
 }
 
 enum Purpose {
-    BodyFile { tab: u64 },
-    PartFile { tab: u64, part: usize },
-    SaveBody { tab: u64 },
-    Download { tab: u64 },
+    BodyFile {
+        tab: u64,
+    },
+    PartFile {
+        tab: u64,
+        part: usize,
+    },
+    SaveBody {
+        tab: u64,
+    },
+    Download {
+        tab: u64,
+    },
     OpenCollection,
     NewCollectionParent,
+    Import,
+    Export {
+        root: PathBuf,
+        path: PathBuf,
+        with_secrets: bool,
+    },
 }
 
 pub struct App {
@@ -147,6 +164,10 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.receive_responses();
         self.receive_paths(ui);
+        let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+        for file in dropped {
+            self.import(file.path());
+        }
         if ui.input(|input| input.events.contains(&Event::WindowFocused(true))) {
             self.reload_collections();
         }
@@ -305,7 +326,10 @@ impl App {
             Some(response_panel::Action::Download) => {
                 self.choose_target(ui, Purpose::Download { tab });
             }
-            Some(response_panel::Action::SendAnyway) => self.send(true),
+            Some(response_panel::Action::SendAnyway) => {
+                self.confirm_files(self.active);
+                self.send(true);
+            }
             None => {}
         }
     }
@@ -404,6 +428,7 @@ impl App {
             collection: store.map(|store| store.collection().clone()),
             scopes: Arc::new(state.scopes(&tab.request, store)),
             cookies: entry.map(|entry| Arc::clone(&entry.cookies)),
+            unconfirmed_files: state.unconfirmed_files,
         }
     }
 
@@ -573,6 +598,8 @@ impl App {
             Action::OpenCollection => {
                 self.dialogs.pick_folder(ui.ctx(), Purpose::OpenCollection);
             }
+            Action::Import => self.dialogs.pick_file(ui.ctx(), Purpose::Import),
+            Action::Export { root, path } => self.ask_to_export(root, path),
             Action::ImportCurl => {
                 self.modal = Some(Modal::ImportCurl {
                     text: String::new(),
@@ -645,7 +672,7 @@ impl App {
 
     fn answered(&mut self, ui: &Ui, outcome: Outcome) {
         match outcome {
-            Outcome::Confirmed(modal) => self.confirmed(modal),
+            Outcome::Confirmed(modal) => self.confirmed(ui, modal),
             Outcome::Discarded(Modal::CloseChanged { tab, .. }) => self.close(tab),
             Outcome::Discarded(Modal::Conflict { tab, close, .. }) => {
                 self.load_from_disk(tab);
@@ -661,8 +688,15 @@ impl App {
         }
     }
 
-    fn confirmed(&mut self, modal: Modal) {
+    fn confirmed(&mut self, ui: &Ui, modal: Modal) {
         match modal {
+            Modal::Imported(_) => {}
+            Modal::Export {
+                root,
+                path,
+                name,
+                with_secrets,
+            } => self.choose_export_file(ui, root, path, &name, with_secrets == Some(true)),
             Modal::ImportCurl { text } => {
                 if let Some(request) = self.read_curl(&text) {
                     if !self.tab().is_blank() {
@@ -1190,6 +1224,12 @@ impl App {
         for (purpose, path) in self.dialogs.poll() {
             match purpose {
                 Purpose::OpenCollection => self.open_collection(&path),
+                Purpose::Import => self.import(&path),
+                Purpose::Export {
+                    root,
+                    path: item,
+                    with_secrets,
+                } => self.export(&root, &item, with_secrets, &path),
                 Purpose::NewCollectionParent => {
                     if let Some(Modal::NewCollection { parent, .. }) = &mut self.modal {
                         *parent = path.display().to_string();

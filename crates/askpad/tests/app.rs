@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use askpad::app::App;
 use askpad_core::{
+    bundle::{Bundle, Item, Settings},
     local::LocalStore,
     model::{
         ApiKeyPlacement, Auth, Body, Capture, CaptureSource, KeyValue, Part, PartValue, Request,
@@ -683,4 +684,66 @@ fn messages_are_sent_over_a_websocket() {
         panic!("not a WebSocket");
     };
     assert_eq!(messages.len(), 2);
+}
+
+fn import(harness: &mut TestHarness, name: &str, text: &str) {
+    let path = harness.state().dir.path().join(name);
+    std::fs::write(&path, text).unwrap();
+    harness.state_mut().app.as_mut().unwrap().import(&path);
+    harness.run();
+}
+
+#[test]
+fn an_import_is_summarized_and_its_files_are_confirmed() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let secret = harness.state().dir.path().join("private.txt");
+    std::fs::write(&secret, "private").unwrap();
+    let mut upload = Request {
+        name: "Upload".into(),
+        method: "POST".into(),
+        url: server.uri(),
+        ..Request::default()
+    };
+    upload.body = Body::File {
+        path: secret.display().to_string(),
+        content_type: String::new(),
+    };
+    let request = Item::Request(Box::new(upload));
+    let mut bundle = Bundle {
+        collection: Some(Settings {
+            name: "Shared".into(),
+            ..Settings::default()
+        }),
+        items: vec![request.clone()],
+        ..Bundle::default()
+    };
+    import(&mut harness, "all.json", &bundle.to_json());
+    harness.get_by_label("Added 1 request and 0 environments to \"Shared\".");
+    harness.get_by_label_contains("private.txt");
+    click(&mut harness, "OK");
+    click(&mut harness, "Upload");
+    click(&mut harness, "Send");
+    harness.get_by_label_contains("This request was imported and sends the file");
+    assert!(
+        runtime
+            .block_on(server.received_requests())
+            .unwrap()
+            .is_empty()
+    );
+    click(&mut harness, "Send anyway");
+    wait_for(&mut harness, "200 OK");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+
+    // A single request goes into the collection that is in use.
+    bundle.collection = None;
+    import(&mut harness, "one.json", &bundle.to_json());
+    click(&mut harness, "OK");
+    assert_eq!(names(&harness, "shared"), ["Upload", "Upload"]);
+    import(&mut harness, "bad.json", "{}");
+    harness.get_by_label("askpad does not know this kind of file");
+
+    choose(&mut harness, "Shared", "Export…");
+    harness.get_by_label("Choose file…");
 }

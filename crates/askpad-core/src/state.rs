@@ -1,7 +1,7 @@
 //! What belongs to a collection but must not be shared with it: secrets,
 //! values taken from responses and the selected environment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -24,6 +24,10 @@ pub struct State {
     /// Values by scope and name. They replace the values in the files.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub values: BTreeMap<String, Values>,
+    /// Files that imported requests name. Someone else wrote those requests, so the
+    /// user is asked before such a file is sent for the first time.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unconfirmed_files: BTreeSet<String>,
 }
 
 pub fn environment_scope(file: &str) -> String {
