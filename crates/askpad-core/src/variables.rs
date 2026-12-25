@@ -52,6 +52,9 @@ pub enum Problem {
     Missing(String),
     /// A secret that has no value on this computer.
     NoValue(String),
+    /// A variable that is not secret and has no value. Without it, `DELETE /users/{{id}}`
+    /// would go to `/users/`.
+    Empty(String),
     /// A secret whose value needs the password first.
     Locked(String),
     /// The names in the order in which they refer to each other.
@@ -68,6 +71,7 @@ impl fmt::Display for Problem {
         match self {
             Self::Missing(name) => write!(f, "{{{{{name}}}}} is not defined"),
             Self::NoValue(name) => write!(f, "The secret {{{{{name}}}}} has no value yet"),
+            Self::Empty(name) => write!(f, "The variable {{{{{name}}}}} has no value yet"),
             Self::Locked(name) => {
                 write!(
                     f,
@@ -89,7 +93,6 @@ impl fmt::Display for Problem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Layer {
     source: Source,
-    /// `None` for a secret without a value.
     values: BTreeMap<String, Value>,
 }
 
@@ -104,6 +107,7 @@ impl fmt::Debug for Value {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Value {
+    /// `None` if it is empty.
     text: Option<String>,
     secret: bool,
 }
@@ -133,9 +137,9 @@ impl Scopes {
             .iter()
             .filter(|variable| variable.enabled && !variable.name.trim().is_empty())
             .map(|variable| {
-                let has_no_value = variable.secret && variable.value.is_empty();
+                let text = Some(&variable.value).filter(|value| !value.is_empty());
                 let value = Value {
-                    text: (!has_no_value).then(|| variable.value.clone()),
+                    text: text.cloned(),
                     secret: variable.secret,
                 };
                 (variable.name.trim().to_owned(), value)
@@ -168,7 +172,11 @@ impl Scopes {
         let text = resolver.resolve(&format!("{{{{{name}}}}}"));
         Some(Info {
             source: source.clone(),
-            value: with_dots(&text),
+            value: if value.text.is_none() && !value.secret {
+                String::new()
+            } else {
+                with_dots(&text)
+            },
             secret: value.secret,
             problems: resolver.problems,
         })
@@ -437,10 +445,13 @@ impl<'a> Resolver<'a> {
             return Some(Problem::Missing(name.to_owned()));
         };
         let Some(text) = &value.text else {
-            if let Some(trace) = &mut self.trace {
-                trace.add(name, source, None);
-            }
             let name = name.to_owned();
+            if !value.secret {
+                return Some(Problem::Empty(name));
+            }
+            if let Some(trace) = &mut self.trace {
+                trace.add(&name, source, None);
+            }
             return Some(if scopes.is_locked {
                 Problem::Locked(name)
             } else {
@@ -603,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_variables_and_empty_secrets() {
+    fn disabled_and_empty_variables() {
         let off = Variable {
             enabled: false,
             ..Variable::new("x", "off")
@@ -616,8 +627,17 @@ mod tests {
         scopes.add(Source::Request, &[off, secret, Variable::new("e", "")]);
         scopes.add(Source::Collection, &variables(&[("x", "on"), ("s", "no")]));
         let mut resolver = Resolver::new(&scopes);
-        assert_eq!(resolver.resolve("{{x}}[{{e}}]{{s}}"), "on[]{{s}}");
-        assert_eq!(resolver.problems, [Problem::NoValue("s".into())]);
+        assert_eq!(resolver.resolve("{{x}}[{{e}}]{{s}}"), "on[{{e}}]{{s}}");
+        let problems = [Problem::Empty("e".into()), Problem::NoValue("s".into())];
+        assert_eq!(resolver.problems, problems);
+        assert_eq!(
+            problems.map(|problem| problem.to_string()),
+            [
+                "The variable {{e}} has no value yet",
+                "The secret {{s}} has no value yet"
+            ]
+        );
+        assert_eq!(scopes.info("e").unwrap().value, "");
     }
 
     #[test]

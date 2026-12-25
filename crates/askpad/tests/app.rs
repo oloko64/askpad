@@ -847,6 +847,31 @@ fn add_row(harness: &mut TestHarness, name: &str, value: &str) {
 }
 
 #[test]
+fn an_empty_variable_stops_the_request() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    *request(&mut harness) = Request {
+        method: "DELETE".into(),
+        url: format!("{}/users/{{{{id}}}}", server.uri()),
+        variables: vec![Variable::new("id", "")],
+        ..Request::default()
+    };
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "The variable {{id}} has no value yet");
+    let received = |server: &MockServer| {
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        let paths = requests.iter().map(|request| request.url.path().to_owned());
+        paths.collect::<Vec<_>>()
+    };
+    assert_eq!(received(&server), [""; 0]);
+
+    request(&mut harness).variables[0].value = "7".into();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(received(&server), ["/users/7"]);
+}
+
+#[test]
 fn variables_are_used_and_can_differ_per_environment() {
     let (runtime, server) = server(ResponseTemplate::new(200));
     let mut harness = harness();
