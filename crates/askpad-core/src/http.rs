@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     error::Error as _,
     fmt::{self, Write as _},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -42,6 +43,7 @@ pub const MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 /// How errors are worded that a client certificate can solve.
 pub const NEEDS_CERTIFICATE: &str = "requires a client certificate";
+pub const MAY_NEED_CERTIFICATE: &str = "may require a client certificate that it accepts";
 pub const REFUSES_CERTIFICATE: &str = "does not accept the client certificate";
 /// A server only sends these about the certificate of the client.
 const CERTIFICATE_ALERTS: [&str; 9] = [
@@ -705,6 +707,30 @@ pub(crate) fn cause(error: &reqwest::Error) -> String {
     cause
 }
 
+/// Whether the server ended the connection instead of answering.
+fn is_cut_off(error: &reqwest::Error) -> bool {
+    let mut source = error.source();
+    while let Some(error) = source {
+        let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+        if matches!(
+            kind,
+            Some(
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            )
+        ) || error
+            .to_string()
+            .contains("closed before message completed")
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// Explains an error in one line, with the original cause at the end.
 pub(crate) fn describe(error: &reqwest::Error) -> String {
     let mut cause = cause(error);
@@ -727,6 +753,16 @@ pub(crate) fn describe(error: &reqwest::Error) -> String {
         format!("Could not connect to {host}")
     } else if error.is_body() || error.is_decode() {
         format!("The connection to {host} broke while the body was arriving")
+    } else if is_cut_off(error) {
+        // Windows drops the alert about a missing certificate if the server closes the
+        // connection at once, so this can be all that is left of it.
+        let is_encrypted = error.url().is_some_and(|url| url.scheme() == "https");
+        let hint = if is_encrypted {
+            format!(". It {MAY_NEED_CERTIFICATE}")
+        } else {
+            String::new()
+        };
+        return format!("{host} closed the connection without an answer{hint}");
     } else {
         "The request failed".to_owned()
     };

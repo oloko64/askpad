@@ -26,7 +26,7 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     runtime::Runtime,
 };
 use tokio_rustls::{
@@ -37,6 +37,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer},
         server::WebPkiClientVerifier,
     },
+    server::TlsStream,
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -166,6 +167,18 @@ struct Server {
     _runtime: Runtime,
 }
 
+/// Windows throws away an alert that the client has not read yet when the connection is
+/// reset. A refused client is therefore the one who closes it.
+async fn accept(acceptor: &TlsAcceptor, stream: TcpStream) -> Option<TlsStream<TcpStream>> {
+    match acceptor.accept(stream).into_fallible().await {
+        Ok(stream) => Some(stream),
+        Err((_, mut stream)) => {
+            let _ = stream.read_to_end(&mut Vec::new()).await;
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Asks {
     Required,
@@ -178,7 +191,7 @@ impl Server {
         asks: Asks,
         answer: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> Self {
-        let own = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        let own = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
         let private = PrivateKeyDer::try_from(own.signing_key.serialize_der()).unwrap();
         let provider = Arc::new(aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
@@ -206,7 +219,7 @@ impl Server {
                 let (acceptor, all) = (acceptor.clone(), Arc::clone(&all));
                 let answer = Arc::clone(&answer);
                 tokio::spawn(async move {
-                    let Ok(mut stream) = acceptor.accept(stream).await else {
+                    let Some(mut stream) = accept(&acceptor, stream).await else {
                         return;
                     };
                     let shown = stream.get_ref().1.peer_certificates();
@@ -246,6 +259,7 @@ impl Server {
                     let answer = answer(&path);
                     stream.write_all(answer.as_bytes()).await.unwrap();
                     let _ = stream.shutdown().await;
+                    let _ = stream.read(&mut [0; 16]).await;
                 });
             }
         });
@@ -257,11 +271,11 @@ impl Server {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("https://localhost:{}{path}", self.port)
+        format!("https://127.0.0.1:{}{path}", self.port)
     }
 
     fn host(&self) -> String {
-        format!("localhost:{}", self.port)
+        format!("127.0.0.1:{}", self.port)
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -385,7 +399,7 @@ fn servers_accept_every_kind_of_file() {
         let identity = identity.unwrap_or_else(|error| panic!("{kind}: {error}"));
         assert_eq!(identity.name, "Anna");
         assert!(!identity.is_expired());
-        let request = with(&get(&server.url("/")), &[row("localhost", &identity)], None);
+        let request = with(&get(&server.url("/")), &[row("127.0.0.1", &identity)], None);
         let response = send(request).unwrap_or_else(|error| panic!("{kind}: {error}"));
         assert_eq!(response.status, 200);
         assert_eq!(server.clients(), [Some("Anna".into())], "{kind}");
@@ -463,11 +477,11 @@ fn only_matching_rows_that_are_on_are_used() {
     let ben = folder.identity(&authority.client("Ben"));
     let off = Certificate {
         enabled: false,
-        ..row("localhost", &anna)
+        ..row("127.0.0.1", &anna)
     };
     let dev = Certificate {
         environment: Some("dev.json".into()),
-        ..row("localhost", &ben)
+        ..row("127.0.0.1", &ben)
     };
     let request = get(&server.url("/"));
     let mut engine = engine();
@@ -479,11 +493,11 @@ fn only_matching_rows_that_are_on_are_used() {
     assert_eq!(sent(&[off], None), None);
     assert_eq!(sent(&[row("other.io", &anna)], None), None);
     assert_eq!(sent(std::slice::from_ref(&dev), None), None);
-    let all = [row("localhost", &anna), dev];
+    let all = [row("127.0.0.1", &anna), dev];
     assert_eq!(sent(&all, None), Some("Anna".into()));
     assert_eq!(sent(&all, Some("dev.json")), Some("Ben".into()));
     // A replaced certificate has the same row, but not the same connection.
-    assert_eq!(sent(&[row("localhost", &ben)], None), Some("Ben".into()));
+    assert_eq!(sent(&[row("127.0.0.1", &ben)], None), Some("Ben".into()));
 }
 
 #[test]
@@ -493,12 +507,46 @@ fn a_missing_certificate_is_explained() {
     let stranger = Folder::new().identity(&Authority::new().client("Eve"));
     for _ in 0..5 {
         let error = send(with(&get(&server.url("/")), &[], None)).unwrap_err();
-        assert_eq!(error, "localhost requires a client certificate");
-        let rows = [row("localhost", &stranger)];
+        assert_eq!(error, "127.0.0.1 requires a client certificate");
+        let rows = [row("127.0.0.1", &stranger)];
         let error = send(with(&get(&server.url("/")), &rows, None)).unwrap_err();
         assert!(
-            error.starts_with("localhost does not accept the client certificate"),
+            error.starts_with("127.0.0.1 does not accept the client certificate"),
             "{error}"
+        );
+    }
+}
+
+/// All that is left of a refusal if the alert got lost, as on Windows.
+#[test]
+fn a_connection_that_is_cut_off_hints_at_certificates() {
+    let own = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+    let private = PrivateKeyDer::try_from(own.signing_key.serialize_der()).unwrap();
+    let config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![own.cert.der().clone()], private)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let runtime = Runtime::new().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    runtime.spawn(async move {
+        let mut waits = [0, 200].into_iter().cycle().map(Duration::from_millis);
+        while let Ok((stream, _)) = listener.accept().await {
+            let stream = acceptor.accept(stream).await.unwrap();
+            // With a request that nobody read, closing resets the connection.
+            tokio::time::sleep(waits.next().unwrap()).await;
+            drop(stream);
+        }
+    });
+    for _ in 0..4 {
+        let request = with(&get(&format!("https://127.0.0.1:{port}/")), &[], None);
+        assert_eq!(
+            send(request).unwrap_err(),
+            "127.0.0.1 closed the connection without an answer. \
+             It may require a client certificate that it accepts"
         );
     }
 }
@@ -587,7 +635,7 @@ fn redirects_change_the_request_like_without_certificates() {
                 };
                 let without = run(&[]);
                 assert_eq!(without.len(), 2);
-                let with = run(&[row("localhost", &identity)]);
+                let with = run(&[row("127.0.0.1", &identity)]);
                 assert_eq!(with, without, "{method} {status} {place}");
             }
         }
@@ -607,7 +655,7 @@ fn redirects_send_a_file_again_and_share_the_time() {
         "/start" => redirect(307, "/end"),
         _ => ok(path),
     });
-    let rows = [row("localhost", &identity)];
+    let rows = [row("127.0.0.1", &identity)];
     let mut request = get(&server.url("/start"));
     request.method = "PUT".into();
     request.body = Body::File {
@@ -622,7 +670,7 @@ fn redirects_send_a_file_again_and_share_the_time() {
     request.options.timeout_seconds = 1;
     let start = Instant::now();
     let error = send(with(&request, &rows, None)).unwrap_err();
-    assert_eq!(error, "localhost did not answer in time");
+    assert_eq!(error, "127.0.0.1 did not answer in time");
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 
@@ -638,7 +686,7 @@ fn downloads_use_certificates() {
     let target = folder.0.path().join("download");
     let request = with(
         &get(&server.url("/start")),
-        &[row("localhost", &identity)],
+        &[row("127.0.0.1", &identity)],
         None,
     );
     let mut engine = engine();
@@ -655,7 +703,7 @@ fn websockets_use_certificates() {
     let authority = Authority::new();
     let identity = Folder::new().identity(&authority.client("Anna"));
     let runtime = Runtime::new().unwrap();
-    let own = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let own = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
     let private = PrivateKeyDer::try_from(own.signing_key.serialize_der()).unwrap();
     let provider = Arc::new(aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
@@ -672,17 +720,20 @@ fn websockets_use_certificates() {
     let port = listener.local_addr().unwrap().port();
     runtime.spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let Ok(stream) = acceptor.accept(stream).await else {
-                continue;
-            };
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            while socket.next().await.is_some() {}
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Some(stream) = accept(&acceptor, stream).await else {
+                    return;
+                };
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while socket.next().await.is_some() {}
+            });
         }
     });
-    let target = format!("wss://localhost:{port}/");
+    let target = format!("wss://127.0.0.1:{port}/");
     let to = target.clone();
     let first = Server::new(&authority, Asks::Required, move |_| redirect(302, &to));
-    let rows = [row("localhost", &identity)];
+    let rows = [row("127.0.0.1", &identity)];
     let mut engine = engine();
     let mut open = |url: &str, rows: &[Certificate]| {
         let request = Request {
@@ -707,5 +758,5 @@ fn websockets_use_certificates() {
     assert_eq!(open(&first.url("/").replace("https", "wss"), &rows), Ok(()));
     assert_eq!(first.clients(), [Some("Anna".into())]);
     let error = open(&target, &[]).unwrap_err();
-    assert_eq!(error, "localhost requires a client certificate");
+    assert_eq!(error, "127.0.0.1 requires a client certificate");
 }

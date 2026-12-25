@@ -18,6 +18,6 @@
 
 **Kept connections.** `Clients` keeps one client for each certificate. The id of an `Identity` changes with its content. `Engine::forget_clients` drops them after a change in the settings.
 
-**Errors.** Servers answer with TLS alerts. `describe` turns those about certificates into `NEEDS_CERTIFICATE` or `REFUSES_CERTIFICATE`, and `response_panel::failure` says what to do. With TLS 1.2, a missing certificate is often only a `HandshakeFailure`.
+**Errors.** Servers answer with TLS alerts. `describe` turns those about certificates into `NEEDS_CERTIFICATE` or `REFUSES_CERTIFICATE`, and `response_panel::failure` says what to do. If the server closes the connection at once, Windows can lose the alert. `describe` then only says that the server may require one (`MAY_NEED_CERTIFICATE`). With TLS 1.2, a missing certificate is often only a `HandshakeFailure`.
 
 **Not possible yet.** An own certificate authority, keys on a smart card or in the key store of the system, and importing certificates from other programs.

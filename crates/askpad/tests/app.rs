@@ -421,15 +421,25 @@ fn server_for_certificates() -> (tokio::runtime::Runtime, String, [String; 2]) {
     let port = listener.local_addr().unwrap().port();
     runtime.spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let Ok(mut stream) = acceptor.accept(stream).await else {
-                continue;
-            };
-            let mut buffer = [0; 4096];
-            if stream.read(&mut buffer).await.is_ok_and(|count| count > 0) {
-                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(answer).await;
-                let _ = stream.shutdown().await;
-            }
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0; 4096];
+                let mut stream = match acceptor.accept(stream).into_fallible().await {
+                    Ok(stream) => stream,
+                    Err((_, mut stream)) => {
+                        // Windows loses the alert if the server closes the connection first.
+                        while stream.read(&mut buffer).await.is_ok_and(|count| count > 0) {}
+                        return;
+                    }
+                };
+                if stream.read(&mut buffer).await.is_ok_and(|count| count > 0) {
+                    let answer =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(answer).await;
+                    let _ = stream.shutdown().await;
+                    let _ = stream.read(&mut buffer).await;
+                }
+            });
         }
     });
     let address = format!("https://localhost:{port}");

@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use askpad_core::{
-    http::{MAX_BODY_BYTES, NEEDS_CERTIFICATE, REFUSES_CERTIFICATE, Response},
+    http::{
+        MAX_BODY_BYTES, MAY_NEED_CERTIFICATE, NEEDS_CERTIFICATE, REFUSES_CERTIFICATE, Response,
+    },
     model::{Body, Request},
     sync::leaks::is_secret_header,
     variables::Source,
@@ -106,7 +108,12 @@ pub fn failure(ui: &mut Ui, error: &str) {
         if is_unclear {
             ui.weak("The server may require a client certificate.");
         }
-        if is_unclear || error.contains(NEEDS_CERTIFICATE) || error.contains(REFUSES_CERTIFICATE) {
+        let is_about_certificates = [NEEDS_CERTIFICATE, MAY_NEED_CERTIFICATE, REFUSES_CERTIFICATE];
+        if is_unclear
+            || is_about_certificates
+                .iter()
+                .any(|text| error.contains(text))
+        {
             ui.weak(if is_locked {
                 "Unlock your secrets first, so askpad can use your certificates."
             } else {

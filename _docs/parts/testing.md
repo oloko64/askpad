@@ -30,6 +30,7 @@ Things that cost time before:
 - A window whose content grows is centered again only in the next frame. Ask for a repaint, as `ReviewWindow::show` does.
 - `Harness::run` fails if the app never stops drawing, so do not use a spinner where tests wait.
 - If a label and its field have the same name, `fill` picks the field, but `get_by_label` finds both.
+- A test server that refuses a client must wait until the client closes the connection. Windows otherwise throws the reason away. See `accept` in `tests/certificates.rs`.
 - Tests that use Git must not depend on the settings of the person who runs them, such as signing. See `set_up_repository`.
 - Tests and trials never use `SystemKeyStore`, because that is the key store of the person who runs them. Use `MemoryKeyStore`. `fail` makes it missing or locked. `restart` keeps it, like a computer does.
 - The app opens its data on a thread. `harness_in` waits until it is there.
