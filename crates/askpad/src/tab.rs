@@ -1,7 +1,7 @@
 //! One open request with its response.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -83,6 +83,8 @@ pub struct SavedTab {
     /// The edited request and the version on disk that it is based on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<Box<(Request, Request)>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    captured: BTreeMap<String, String>,
 }
 
 impl SavedTab {
@@ -95,6 +97,7 @@ impl SavedTab {
                 let (request, saved) = *draft;
                 let mut tab = Tab {
                     saved,
+                    captured: self.captured,
                     ..Tab::open(id, source, request)
                 };
                 tab.refresh(&current);
@@ -102,6 +105,7 @@ impl SavedTab {
             }
             (source, Some(draft), _) => Some(Tab {
                 collection: source.map(|source| source.root).or(self.collection),
+                captured: self.captured,
                 ..Tab::new(id, draft.0)
             }),
             (_, None, _) => None,
@@ -117,6 +121,9 @@ pub struct Tab {
     /// The request as it is on disk.
     pub saved: Request,
     pub request: Request,
+    /// Values that responses put into variables of the request. They are never
+    /// written to its file, which others can read.
+    pub captured: BTreeMap<String, String>,
     pub section: Section,
     /// The WebSocket message that is being edited.
     pub message: usize,
@@ -139,6 +146,7 @@ impl Tab {
             collection: None,
             saved: Request::default(),
             request,
+            captured: BTreeMap::new(),
             section: Section::Params,
             message: 0,
             response: ResponseState::Empty,
@@ -169,25 +177,50 @@ impl Tab {
         SavedTab {
             source: self.source.clone(),
             collection: self.collection.clone(),
-            draft: self
-                .is_changed()
+            draft: (self.request != self.saved)
                 .then(|| Box::new((self.request.clone(), self.saved.clone()))),
+            captured: self.captured.clone(),
         }
     }
 
     /// Takes over the version that is on disk now, unless there are own changes.
     pub fn refresh(&mut self, current: &Request) {
-        if !self.is_changed() && self.request != *current {
-            self.request = current.clone();
-            self.check_json();
+        if !self.is_changed() && self.saved != *current {
+            self.replace(current.clone());
         }
-        if self.request == *current {
+        if self.for_file() == *current {
             self.saved = current.clone();
         }
     }
 
+    /// Shows what is on disk.
+    pub fn replace(&mut self, current: Request) {
+        self.request = current.clone();
+        self.saved = current;
+        self.captured.clear();
+        self.check_json();
+    }
+
+    /// The request as it is written to its file. Captured values become what they
+    /// were before, unless the user changed them since.
+    pub fn for_file(&self) -> Request {
+        let mut request = self.request.clone();
+        for variable in &mut request.variables {
+            if self.captured.get(variable.name.trim()) == Some(&variable.value) {
+                let mut saved = self.saved.variables.iter();
+                variable.value = saved
+                    .find(|saved| saved.name == variable.name)
+                    .map_or_else(String::new, |saved| saved.value.clone());
+            }
+        }
+        request
+    }
+
     pub fn is_changed(&self) -> bool {
-        self.request != self.saved
+        if self.captured.is_empty() {
+            return self.request != self.saved;
+        }
+        self.for_file() != self.saved
     }
 
     /// A new tab that was not used yet.

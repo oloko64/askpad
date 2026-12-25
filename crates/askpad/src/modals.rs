@@ -24,7 +24,8 @@ pub enum Modal {
     },
     NewCollection {
         name: String,
-        parent: String,
+        /// Only for showing it.
+        folder: String,
     },
     RenameCollection {
         root: PathBuf,
@@ -55,6 +56,10 @@ pub enum Modal {
     CloseChanged {
         tab: u64,
         name: String,
+    },
+    /// Tabs with changes would be lost, since drafts are locked.
+    QuitLocked {
+        changed: usize,
     },
     /// The file was changed by another program since it was opened.
     Conflict {
@@ -87,7 +92,6 @@ pub enum Outcome {
     Confirmed(Modal),
     /// The second choice, such as closing without saving.
     Discarded(Modal),
-    ChooseParent,
 }
 
 impl Modal {
@@ -102,7 +106,7 @@ impl Modal {
             Self::NewFolder { .. } => "New folder",
             Self::Rename { .. } => "Rename",
             Self::SaveAs { .. } => "Save request",
-            Self::CloseChanged { .. } => "Unsaved changes",
+            Self::CloseChanged { .. } | Self::QuitLocked { .. } => "Unsaved changes",
             Self::Conflict { .. } => "Changed on disk",
         }
     }
@@ -118,6 +122,7 @@ impl Modal {
             Self::Imported(_) => "OK",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::Conflict { .. } => "Keep mine",
+            Self::QuitLocked { .. } => "Quit without saving",
         }
     }
 
@@ -133,24 +138,22 @@ impl Modal {
             | Self::Imported(_)
             | Self::ImportCurl { .. }
             | Self::CloseChanged { .. }
+            | Self::QuitLocked { .. }
             | Self::Conflict { .. } => None,
         }
     }
 
     fn is_complete(&mut self) -> bool {
         let has_target = !matches!(self, Self::SaveAs { target: None, .. });
-        let has_parent =
-            !matches!(self, Self::NewCollection { parent, .. } if parent.trim().is_empty());
         let has_name = self.name_mut().is_none_or(|name| !name.trim().is_empty());
         let has_command = !matches!(self, Self::ImportCurl { text } if !curl::is_curl(text));
-        has_target && has_parent && has_name && has_command
+        has_target && has_name && has_command
     }
 }
 
 /// Shows the open modal. Clears it when it is answered or canceled.
 pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> Option<Outcome> {
     let current = modal.as_mut()?;
-    let mut outcome = None;
     let mut canceled = false;
     let mut confirmed = false;
     let mut discarded = false;
@@ -163,6 +166,13 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         if let Modal::CloseChanged { name, .. } = current {
             ui.label(format!("\"{name}\" has changes that are not saved."));
         }
+        if let Modal::QuitLocked { changed } = current {
+            let requests = count(*changed, "open request");
+            ui.label(format!(
+                "{requests} with changes that are not saved. \
+                 Drafts cannot be kept while your secrets are locked."
+            ));
+        }
         if let Modal::Conflict { name, .. } = current {
             ui.label(format!(
                 "Another program changed \"{name}\" while you were editing it. \
@@ -173,21 +183,8 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             submitted |= name_field(ui, name);
         }
         match current {
-            Modal::NewCollection { parent, .. } => {
-                ui.label("Create the folder in");
-                ui.horizontal(|ui| {
-                    let field = ui
-                        .add(
-                            TextEdit::singleline(parent)
-                                .desired_width(ui.available_width() - 100.0)
-                                .margin(egui::Margin::symmetric(7, 5)),
-                        )
-                        .accessible_name("Location");
-                    submitted |= was_submitted(ui, &field);
-                    if ui.button("Choose…").clicked() {
-                        outcome = Some(Outcome::ChooseParent);
-                    }
-                });
+            Modal::NewCollection { folder, .. } => {
+                ui.weak(format!("Gets its own folder in {folder}"));
             }
             Modal::ImportCurl { text } => {
                 egui::ScrollArea::vertical()
@@ -220,6 +217,7 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             let discard = match current {
                 Modal::CloseChanged { .. } => Some("Discard changes"),
                 Modal::Conflict { .. } => Some("Load from disk"),
+                Modal::QuitLocked { .. } => Some("Unlock secrets…"),
                 _ => None,
             };
             if let Some(label) = discard {
@@ -235,10 +233,10 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             Outcome::Discarded(answered)
         });
     }
-    if canceled || (outcome.is_none() && response.should_close()) {
+    if canceled || response.should_close() {
         *modal = None;
     }
-    outcome
+    None
 }
 
 fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
@@ -264,11 +262,12 @@ fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
     }
 }
 
+pub fn count(count: usize, name: &str) -> String {
+    let end = if count == 1 { "" } else { "s" };
+    format!("{count} {name}{end}")
+}
+
 fn import_summary(ui: &mut Ui, summary: &Summary) {
-    let count = |count: usize, name: &str| {
-        let end = if count == 1 { "" } else { "s" };
-        format!("{count} {name}{end}")
-    };
     let requests = count(summary.requests, "request");
     let environments = count(summary.environments, "environment");
     ui.label(format!(

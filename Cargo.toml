@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/askpad-core", "crates/askpad"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/oloko64/askpad"
 
 [workspace.dependencies]
-askpad-core = { path = "crates/askpad-core", version = "0.4.0" }
+askpad-core = { path = "crates/askpad-core", version = "0.5.0" }
 directories = "6"
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
@@ -24,8 +24,10 @@ eframe = { version = "0.38.1", default-features = false, features = [
 ] }
 
 egui_kittest = "0.38.1"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.22"
 brotli = "8"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 encoding_rs = "0.8"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -67,6 +69,8 @@ tokio-tungstenite = "0.28"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 wiremock = "0.6"
+winresource = { version = "0.1.34", default-features = false }
+zeroize = "1.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -90,6 +94,13 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Without this, a password takes many seconds to check.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

@@ -12,6 +12,7 @@ pub mod history;
 pub mod http;
 pub mod import;
 pub mod json;
+pub mod library;
 pub mod local;
 pub mod model;
 pub mod prepare;
@@ -19,8 +20,10 @@ pub mod resolve;
 pub mod socket;
 pub mod state;
 pub mod storage;
+pub mod sync;
 pub mod url;
 pub mod variables;
+pub mod vault;
 
 /// Release version. The release workflow sets `ASKPAD_VERSION` from the git tag;
 /// other builds fall back to the version in `Cargo.toml`.

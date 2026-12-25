@@ -1,18 +1,20 @@
 //! Ties the panels, the collections, the HTTP engine and the dialogs together.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use askpad_core::{
+    bundle::files_of,
     capture,
     codegen::Language,
     history::History,
     http::{self, Engine},
     import::curl,
-    local::{LocalStore, default_collections_dir},
+    local::{LocalStore, PREFERENCES_FILE, default_collections_dir},
     model::{Body, Collection, PartValue, Request},
     resolve::resolve_message,
     socket::State,
@@ -22,7 +24,7 @@ use askpad_core::{
 };
 use eframe::egui::{
     self, Align, CentralPanel, ComboBox, Context, Event, Frame, Key, Layout, Margin, Modifiers,
-    Panel, Ui,
+    Panel, Ui, ViewportCommand,
 };
 use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
@@ -32,14 +34,17 @@ use crate::{
     cookie_window::{self, CookieWindow},
     dialogs::Dialogs,
     fields,
+    folder_window::FolderWindow,
     history_window::{self, HistoryWindow},
     modals::{self, ExportOptions, Modal, Outcome},
+    password::PasswordWindow,
     preferences::Preferences,
     quick_open::{self, QuickOpen},
     request_panel, response_panel,
     response_panel::Shown,
     settings::{self, Settings},
     sidebar,
+    sync_panel::SyncPanel,
     tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
     toasts::{Toasts, Undo},
@@ -48,6 +53,9 @@ use crate::{
 
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
+mod folder;
+mod locking;
+mod syncing;
 mod transfer;
 
 const SESSION_FILE: &str = "session.json";
@@ -58,27 +66,43 @@ const SESSION_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Session {
-    collections: Vec<PathBuf>,
-    /// The folder that is suggested for a new collection.
-    collections_dir: PathBuf,
     tabs: Vec<SavedTab>,
     active: usize,
     /// Used the last time for showing code.
     language: Language,
     keep_history: bool,
-    preferences: Preferences,
 }
 
 impl Default for Session {
     fn default() -> Self {
         Self {
-            collections: Vec::new(),
-            collections_dir: default_collections_dir(),
             tabs: Vec::new(),
             active: 0,
             language: Language::default(),
             keep_history: true,
+        }
+    }
+}
+
+/// What is needed before the password is entered. This is never encrypted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Basics {
+    preferences: Preferences,
+    collections: Vec<PathBuf>,
+    /// The folder that holds all collections.
+    collections_dir: PathBuf,
+    /// Collections in the folder that the user does not want to see.
+    closed: BTreeSet<PathBuf>,
+}
+
+impl Default for Basics {
+    fn default() -> Self {
+        Self {
             preferences: Preferences::default(),
+            collections: Vec::new(),
+            collections_dir: default_collections_dir(),
+            closed: BTreeSet::new(),
         }
     }
 }
@@ -98,7 +122,7 @@ enum Purpose {
         tab: u64,
     },
     OpenCollection,
-    NewCollectionParent,
+    CollectionsFolder,
     Import,
     Export {
         root: PathBuf,
@@ -114,6 +138,9 @@ pub struct App {
     session: Session,
     /// The session as it is on disk.
     saved_session: Session,
+    basics: Basics,
+    /// `None` if they are not on disk yet.
+    saved_basics: Option<Basics>,
     dialogs: Dialogs<Purpose>,
     toasts: Toasts,
     modal: Option<Modal>,
@@ -122,36 +149,33 @@ pub struct App {
     cookies: Option<CookieWindow>,
     history: Option<HistoryWindow>,
     quick_open: Option<QuickOpen>,
+    password: Option<PasswordWindow>,
+    folder_window: Option<FolderWindow>,
+    sync: SyncPanel,
     workspace: Workspace,
     /// Never empty.
     tabs: Vec<Tab>,
     active: usize,
     next_tab: u64,
     session_checked: Instant,
+    /// False until there is an answer to the question for the password.
+    is_started: bool,
+    /// The user agreed to lose changes.
+    may_quit: bool,
 }
 
 impl App {
     pub fn new(ctx: &Context, local: LocalStore) -> std::io::Result<Self> {
         theme::install(ctx);
         let wake = ctx.clone();
-        let session: Session = local.load(SESSION_FILE).unwrap_or_default();
-        session.preferences.apply(ctx);
-        let roots = session.collections.iter().cloned();
-        let entries: Vec<_> = roots.map(|root| Entry::load(root, &local)).collect();
-        let workspace = Workspace { entries };
-        let find = |source: &FileSource| {
-            let stored = workspace.store(&source.root)?.request(&source.path)?;
-            Some(stored.value.clone())
-        };
-        let mut tabs: Vec<_> = (0..)
-            .zip(session.tabs.iter().cloned())
-            .filter_map(|(id, tab)| tab.restore(id, find))
-            .collect();
-        let next_tab = session.tabs.len() as u64;
-        if tabs.is_empty() {
-            tabs.push(Tab::new(next_tab, Request::default()));
-        }
-        Ok(Self {
+        // Until version 0.4, all of this was in the session.
+        let basics: Basics = local
+            .load_plain(PREFERENCES_FILE)
+            .or_else(|| local.load_plain(SESSION_FILE))
+            .unwrap_or_default();
+        basics.preferences.apply(ctx);
+        let password = local.is_locked().then(|| PasswordWindow::new(&local, true));
+        let mut app = Self {
             engine: Engine::new(move || wake.request_repaint())?,
             local,
             dialogs: Dialogs::default(),
@@ -162,17 +186,32 @@ impl App {
             cookies: None,
             history: None,
             quick_open: None,
-            workspace,
-            active: session.active.min(tabs.len() - 1),
-            saved_session: session.clone(),
-            session,
-            tabs,
-            next_tab: next_tab + 1,
+            password,
+            folder_window: None,
+            sync: SyncPanel::new(basics.collections_dir.clone()),
+            workspace: Workspace::default(),
+            active: 0,
+            basics,
+            saved_basics: None,
+            saved_session: Session::default(),
+            session: Session::default(),
+            tabs: vec![Self::first_tab()],
+            next_tab: 1,
             session_checked: Instant::now(),
-        })
+            is_started: false,
+            may_quit: false,
+        };
+        if app.password.is_none() {
+            app.start();
+        }
+        Ok(app)
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        if self.is_waiting_for_password(ui) {
+            return;
+        }
+        self.guard_drafts(ui);
         self.receive_responses();
         self.receive_paths(ui);
         let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
@@ -181,7 +220,9 @@ impl App {
         }
         if ui.input(|input| input.events.contains(&Event::WindowFocused(true))) {
             self.reload_collections();
+            self.sync.focused();
         }
+        self.poll_sync(ui.ctx());
         self.keep_session(ui);
         if !self.has_window() {
             self.shortcuts(ui);
@@ -189,6 +230,12 @@ impl App {
         let context = self.context(self.active);
         fields::set_scopes(ui.ctx(), context.scopes.clone());
 
+        self.locked_bar(ui);
+        let folder = self.basics.collections_dir.clone();
+        let view = sidebar::View {
+            is_locked: self.local.is_locked(),
+            folder: &folder,
+        };
         let frame = Frame::side_top_panel(ui.style()).inner_margin(Margin::same(10));
         Panel::left("sidebar")
             .resizable(true)
@@ -196,9 +243,13 @@ impl App {
             .size_range(150.0..=480.0)
             .frame(frame)
             .show(ui, |ui| {
+                Panel::bottom("sync")
+                    .resizable(false)
+                    .frame(Frame::new().inner_margin(Margin::symmetric(0, 8)))
+                    .show(ui, |ui| self.show_sync_bar(ui));
                 let source = self.tabs[self.active].source.as_ref();
                 let active = source.map(|source| (source.root.as_path(), source.path.as_path()));
-                if let Some(action) = sidebar::ui(ui, &mut self.workspace, active) {
+                if let Some(action) = sidebar::ui(ui, &mut self.workspace, active, view) {
                     self.sidebar_action(ui, action);
                 }
             });
@@ -247,7 +298,10 @@ impl App {
                 self.history_action(&action);
             }
         }
-        self.session.preferences = Preferences::read(ui.ctx());
+        self.basics.preferences = Preferences::read(ui.ctx());
+        self.show_password_window(ui);
+        self.show_folder_window(ui);
+        self.show_sync_window(ui.ctx());
         if let Some(window) = &mut self.quick_open
             && let Some(outcome) = window.show(ui.ctx())
         {
@@ -272,6 +326,9 @@ impl App {
             || self.cookies.is_some()
             || self.history.is_some()
             || self.quick_open.is_some()
+            || self.password.is_some()
+            || self.folder_window.is_some()
+            || self.sync.has_window()
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
@@ -460,10 +517,17 @@ impl App {
         let tab = &self.tabs[index];
         let entry = tab.root().and_then(|root| self.workspace.entry(root));
         let store = entry.and_then(|entry| entry.store.as_ref().ok());
-        let state = entry.map(|entry| entry.state.clone()).unwrap_or_default();
+        let mut state = entry.map(|entry| entry.state.clone()).unwrap_or_default();
+        let mut scopes = state.scopes(&tab.request, store);
+        scopes.is_locked = self.local.is_locked();
+        if self.local.is_locked() {
+            // Which files need a confirmation is not known now.
+            let files = files_of(&tab.request).into_iter();
+            state.unconfirmed_files = files.map(str::to_owned).collect();
+        }
         tab::Context {
             collection: store.map(|store| store.collection().clone()),
-            scopes: Arc::new(state.scopes(&tab.request, store)),
+            scopes: Arc::new(scopes),
             cookies: entry.map(|entry| Arc::clone(&entry.cookies)),
             unconfirmed_files: state.unconfirmed_files,
         }
@@ -502,8 +566,8 @@ impl App {
             .response
             .accessible_name("Environment");
         if edit {
-            self.settings =
-                Settings::new(entry).map(|settings| settings.show_environment(old.as_deref()));
+            self.settings = Settings::new(entry, self.local.is_locked())
+                .map(|settings| settings.show_environment(old.as_deref()));
         }
         if selected != old {
             if let Some(entry) = self.workspace.entry_mut(&root) {
@@ -514,6 +578,9 @@ impl App {
     }
 
     fn save_state(&mut self, root: &Path) {
+        if self.local.is_locked() {
+            return;
+        }
         let Some(entry) = self.workspace.entry(root) else {
             return;
         };
@@ -583,8 +650,9 @@ impl App {
 
     /// Remembers what a tab sent.
     fn record(&mut self, index: usize, result: Result<&http::Response, &str>) {
+        let is_kept = self.session.keep_history && !self.local.is_locked();
         let tab = &self.tabs[index];
-        let Some(request) = tab.sent.as_ref().filter(|_| self.session.keep_history) else {
+        let Some(request) = tab.sent.as_ref().filter(|_| is_kept) else {
             return;
         };
         let store = tab.root().and_then(|root| self.workspace.store(root));
@@ -597,6 +665,9 @@ impl App {
     }
 
     fn save_cookies(&mut self) {
+        if self.local.is_locked() {
+            return;
+        }
         for entry in &self.workspace.entries {
             if let Err(error) = entry.save_cookies(&self.local) {
                 self.toasts
@@ -615,7 +686,10 @@ impl App {
         };
         let Ok(store) = &mut entry.store else { return };
         match settings.save(store, &mut entry.state, &trash) {
-            Ok(()) => self.save_state(&settings.root),
+            Ok(()) => {
+                self.save_state(&settings.root);
+                self.sync.check();
+            }
             Err(error) => {
                 self.toasts.error(error.to_string());
                 self.settings = Some(settings);
@@ -629,7 +703,7 @@ impl App {
             Action::NewCollection => {
                 self.modal = Some(Modal::NewCollection {
                     name: "My collection".into(),
-                    parent: self.session.collections_dir.display().to_string(),
+                    folder: self.basics.collections_dir.display().to_string(),
                 });
             }
             Action::OpenCollection => {
@@ -643,11 +717,8 @@ impl App {
                     text: String::new(),
                 });
             }
-            Action::CloseCollection(root) => {
-                self.workspace.entries.retain(|entry| entry.root != root);
-                self.detach(&root, Path::new(""));
-                self.save_session();
-            }
+            Action::CloseCollection(root) => self.close_collection(root),
+            Action::Folder => self.open_folder_window(),
             Action::RenameCollection(root) => {
                 let name = self
                     .workspace
@@ -656,8 +727,12 @@ impl App {
                 self.modal = Some(Modal::RenameCollection { root, name });
             }
             Action::Settings(root) => {
-                self.settings = self.workspace.entry(&root).and_then(Settings::new);
+                let is_locked = self.local.is_locked();
+                let entry = self.workspace.entry(&root);
+                self.settings = entry.and_then(|entry| Settings::new(entry, is_locked));
             }
+            Action::Password => self.open_password_window(),
+            Action::History(_) | Action::Cookies(_) if self.needs_password() => {}
             Action::History(root) => self.show_history(Some(root)),
             Action::Cookies(root) => {
                 self.cookies = self.workspace.entry(&root).map(|entry| CookieWindow {
@@ -718,17 +793,18 @@ impl App {
                     self.close(tab);
                 }
             }
+            Outcome::Discarded(Modal::QuitLocked { .. }) => self.open_password_window(),
             Outcome::Discarded(_) => {}
-            Outcome::ChooseParent => {
-                self.dialogs
-                    .pick_folder(ui.ctx(), Purpose::NewCollectionParent);
-            }
         }
     }
 
     fn confirmed(&mut self, ui: &Ui, modal: Modal) {
         match modal {
             Modal::Imported(_) => {}
+            Modal::QuitLocked { .. } => {
+                self.may_quit = true;
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            }
             Modal::Export {
                 root,
                 path,
@@ -748,13 +824,10 @@ impl App {
                     };
                 }
             }
-            Modal::NewCollection { name, parent } => {
-                let parent = PathBuf::from(parent.trim());
-                match Store::create(&parent, &Collection::new(name.trim())) {
-                    Ok(store) => {
-                        self.session.collections_dir = parent;
-                        self.open_collection(store.root());
-                    }
+            Modal::NewCollection { name, .. } => {
+                let folder = &self.basics.collections_dir;
+                match Store::create(folder, &Collection::new(name.trim())) {
+                    Ok(store) => self.open_collection(store.root()),
                     Err(error) => self.toasts.error(error.to_string()),
                 }
             }
@@ -805,13 +878,13 @@ impl App {
                 let Some(index) = self.index_of(tab) else {
                     return;
                 };
-                let mut request = self.tabs[index].request.clone();
+                let mut request = self.tabs[index].for_file();
                 name.trim().clone_into(&mut request.name);
                 let path = self.change(&root, |store| store.create_request(&folder, &request));
                 if let Some(path) = path {
                     self.workspace.reveal(&root, &path);
                     let tab = &mut self.tabs[index];
-                    tab.request = request.clone();
+                    tab.request.name.clone_from(&request.name);
                     tab.saved = request;
                     tab.source = Some(FileSource { root, path });
                     if close {
@@ -831,6 +904,7 @@ impl App {
         root: &Path,
         change: impl FnOnce(&mut Store) -> Result<T, Error>,
     ) -> Option<T> {
+        self.sync.check();
         match self.workspace.store_mut(root).and_then(change) {
             Ok(value) => Some(value),
             Err(error) => {
@@ -898,7 +972,7 @@ impl App {
         let Some(source) = self.tabs[index].source.clone() else {
             return;
         };
-        let request = self.tabs[index].request.clone();
+        let request = self.tabs[index].for_file();
         let result = self.change(&source.root, |store| {
             store.save_request(&source.path, &request, force)
         });
@@ -919,9 +993,7 @@ impl App {
             .as_ref()
             .and_then(|source| Some((self.workspace.store(&source.root)?, &source.path)));
         if let Some(stored) = store.and_then(|(store, path)| store.request(path)) {
-            tab.request = stored.value.clone();
-            tab.saved = stored.value.clone();
-            tab.check_json();
+            tab.replace(stored.value.clone());
         } else {
             self.toasts.error("The file cannot be read");
         }
@@ -937,6 +1009,7 @@ impl App {
         for root in roots.collect::<Vec<_>>() {
             self.reload(&root);
         }
+        self.scan_folder();
     }
 
     fn reload(&mut self, root: &Path) {
@@ -1065,36 +1138,47 @@ impl App {
     }
 
     fn open_collection(&mut self, root: &Path) {
+        self.sync.check();
         match self.workspace.open(root, &self.local) {
-            Ok(()) => self.save_session(),
+            Ok(()) => {
+                self.basics.closed.remove(root);
+                self.save_session();
+            }
             Err(error) => self.toasts.error(error.to_string()),
         }
     }
 
     fn save_session(&mut self) {
         self.session_checked = Instant::now();
-        let is_used = |tab: &&Tab| !tab.is_blank();
-        let entries = self.workspace.entries.iter();
-        let session = Session {
-            collections: entries.map(|entry| entry.root.clone()).collect(),
-            collections_dir: self.session.collections_dir.clone(),
-            language: self.session.language,
-            preferences: self.session.preferences,
-            keep_history: self.session.keep_history,
-            active: self.tabs[..self.active].iter().filter(is_used).count(),
-            tabs: self
-                .tabs
-                .iter()
-                .filter(is_used)
-                .map(Tab::to_saved)
-                .collect(),
-        };
-        if session == self.saved_session {
+        if !self.is_started
+            || self
+                .password
+                .as_ref()
+                .is_some_and(PasswordWindow::is_running)
+        {
             return;
         }
+        let entries = self.workspace.entries.iter();
+        self.basics.collections = entries.map(|entry| entry.root.clone()).collect();
         // Remembered even if this fails, so that the message does not repeat all the time.
-        self.saved_session = session.clone();
-        self.session = session;
+        if self.saved_basics.as_ref() != Some(&self.basics) {
+            self.saved_basics = Some(self.basics.clone());
+            if let Err(error) = self.local.save_plain(PREFERENCES_FILE, &self.basics) {
+                self.toasts
+                    .error(format!("Could not save the preferences: {error}"));
+            }
+        }
+        if self.local.is_locked() {
+            return;
+        }
+        let is_used = |tab: &&Tab| !tab.is_blank();
+        self.session.active = self.tabs[..self.active].iter().filter(is_used).count();
+        let tabs = self.tabs.iter().filter(is_used);
+        self.session.tabs = tabs.map(Tab::to_saved).collect();
+        if self.session == self.saved_session {
+            return;
+        }
+        self.saved_session = self.session.clone();
         if let Err(error) = self.local.save(SESSION_FILE, &self.session) {
             self.toasts
                 .error(format!("Could not save the session: {error}"));
@@ -1233,6 +1317,7 @@ impl App {
         }
         let root = tab.root().map(Path::to_owned);
         let environment = tab.sent_with.clone();
+        let mut captured = Vec::new();
         let mut results = Vec::new();
         for (name, value) in capture::run(&tab.request.captures, response) {
             let own = tab
@@ -1242,6 +1327,7 @@ impl App {
                 .find(|variable| variable.enabled && variable.name.trim() == name);
             let result = value.and_then(|value| {
                 if let Some(own) = own {
+                    captured.push((name.clone(), value.clone()));
                     own.value = value;
                     return Ok(Source::Request);
                 }
@@ -1255,6 +1341,7 @@ impl App {
             });
             results.push((name, result));
         }
+        self.tabs[index].captured.extend(captured);
         if let Some(root) = root {
             self.save_state(&root);
         }
@@ -1272,9 +1359,10 @@ impl App {
                     name,
                     options,
                 } => self.export(&root, &item, &name, options, &path),
-                Purpose::NewCollectionParent => {
-                    if let Some(Modal::NewCollection { parent, .. }) = &mut self.modal {
-                        *parent = path.display().to_string();
+                Purpose::CollectionsFolder => {
+                    if let Some(window) = &mut self.folder_window {
+                        window.folder = path.display().to_string();
+                        window.error = None;
                     }
                 }
                 Purpose::BodyFile { tab }

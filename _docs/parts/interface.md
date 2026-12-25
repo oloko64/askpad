@@ -1,0 +1,25 @@
+# Interface
+
+| Task | Start here |
+|---|---|
+| The editor of a request | [request_panel.rs](../../crates/askpad/src/request_panel.rs), [fields.rs](../../crates/askpad/src/fields.rs) (text fields and tables that know variables) |
+| The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) |
+| Tabs, drafts, unsaved changes | [tab.rs](../../crates/askpad/src/tab.rs), [tab_bar.rs](../../crates/askpad/src/tab_bar.rs) |
+| The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
+| Small questions, such as names and "Save changes?" | [modals.rs](../../crates/askpad/src/modals.rs) (`Modal`), handled by `App::confirmed` and `App::answered` |
+| Variables, headers and auth of a collection | [settings.rs](../../crates/askpad/src/settings.rs) |
+| The ⚙ menu, theme, size | [preferences.rs](../../crates/askpad/src/preferences.rs), colors in [theme.rs](../../crates/askpad/src/theme.rs) |
+| Keyboard shortcuts | `App::shortcuts` in [app.rs](../../crates/askpad/src/app.rs), the list in [preferences.rs](../../crates/askpad/src/preferences.rs), and the table in the README |
+| Open a request by name | [quick_open.rs](../../crates/askpad/src/quick_open.rs) |
+| Messages in the corner | [toasts.rs](../../crates/askpad/src/toasts.rs) |
+| The dialogs of the system for choosing files | [dialogs.rs](../../crates/askpad/src/dialogs.rs), with `Purpose` in [app.rs](../../crates/askpad/src/app.rs) |
+
+- Colors come from `theme.rs` and exist for dark and light. Look at both after a change.
+- Every field and button needs a name for screen readers, with `accessible_name` if it has no text. The tests use the same names.
+- The highlighted button is the safe choice. "Push anyway" is therefore never highlighted.
+
+## Add a window
+
+1. Create a file with a struct and a `show` function that returns an `Outcome`. [folder_window.rs](../../crates/askpad/src/folder_window.rs) is a small example.
+2. Add a field to `App`, draw it in `App::ui`, and add it to `App::has_window`, or shortcuts work behind it.
+3. Handle the outcome in a file in `app/`.

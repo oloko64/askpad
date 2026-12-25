@@ -18,19 +18,48 @@ const SHORTCUTS: [(&str, &str); 9] = [
     ("Smaller", "-"),
 ];
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Look {
+    System,
+    #[default]
+    Dark,
+    Light,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "Saved")]
 pub struct Preferences {
-    /// `None` follows the system.
-    dark: Option<bool>,
+    theme: Look,
     /// In percent.
     size: u32,
+}
+
+#[derive(Deserialize)]
+struct Saved {
+    theme: Option<Look>,
+    /// Written until version 0.4. There, `null` was the default and meant the system.
+    dark: Option<bool>,
+    size: Option<u32>,
+}
+
+impl From<Saved> for Preferences {
+    fn from(saved: Saved) -> Self {
+        let old = match saved.dark {
+            Some(false) => Look::Light,
+            Some(true) | None => Look::Dark,
+        };
+        Self {
+            theme: saved.theme.unwrap_or(old),
+            size: saved.size.unwrap_or(100),
+        }
+    }
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            dark: None,
+            theme: Look::default(),
             size: 100,
         }
     }
@@ -40,40 +69,56 @@ impl Preferences {
     /// The current values, which can also change through the keyboard.
     pub fn read(ctx: &Context) -> Self {
         Self {
-            dark: match ctx.options(|options| options.theme_preference) {
-                ThemePreference::System => None,
-                ThemePreference::Dark => Some(true),
-                ThemePreference::Light => Some(false),
+            theme: match ctx.options(|options| options.theme_preference) {
+                ThemePreference::System => Look::System,
+                ThemePreference::Dark => Look::Dark,
+                ThemePreference::Light => Look::Light,
             },
             size: (ctx.zoom_factor() * 100.0).round() as u32,
         }
     }
 
     pub fn apply(self, ctx: &Context) {
-        ctx.set_theme(match self.dark {
-            None => ThemePreference::System,
-            Some(true) => ThemePreference::Dark,
-            Some(false) => ThemePreference::Light,
+        ctx.set_theme(match self.theme {
+            Look::System => ThemePreference::System,
+            Look::Dark => ThemePreference::Dark,
+            Look::Light => ThemePreference::Light,
         });
         // A damaged file must not make the app unusable.
         ctx.set_zoom_factor(self.size.clamp(50, 300) as f32 / 100.0);
     }
 }
 
-pub fn menu(ui: &mut Ui) {
+/// Windows that the menu opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    Folder,
+    Password,
+}
+
+pub fn menu(ui: &mut Ui) -> Option<Item> {
     let ctx = ui.ctx().clone();
     let old = Preferences::read(&ctx);
     let mut new = old;
     ui.menu_button("Theme", |ui| {
-        ui.radio_value(&mut new.dark, None, "Same as the system");
-        ui.radio_value(&mut new.dark, Some(true), "Dark");
-        ui.radio_value(&mut new.dark, Some(false), "Light");
+        ui.radio_value(&mut new.theme, Look::System, "Same as the system");
+        ui.radio_value(&mut new.theme, Look::Dark, "Dark");
+        ui.radio_value(&mut new.theme, Look::Light, "Light");
     });
     ui.menu_button("Size", |ui| {
         for size in SIZES {
             ui.radio_value(&mut new.size, size, format!("{size}%"));
         }
     });
+    let mut item = None;
+    for (label, target) in [
+        ("Collections folder…", Item::Folder),
+        ("Password for secrets…", Item::Password),
+    ] {
+        if ui.button(label).clicked() {
+            item = Some(target);
+        }
+    }
     ui.menu_button("Shortcuts", |ui| {
         Grid::new("shortcuts").num_columns(2).show(ui, |ui| {
             let modifier = if cfg!(target_os = "macos") {
@@ -94,5 +139,30 @@ pub fn menu(ui: &mut Ui) {
     ui.weak(format!("askpad {}", askpad_core::VERSION));
     if new != old {
         new.apply(&ctx);
+    }
+    item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme(json: &str) -> Look {
+        serde_json::from_str::<Preferences>(json).unwrap().theme
+    }
+
+    #[test]
+    fn old_sessions_become_dark_once() {
+        assert_eq!(Preferences::default().theme, Look::Dark);
+        assert_eq!(theme(r#"{ "dark": null, "size": 100 }"#), Look::Dark);
+        assert_eq!(theme(r#"{ "dark": true }"#), Look::Dark);
+        assert_eq!(theme(r#"{ "dark": false }"#), Look::Light);
+
+        let chosen = Preferences {
+            theme: Look::System,
+            size: 125,
+        };
+        let saved = serde_json::to_string(&chosen).unwrap();
+        assert_eq!(serde_json::from_str::<Preferences>(&saved).unwrap(), chosen);
     }
 }

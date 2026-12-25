@@ -33,8 +33,8 @@ use crate::{
 /// Every folder with this file is a collection.
 pub const COLLECTION_FILE: &str = "collection.json";
 const FOLDER_FILE: &str = "folder.json";
-const ENVIRONMENTS: &str = "environments";
-const REQUESTS: &str = "requests";
+pub(crate) const ENVIRONMENTS: &str = "environments";
+pub(crate) const REQUESTS: &str = "requests";
 const MAX_SLUG_CHARS: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +62,7 @@ impl std::error::Error for Error {}
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-fn io_error(action: &str, path: &Path) -> impl FnOnce(io::Error) -> Error {
+pub(crate) fn io_error(action: &str, path: &Path) -> impl FnOnce(io::Error) -> Error {
     let text = format!("Could not {action} {}", path.display());
     move |error| Error::Other(format!("{text}: {error}"))
 }
@@ -577,7 +577,7 @@ fn load_nodes(base: &Path, folder: &Path, order: &[String]) -> Result<Vec<Node>>
 
 /// Files and folders sorted by name. Hidden ones and links are left out, since
 /// links can lead in circles or out of the collection.
-fn list(dir: &Path) -> Result<Vec<(String, bool)>> {
+pub(crate) fn list(dir: &Path) -> Result<Vec<(String, bool)>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         // Git does not keep empty folders.
@@ -599,7 +599,7 @@ fn list(dir: &Path) -> Result<Vec<(String, bool)>> {
     Ok(names)
 }
 
-fn is_json(name: &str) -> bool {
+pub(crate) fn is_json(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
@@ -671,7 +671,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 /// Writes to a temporary file first, so a crash cannot leave half a file.
-fn write_text(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut builder = tempfile::Builder::new();
     builder.prefix(".askpad-");
@@ -802,7 +802,7 @@ fn unique_name(dir: &Path, name: &str, suffix: &str) -> Result<String> {
 }
 
 /// Adds a number to a file name if it is taken, ignoring upper and lower case.
-fn free_file_name(dir: &Path, name: &str) -> String {
+pub(crate) fn free_file_name(dir: &Path, name: &str) -> String {
     free_name(&taken_names(dir), name)
 }
 

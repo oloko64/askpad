@@ -39,24 +39,26 @@ impl Entry {
     }
 
     pub fn load(root: PathBuf, local: &LocalStore) -> Self {
-        let store = Store::load(&root);
-        let saved = store
-            .as_ref()
-            .ok()
-            .and_then(|store| local.load(&state::file_name(store.id())));
-        let cookies = store
-            .as_ref()
-            .ok()
-            .and_then(|store| local.load(&cookie_file(store.id())))
-            .map_or_else(Jar::default, |saved| Jar::load(&saved));
-        Self {
-            store,
-            state: saved.unwrap_or_default(),
-            cookies: Arc::new(cookies),
+        let mut entry = Self {
+            store: Store::load(&root),
+            state: State::default(),
+            cookies: Arc::default(),
             root,
             is_open: true,
             open_folders: HashSet::new(),
-        }
+        };
+        entry.load_local(local);
+        entry
+    }
+
+    /// Reads what belongs to the collection but is not in its folder.
+    pub fn load_local(&mut self, local: &LocalStore) {
+        let Ok(store) = &self.store else { return };
+        self.state = local
+            .load(&state::file_name(store.id()))
+            .unwrap_or_default();
+        let cookies = local.load(&cookie_file(store.id()));
+        self.cookies = Arc::new(cookies.map_or_else(Jar::default, |saved| Jar::load(&saved)));
     }
 
     /// Reads the collection again. Returns whether something changed.

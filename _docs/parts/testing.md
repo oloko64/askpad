@@ -1,0 +1,33 @@
+# Tests and checks
+
+```bash
+cargo fmt --all --check
+```
+
+```bash
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+```bash
+cargo test --workspace --locked
+```
+
+| Where | What |
+|---|---|
+| At the end of each core file | Unit tests |
+| [askpad-core/tests/](../../crates/askpad-core/tests/http.rs) | HTTP, WebSocket and generated code against real local servers |
+| [askpad/tests/app.rs](../../crates/askpad/tests/app.rs) | Clicks through the whole app without a screen |
+| [askpad/tests/viewer.rs](../../crates/askpad/tests/viewer.rs) | The view for large texts |
+
+Three tests are ignored by default: two measure time and need `--release`, and one builds a Rust project.
+
+Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `restart`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `connected_harness` (with a Git remote), `other_person`.
+
+Things that cost time before:
+
+- After something appears late, use `click_when_shown`. A plain `click` can hit the place where the button was one frame earlier.
+- A window whose content grows is centered again only in the next frame. Ask for a repaint, as `ReviewWindow::show` does.
+- `Harness::run` fails if the app never stops drawing, so do not use a spinner where tests wait.
+- If a label and its field have the same name, `fill` picks the field, but `get_by_label` finds both.
+- Tests that use Git must not depend on the settings of the person who runs them, such as signing. See `set_up_repository`.
+- The password function is slow without optimization. `Cargo.toml` therefore optimizes `argon2` and `blake2` in development.

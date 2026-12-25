@@ -15,6 +15,7 @@ pollster.workspace = true
 rfd.workspace = true
 serde.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
@@ -24,6 +25,9 @@ tempfile.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 wiremock.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
 
 [lints]
 workspace = true
