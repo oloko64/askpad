@@ -36,7 +36,6 @@ impl Socket {
     /// Returns the task that runs the connection.
     pub(crate) fn new(
         trip: Trip,
-        protocols: Vec<String>,
         timeout: Option<Duration>,
         wake: Wake,
     ) -> (Self, impl Future<Output = ()> + Send + 'static) {
@@ -46,7 +45,7 @@ impl Socket {
             shared: Arc::clone(&shared),
             commands,
         };
-        (socket, run(shared, trip, protocols, timeout, receiver))
+        (socket, run(shared, trip, timeout, receiver))
     }
 
     /// The log, for reading it now. The connection waits while it is held.
@@ -70,12 +69,11 @@ impl Socket {
 async fn run(
     shared: Arc<Shared>,
     trip: Trip,
-    protocols: Vec<String>,
     timeout: Option<Duration>,
     mut commands: UnboundedReceiver<Command>,
 ) {
     let opening = async {
-        let opening = connect(trip, protocols);
+        let opening = connect(trip);
         match timeout {
             Some(timeout) => tokio::time::timeout(timeout, opening)
                 .await
@@ -185,12 +183,12 @@ async fn stopped(commands: &mut UnboundedReceiver<Command>) {
     }
 }
 
-async fn connect(mut trip: Trip, protocols: Vec<String>) -> Result<(WebSocket, Response), String> {
+async fn connect(mut trip: Trip) -> Result<(WebSocket, Response), String> {
     trip.authorize().await?;
     let start = Instant::now();
     let answer = loop {
         let request = trip.request().await?.upgrade();
-        let answer = request.protocols(protocols.clone()).send().await;
+        let answer = request.protocols(trip.protocols.clone()).send().await;
         let answer = answer.map_err(|error| explain(&error))?;
         if !trip.follow(answer.status(), answer.headers())? {
             break answer;

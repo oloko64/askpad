@@ -89,6 +89,9 @@ impl App {
     pub(super) fn asks_for_servers(&mut self, force: bool) -> bool {
         let context = self.context(self.active);
         let tab = self.tab();
+        if context.token_source(&tab.request).is_none() {
+            return false;
+        }
         let prepared = tab.prepare(&context, force).ok();
         let Some(source) = prepared.and_then(|request| request.token) else {
             return false;

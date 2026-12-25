@@ -14,7 +14,7 @@
 
 **Choosing.** `App::context` fills in the variables of the hosts and builds `Candidates`. The variables of the request are left out on purpose: a request from somebody else must not decide who gets a certificate. A row for the selected environment wins, then an exact host over `*.`, then a host with a port, then the first row. Only `https` and `wss` addresses get one.
 
-**Redirects.** A certificate is a setting of the HTTP client, and `reqwest` would show it to every host on the way. If a collection has certificates that can be used, `Trip::follow` therefore follows redirects itself and chooses again for each address. Its rules must stay the same as those of `reqwest`. The test `redirects_change_the_request_like_without_certificates` compares both.
+**Redirects.** A certificate is a setting of the HTTP client, and `reqwest` would show it to every host on the way. `Trip::follow` therefore follows redirects itself, and `Trip::request` chooses again for each address. See "Redirects" in [requests.md](requests.md).
 
 **Kept connections.** `Clients` keeps one client for each certificate. The id of an `Identity` changes with its content. `Engine::forget_clients` drops them after a change in the settings.
 

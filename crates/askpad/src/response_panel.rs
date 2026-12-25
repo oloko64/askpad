@@ -21,6 +21,7 @@ use crate::{
     fields::{self, DOTS, reveal_button},
     json_filter::{self, FilterBar, TargetCache},
     picture_view::PictureView,
+    sent_panel::{self, SentView},
     socket_panel, stream_panel,
     tab::{ResponseState, Tab},
     theme,
@@ -31,6 +32,8 @@ use crate::{
 enum Section {
     Body,
     Headers,
+    /// The request that was sent.
+    Request,
 }
 
 /// A response with the state of its views.
@@ -170,11 +173,40 @@ pub fn failure(ui: &mut Ui, error: &str) {
     });
 }
 
+/// Shows the request in the place of the response while there is none. Returns whether it
+/// did.
+fn without_response(ui: &mut Ui, state: &ResponseState, view: &mut SentView) -> bool {
+    let (name, has_failed) = match state {
+        ResponseState::Empty => ("Canceled", true),
+        ResponseState::Loading { .. } => ("Waiting", false),
+        ResponseState::Failed(_) => ("Error", true),
+        _ => return false,
+    };
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut view.is_open, false, name);
+        ui.selectable_value(&mut view.is_open, true, "Request");
+    });
+    if view.is_open {
+        sent_panel::ui(ui, view, has_failed);
+    }
+    view.is_open
+}
+
 pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
+    let mut sent = tab.sent_view.as_deref_mut();
+    if let Some(view) = &mut sent
+        && without_response(ui, &tab.response, view)
+    {
+        return None;
+    }
     match &mut tab.response {
         ResponseState::Empty => {
             message(ui, |ui| {
-                ui.weak("Send the request to see the response");
+                ui.weak(if sent.is_some() {
+                    "The request was canceled"
+                } else {
+                    "Send the request to see the response"
+                });
             });
             None
         }
@@ -223,8 +255,8 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             socket_panel::ui(ui, view);
             None
         }
-        ResponseState::Stream(view) => stream_panel::ui(ui, view),
-        ResponseState::Done(shown) => done(ui, shown, tab.download.is_some()),
+        ResponseState::Stream(view) => stream_panel::ui(ui, view, sent),
+        ResponseState::Done(shown) => done(ui, shown, sent, tab.download.is_some()),
     }
 }
 
@@ -261,7 +293,12 @@ pub fn captures(ui: &mut Ui, captured: &[(String, Result<Source, String>)]) {
     });
 }
 
-fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
+fn done(
+    ui: &mut Ui,
+    shown: &mut Shown,
+    sent: Option<&mut SentView>,
+    downloading: bool,
+) -> Option<Action> {
     let mut action = None;
     let can_filter = shown.can_filter() && !shown.raw;
     let response = &shown.response;
@@ -317,6 +354,10 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
         ui.selectable_value(&mut shown.section, Section::Body, "Body");
         let headers = format!("Headers {}", response.headers.len());
         ui.selectable_value(&mut shown.section, Section::Headers, headers);
+        if sent.is_some() {
+            ui.selectable_value(&mut shown.section, Section::Request, "Request")
+                .on_hover_text("What was sent");
+        }
         let formatted = response
             .body
             .text
@@ -366,6 +407,11 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
     let mut close_filter = false;
     match shown.section {
         Section::Headers => headers(ui, response),
+        Section::Request => {
+            if let Some(view) = sent {
+                sent_panel::ui(ui, view, false);
+            }
+        }
         Section::Body => {
             if response.body.truncated {
                 ui.horizontal(|ui| {

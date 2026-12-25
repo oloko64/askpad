@@ -46,6 +46,7 @@ use crate::{
     quick_open::{self, QuickOpen},
     request_panel, response_panel,
     response_panel::Shown,
+    sent_panel::SentView,
     settings::{self, Settings},
     sidebar,
     stream_panel::StreamView,
@@ -1368,6 +1369,11 @@ impl App {
     }
 
     /// The tab that waits for the answer to this send.
+    fn waiting_view(&mut self, id: SendId) -> Option<&mut SentView> {
+        let index = self.waiting_tab(id)?;
+        self.tabs[index].sent_view.as_deref_mut()
+    }
+
     fn waiting_tab(&self, id: SendId) -> Option<usize> {
         self.tabs.iter().position(|tab| {
             matches!(tab.response, ResponseState::Loading { id: current, .. } if current == id)
@@ -1379,6 +1385,16 @@ impl App {
         while let Some(event) = self.engine.poll() {
             self.save_cookies();
             match event {
+                http::Event::Sending { id, request } => {
+                    if let Some(view) = self.waiting_view(id) {
+                        view.sent.sending(request);
+                    }
+                }
+                http::Event::Answered { id, status } => {
+                    if let Some(view) = self.waiting_view(id) {
+                        view.sent.answered(status);
+                    }
+                }
                 http::Event::Streaming { id, stream } => {
                     if let Some(index) = self.waiting_tab(id) {
                         self.record(index, Ok(&stream.response));
@@ -1390,6 +1406,10 @@ impl App {
                 }
                 http::Event::Finished { id, result } => {
                     if let Some(index) = self.waiting_tab(id) {
+                        if let Some(view) = &mut self.tabs[index].sent_view {
+                            // The result is more important now.
+                            view.is_open = false;
+                        }
                         self.record(index, result.as_deref().map_err(String::as_str));
                         self.tabs[index].response = match result {
                             Ok(response) => {
@@ -1480,7 +1500,10 @@ impl App {
                     let jar = context.cookies.as_ref();
                     tab.download = Some(self.engine.download(request, jar, path));
                 }
-                Err(state) => tab.response = state,
+                Err(state) => {
+                    tab.response = state;
+                    tab.sent_view = None;
+                }
             },
             _ => {}
         }
