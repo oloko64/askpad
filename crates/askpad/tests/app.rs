@@ -242,6 +242,32 @@ fn every_editor_is_accessible() {
 }
 
 #[test]
+fn any_method_can_be_typed() {
+    let mut harness = harness();
+    harness
+        .get_by_role_and_label(Role::ComboBox, "Method")
+        .click();
+    harness.run();
+    let field = harness.get_by_label("Other method").rect();
+    assert!(field.width() >= 80.0, "{field:?}");
+    harness.get_by_label("Other method").click();
+    harness.run();
+    fill(&mut harness, "Other method", "propfind");
+    assert_eq!(request(&mut harness).method, "PROPFIND");
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("Other method").is_none());
+
+    harness
+        .get_by_role_and_label(Role::ComboBox, "Method")
+        .click();
+    harness.run();
+    click(&mut harness, "PATCH");
+    assert_eq!(request(&mut harness).method, "PATCH");
+    assert!(harness.query_by_label("Other method").is_none());
+}
+
+#[test]
 fn requests_are_created_edited_and_saved() {
     let mut harness = harness();
     create_collection(&mut harness, "My API");

@@ -7,7 +7,9 @@ use askpad_core::{
         ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Message, Part, PartValue, Request,
     },
 };
-use eframe::egui::{self, Button, ComboBox, DragValue, RichText, ScrollArea, TextStyle, Ui};
+use eframe::egui::{
+    self, Button, ComboBox, DragValue, PopupCloseBehavior, RichText, ScrollArea, TextStyle, Ui,
+};
 
 use crate::{
     fields::{Secrets, code_field, remove_button, secret_field, table, text_field},
@@ -148,11 +150,15 @@ fn method_menu(ui: &mut Ui, tab: &mut Tab) {
         .width(92.0)
         .height(400.0)
         .selected_text(colored(&label))
+        // Clicking into the field for another method must not close the menu.
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
+            ui.set_min_width(150.0);
             for name in METHODS {
                 if ui.selectable_label(label == name, colored(name)).clicked() {
                     name.clone_into(method);
                     choice = Some(false);
+                    ui.close();
                 }
             }
             if ui
@@ -161,6 +167,7 @@ fn method_menu(ui: &mut Ui, tab: &mut Tab) {
                 .clicked()
             {
                 choice = Some(true);
+                ui.close();
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -168,13 +175,16 @@ fn method_menu(ui: &mut Ui, tab: &mut Tab) {
                 let field = ui
                     .add(
                         egui::TextEdit::singleline(method)
-                            .desired_width(80.0)
+                            .desired_width(f32::INFINITY)
                             .font(TextStyle::Monospace),
                     )
                     .accessible_name("Other method");
                 if field.changed() {
                     *method = method.to_ascii_uppercase();
                     choice = Some(false);
+                }
+                if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    ui.close();
                 }
             });
         })
