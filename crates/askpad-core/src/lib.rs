@@ -18,6 +18,7 @@ pub mod key_store;
 pub mod library;
 pub mod local;
 pub mod model;
+pub mod picture;
 pub mod prepare;
 pub mod resolve;
 pub mod socket;

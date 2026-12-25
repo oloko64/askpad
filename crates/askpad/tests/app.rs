@@ -195,6 +195,47 @@ fn errors_are_shown() {
     wait_for(&mut harness, "The URL is empty");
 }
 
+fn image_file(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(width, height)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn images_are_shown_and_fit_into_the_window() {
+    for (width, height, is_smaller) in [(20, 10, false), (6000, 3000, true)] {
+        let body = image_file(width, height);
+        let (_runtime, server) = server(ResponseTemplate::new(200).set_body_raw(body, "image/png"));
+        let mut harness = harness();
+        request(&mut harness).url = server.uri();
+        click(&mut harness, "Send");
+        let name = format!("Image, PNG, {width} × {height}");
+        wait_for(&mut harness, &name);
+        harness.get_by_label(&format!("PNG, {width} × {height}"));
+        let shown = harness.get_by_label(&name).rect();
+        assert!((shown.width() / shown.height() - 2.0).abs() < 0.05);
+        assert!(harness.ctx.content_rect().contains_rect(shown));
+        assert_eq!(shown.width() < width as f32, is_smaller);
+        assert!(harness.query_by_label_contains("Binary data").is_none());
+        assert!(harness.query_by_label("Copy").is_none());
+    }
+}
+
+#[test]
+fn a_damaged_image_is_explained() {
+    let mut body = image_file(20, 10);
+    body.truncate(40);
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_raw(body, "image/png"));
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Binary data, image/png");
+    harness.get_by_label_contains("The PNG image cannot be read");
+    harness.get_by_label("Save");
+}
+
 #[test]
 fn a_running_request_can_be_canceled() {
     let (_runtime, server) = server(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)));

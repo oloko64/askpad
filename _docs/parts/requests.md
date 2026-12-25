@@ -11,6 +11,7 @@
 | Values taken from responses | [capture.rs](../../crates/askpad-core/src/capture.rs), `App::capture` in [app.rs](../../crates/askpad/src/app.rs) |
 | WebSocket | [socket.rs](../../crates/askpad-core/src/socket.rs), [socket_panel.rs](../../crates/askpad/src/socket_panel.rs) |
 | Decompressing and decoding a response | [decode.rs](../../crates/askpad-core/src/decode.rs), [json.rs](../../crates/askpad-core/src/json.rs), [document.rs](../../crates/askpad-core/src/document.rs) |
+| Images in a response | [picture.rs](../../crates/askpad-core/src/picture.rs) |
 | Cookies, history | [cookies.rs](../../crates/askpad-core/src/cookies.rs), [history.rs](../../crates/askpad-core/src/history.rs), [cookie_window.rs](../../crates/askpad/src/cookie_window.rs), [history_window.rs](../../crates/askpad/src/history_window.rs) |
 
 **Sending.** `Tab::send` → `resolve` (settings of the collection, variables) → `prepare` (the exact request) → `Engine::send` on a background thread. The answer comes back through `Engine::poll` in `App::receive_responses`. Code generation uses the same prepared request, so copied code does what the app does.
@@ -23,7 +24,9 @@
 
 **Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file.
 
-**History.** It keeps requests without the values of their secrets.
+**Images.** `picture::read` finds the format from the first bytes, because servers often send the wrong type. If it finds an image, the body has no text. The bytes can come from a hostile server, so the limits are set before anything is decoded. Pictures are kept with at most 4,096 pixels on a side, and `ResponseBody::bytes` stays as it was received.
+
+**History.** It keeps requests without the values of their secrets, and only text bodies of responses.
 
 ## Add a built-in variable
 

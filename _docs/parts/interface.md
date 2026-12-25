@@ -3,7 +3,7 @@
 | Task | Start here |
 |---|---|
 | The editor of a request | [request_panel.rs](../../crates/askpad/src/request_panel.rs), [fields.rs](../../crates/askpad/src/fields.rs) (text fields and tables that know variables) |
-| The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) |
+| The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images |
 | Tabs, drafts, unsaved changes | [tab.rs](../../crates/askpad/src/tab.rs), [tab_bar.rs](../../crates/askpad/src/tab_bar.rs) |
 | The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
 | Small questions, such as names and "Save changes?" | [modals.rs](../../crates/askpad/src/modals.rs) (`Modal`), handled by `App::confirmed` and `App::answered` |
@@ -17,6 +17,7 @@
 
 - Colors come from `theme.rs` and exist for dark and light. Look at both after a change.
 - Every field and button needs a name for screen readers, with `accessible_name` if it has no text. The tests use the same names.
+- A texture is created once and kept, as in `PictureView`. It must not be larger than `max_texture_side`.
 - The highlighted button is the safe choice. "Push anyway" is therefore never highlighted.
 
 ## Add a window

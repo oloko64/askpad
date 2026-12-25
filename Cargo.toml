@@ -32,6 +32,14 @@ chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 encoding_rs = "0.8"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+image = { version = "0.25.10", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "webp",
+] }
 insta = "1"
 jiff = "0.2"
 keyring-core = "1.1"

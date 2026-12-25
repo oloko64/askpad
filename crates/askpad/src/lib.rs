@@ -9,6 +9,7 @@ mod folder_window;
 mod history_window;
 mod modals;
 mod password;
+mod picture_view;
 mod preferences;
 mod quick_open;
 mod request_panel;

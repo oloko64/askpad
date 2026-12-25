@@ -26,7 +26,7 @@
 
 | | |
 |---|---|
-| **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth |
+| **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth, and images are shown |
 | **Variables** | `{{name}}` in the address, parameters, headers, auth and body, with environments |
 | **Certificates** | Client certificates (mutual TLS) per host, from PEM, PFX and P12 files |
 | **Flow** | Values from a response can go into a variable, for example a token after a login |

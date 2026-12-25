@@ -16,6 +16,7 @@ use eframe::egui::{
 
 use crate::{
     fields::{self, DOTS, reveal_button},
+    picture_view::PictureView,
     socket_panel,
     tab::{ResponseState, Tab},
     theme,
@@ -35,6 +36,7 @@ pub struct Shown {
     raw: bool,
     /// The formatted and the raw body. `None` for binary data.
     viewers: Option<(Viewer, Viewer)>,
+    image: Option<Result<PictureView, String>>,
     /// What happened to the variables that are taken from the response.
     pub captured: Vec<(String, Result<Source, String>)>,
     /// Servers report the errors of GraphQL with the status 200.
@@ -47,7 +49,8 @@ pub struct Shown {
 }
 
 impl Shown {
-    pub fn new(response: Response, request: Option<&Request>) -> Self {
+    pub fn new(mut response: Response, request: Option<&Request>) -> Self {
+        let image = response.body.image.take();
         let viewers = response.body.text.as_ref().map(|text| {
             (
                 Viewer::new(text.pretty.clone()),
@@ -65,6 +68,7 @@ impl Shown {
             section: Section::Body,
             raw: false,
             viewers,
+            image: image.map(|image| image.map(PictureView::new)),
             captured: Vec::new(),
             graphql_errors,
             search: None,
@@ -295,10 +299,16 @@ fn done(ui: &mut Ui, shown: &mut Shown, downloading: bool) -> Option<Action> {
                         .inner_margin(egui::Margin::symmetric(0, 6))
                         .show(ui, |ui| viewer.ui(ui));
                 }
-                None => message(ui, |ui| {
-                    let kind = response.header("content-type").unwrap_or("unknown type");
-                    ui.weak(format!("Binary data, {kind}"));
-                }),
+                None => match &mut shown.image {
+                    Some(Ok(picture)) => picture.ui(ui),
+                    image => message(ui, |ui| {
+                        let kind = response.header("content-type").unwrap_or("unknown type");
+                        ui.weak(format!("Binary data, {kind}"));
+                        if let Some(Err(problem)) = image {
+                            ui.add(Label::new(RichText::new(problem.as_str()).weak()).wrap());
+                        }
+                    }),
+                },
             }
         }
     }

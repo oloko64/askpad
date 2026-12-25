@@ -34,6 +34,7 @@ use crate::{
     cookies::Jar,
     decode,
     document::{Document, Syntax},
+    picture::{self, Picture},
     prepare::{PreparedBody, PreparedPartValue, PreparedRequest},
     socket::Socket,
 };
@@ -158,6 +159,8 @@ pub struct ResponseBody {
     pub truncated: bool,
     /// `None` for binary data.
     pub text: Option<BodyText>,
+    /// `None` if the body is not an image. An error says why it cannot be shown.
+    pub image: Option<Result<Picture, String>>,
     /// Why the body could not be decompressed.
     pub problem: Option<String>,
 }
@@ -169,6 +172,7 @@ impl ResponseBody {
             received: 0,
             truncated: false,
             text: None,
+            image: None,
             problem: None,
         }
     }
@@ -561,16 +565,25 @@ fn read_body(
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
-    let text = if problem.is_some() {
+    let mut image = if problem.is_some() || truncated {
+        None
+    } else {
+        picture::read(&bytes, content_type)
+    };
+    let text = if problem.is_some() || matches!(image, Some(Ok(_))) {
         None
     } else {
         decode::text(&bytes, content_type, truncated).map(body_text)
     };
+    if text.is_some() {
+        image = None;
+    }
     let body = ResponseBody {
         bytes: Arc::new(bytes),
         received,
         truncated,
         text,
+        image,
         problem,
     };
     (body, header_list(headers))

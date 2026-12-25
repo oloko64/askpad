@@ -33,5 +33,6 @@ Things that cost time before:
 - A test server that refuses a client must wait until the client closes the connection. Windows otherwise throws the reason away. See `accept` in `tests/certificates.rs`.
 - Tests that use Git must not depend on the settings of the person who runs them, such as signing. See `set_up_repository`.
 - Tests and trials never use `SystemKeyStore`, because that is the key store of the person who runs them. Use `MemoryKeyStore`. `fail` makes it missing or locked. `restart` keeps it, like a computer does.
+- An `App` with a `LocalStore` in a temporary folder still opens the real collections of the person who runs it, unless `collections_dir` is in its preferences. `harness_with_keys` sets it.
 - The app opens its data on a thread. `harness_in` waits until it is there.
 - The password function is slow without optimization. `Cargo.toml` therefore optimizes `argon2` and `blake2` in development.

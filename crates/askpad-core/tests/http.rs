@@ -342,6 +342,63 @@ fn binary_bodies_have_no_text() {
     assert_eq!(response.body.bytes.len(), 5);
 }
 
+fn png() -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(3, 2)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn images_are_read_also_with_a_wrong_type() {
+    let server = Server::new();
+    let bytes = png();
+    let types = [
+        "image/png",
+        "image/jpeg",
+        "text/plain",
+        "text/html; charset=iso-8859-1",
+        "application/json",
+    ];
+    for (index, content_type) in types.into_iter().enumerate() {
+        let route = format!("/{index}");
+        let answer = ResponseTemplate::new(200).set_body_raw(bytes.clone(), content_type);
+        server.on(&route, answer);
+        let body = send(&server.request(&route)).unwrap().body;
+        let picture = body.image.unwrap().unwrap();
+        assert_eq!((picture.width, picture.height), (3, 2), "{content_type}");
+        assert!(body.text.is_none(), "{content_type}");
+        // "Save" writes these.
+        assert_eq!(*body.bytes, bytes);
+    }
+}
+
+#[test]
+fn text_that_starts_like_an_image_stays_text() {
+    let server = Server::new();
+    for (route, content) in [("/a", "GIF89a is a format"), ("/b", "BMW"), ("/c", "{}")] {
+        server.on(route, ResponseTemplate::new(200).set_body_string(content));
+        let response = send(&server.request(route)).unwrap();
+        assert_eq!(text(&response), content);
+        assert!(response.body.image.is_none());
+    }
+}
+
+#[test]
+fn a_damaged_image_keeps_its_response() {
+    let server = Server::new();
+    let bytes = png()[..40].to_vec();
+    server.on(
+        "/",
+        ResponseTemplate::new(200).set_body_raw(bytes.clone(), "image/png"),
+    );
+    let response = send(&server.request("/")).unwrap();
+    let error = response.body.image.unwrap().unwrap_err();
+    assert!(error.starts_with("The PNG image cannot be read"), "{error}");
+    assert_eq!(*response.body.bytes, bytes);
+}
+
 #[test]
 fn cookies_are_kept_and_sent_again() {
     let server = Server::new();
