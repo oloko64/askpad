@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    history_window::Scope,
     preferences, theme,
     workspace::{Entry, Workspace},
 };
@@ -42,7 +43,7 @@ pub enum Action {
         path: PathBuf,
     },
     Cookies(PathBuf),
-    History(PathBuf),
+    History(Scope),
     Open {
         root: PathBuf,
         path: PathBuf,
@@ -124,11 +125,14 @@ pub fn ui(
             .response
             .on_hover_text("Create, open or import")
             .accessible_name("Add");
-            let menu = ui.menu_button("⚙", preferences::menu);
+            let menu = ui.menu_button("⚙", |ui| preferences::menu(ui, is_locked));
             match menu.inner.flatten() {
                 Some(preferences::Item::Folder) => action = Some(Action::Folder),
                 Some(preferences::Item::Password) => action = Some(Action::Password),
                 Some(preferences::Item::Deleted) => action = Some(Action::Deleted),
+                Some(preferences::Item::History) => {
+                    action = Some(Action::History(Scope::Unsaved));
+                }
                 None => {}
             }
             menu.response
@@ -166,7 +170,8 @@ pub fn ui(
     action
 }
 
-fn button_unless(ui: &mut Ui, is_locked: bool, label: &str) -> Response {
+/// A button for what cannot be read or changed while the secrets are locked.
+pub fn button_unless(ui: &mut Ui, is_locked: bool, label: &str) -> Response {
     ui.add_enabled(!is_locked, Button::new(label))
         .on_disabled_hover_text("Unlock your secrets first")
 }
@@ -213,7 +218,7 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>, view: View)
                 action = Some(Action::Settings(root.clone()));
             }
             if button_unless(ui, is_locked, "History…").clicked() {
-                action = Some(Action::History(root.clone()));
+                action = Some(Action::History(Scope::Collection(root.clone())));
             }
             if button_unless(ui, is_locked, "Cookies…").clicked() {
                 action = Some(Action::Cookies(root.clone()));
@@ -269,6 +274,7 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>, view: View)
             active,
             open_folders: &mut entry.open_folders,
             action: &mut action,
+            is_locked,
         };
         if store.nodes().is_empty() {
             ui.indent("empty", |ui| ui.weak("No requests yet"));
@@ -284,6 +290,7 @@ struct Tree<'a> {
     active: Option<&'a Path>,
     open_folders: &'a mut HashSet<PathBuf>,
     action: &'a mut Option<Action>,
+    is_locked: bool,
 }
 
 impl Tree<'_> {
@@ -331,6 +338,7 @@ impl Tree<'_> {
         }
 
         let is_folder = matches!(node, Node::Folder { .. });
+        let is_locked = self.is_locked;
         let (root, path) = (self.root.to_owned(), path.to_owned());
         if response.clicked() {
             if is_folder {
@@ -345,7 +353,7 @@ impl Tree<'_> {
             }
         }
         show_menus(&response, menu.as_ref(), self.action, |ui| {
-            node_menu(ui, &root, &path, is_folder, problem.is_some())
+            node_menu(ui, &root, &path, is_folder, problem.is_some(), is_locked)
         });
         self.drag_and_drop(ui, &response, node, index);
 
@@ -429,6 +437,7 @@ fn node_menu(
     path: &Path,
     is_folder: bool,
     is_broken: bool,
+    is_locked: bool,
 ) -> Option<Action> {
     let mut action = None;
     let (root, path) = (root.to_owned(), path.to_owned());
@@ -465,6 +474,12 @@ fn node_menu(
                 root: root.clone(),
                 path: path.clone(),
             });
+        }
+        if !is_folder && button_unless(ui, is_locked, "History…").clicked() {
+            action = Some(Action::History(Scope::Request {
+                root: root.clone(),
+                path: path.clone(),
+            }));
         }
         if ui.button("Export…").clicked() {
             action = Some(Action::Export {

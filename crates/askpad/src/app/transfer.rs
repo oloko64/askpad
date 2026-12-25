@@ -282,13 +282,19 @@ impl App {
         let store = entry.store.as_mut().map_err(|error| error.to_string())?;
         // A single request is what the user wants to see next.
         let is_single = matches!(bundle.items[..], [Item::Request(_)]);
+        let old: Vec<_> = store.nodes().iter().map(|n| n.path().to_owned()).collect();
         bundle
             .add_to(store, &mut entry.state, Path::new(""))
             .map_err(|error| error.to_string())?;
         entry.is_open = true;
         let name = store.collection().name.clone();
         let last = store.nodes().last().map(|node| node.path().to_owned());
+        let paths = store.nodes().iter().map(|node| node.path().to_owned());
+        let new: Vec<_> = paths.filter(|path| !old.contains(path)).collect();
         self.save_state(root);
+        for path in new {
+            self.forget_history(root, &path);
+        }
         if let Some(path) = last.filter(|_| is_single) {
             self.open(root.to_owned(), path);
         }

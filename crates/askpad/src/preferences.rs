@@ -3,7 +3,7 @@
 use eframe::egui::{Context, Grid, ThemePreference, Ui};
 use serde::{Deserialize, Serialize};
 
-use crate::fields;
+use crate::{fields, sidebar::button_unless};
 
 /// In percent.
 const SIZES: [u32; 7] = [80, 90, 100, 110, 125, 150, 200];
@@ -104,9 +104,10 @@ pub enum Item {
     Folder,
     Password,
     Deleted,
+    History,
 }
 
-pub fn menu(ui: &mut Ui) -> Option<Item> {
+pub fn menu(ui: &mut Ui, is_locked: bool) -> Option<Item> {
     let ctx = ui.ctx().clone();
     let old = Preferences::read(&ctx);
     let mut new = old;
@@ -131,6 +132,12 @@ pub fn menu(ui: &mut Ui) -> Option<Item> {
         if ui.button(label).clicked() {
             item = Some(target);
         }
+    }
+    if button_unless(ui, is_locked, "History of unsaved requests…")
+        .on_hover_text("Requests that you sent outside of a collection")
+        .clicked()
+    {
+        item = Some(Item::History);
     }
     ui.menu_button("Shortcuts", |ui| {
         Grid::new("shortcuts").num_columns(2).show(ui, |ui| {

@@ -1,7 +1,12 @@
 //! Remembers what was sent. Requests are kept with their variables, not with the
 //! values, so that secrets do not end up here.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -10,6 +15,7 @@ use crate::{
     http::{Response, ResponseBody, body_text},
     local::LocalStore,
     model::Request,
+    storage::moved_path,
 };
 
 pub const MAX_ENTRIES: usize = 200;
@@ -28,6 +34,10 @@ pub struct Summary {
     /// `None` if there was no response.
     pub status: Option<u16>,
     pub milliseconds: u64,
+    /// The file that the request was sent from, in its collection. `None` if it was not
+    /// saved, was deleted since, or was sent with an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,9 +87,10 @@ impl<'a> History<'a> {
     pub fn add(
         &self,
         request: &Request,
+        path: Option<&Path>,
         time: i64,
         result: Result<&Response, &str>,
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         let summary = Summary {
             id: Uuid::new_v4(),
             time,
@@ -88,6 +99,7 @@ impl<'a> History<'a> {
             url: request.url.clone(),
             status: result.ok().map(|response| response.status),
             milliseconds: result.map_or(0, |response| milliseconds(response.total)),
+            path: path.map(Path::to_owned),
         };
         let details = Details {
             request: request.without_secrets(),
@@ -110,7 +122,38 @@ impl<'a> History<'a> {
         Some((details.request, details.result.map(SavedResponse::restore)))
     }
 
-    pub fn clear(&self) -> std::io::Result<()> {
+    /// Makes entries follow a request, or all requests in a folder, to a new path.
+    pub fn move_path(&self, old: &Path, new: &Path) -> io::Result<()> {
+        self.change_paths(|path| match moved_path(path, old, new) {
+            Some(moved) => Some(moved),
+            // Left there by an older request.
+            None if path.starts_with(new) => None,
+            None => Some(path.to_owned()),
+        })
+    }
+
+    /// Separates entries from a request, or from all requests in a folder, so that a new
+    /// request with the same path does not get them.
+    pub fn forget_path(&self, gone: &Path) -> io::Result<()> {
+        self.change_paths(|path| (!path.starts_with(gone)).then(|| path.to_owned()))
+    }
+
+    fn change_paths(&self, change: impl Fn(&Path) -> Option<PathBuf>) -> io::Result<()> {
+        // An index that is locked or cannot be read must not become an empty one.
+        let Some(old) = self.local.load::<Vec<Summary>>(&self.index()) else {
+            return Ok(());
+        };
+        let mut new = old.clone();
+        for entry in &mut new {
+            entry.path = entry.path.as_deref().and_then(&change);
+        }
+        if new == old {
+            return Ok(());
+        }
+        self.local.save(&self.index(), &new)
+    }
+
+    pub fn clear(&self) -> io::Result<()> {
         for entry in self.list() {
             self.local.remove(&self.file(entry.id));
         }
@@ -168,7 +211,10 @@ impl SavedResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Body, Variable};
+    use crate::{
+        key_store::MemoryKeyStore,
+        model::{Body, Variable},
+    };
 
     fn response(body: &str) -> Response {
         SavedResponse {
@@ -199,16 +245,18 @@ mod tests {
             ..Request::default()
         };
         history
-            .add(&request, 1, Ok(&response("{\"a\":1}")))
+            .add(&request, None, 1, Ok(&response("{\"a\":1}")))
             .unwrap();
         request.variables[0].value.clear();
-        history.add(&request, 2, Err("no network")).unwrap();
+        history.add(&request, None, 2, Err("no network")).unwrap();
         let large = "x".repeat(MAX_BODY_BYTES + 1);
-        history.add(&request, 3, Ok(&response(&large))).unwrap();
+        history
+            .add(&request, None, 3, Ok(&response(&large)))
+            .unwrap();
         request.body = Body::Json {
             text: "x".repeat(MAX_REQUEST_BYTES),
         };
-        history.add(&request, 4, Err("")).unwrap();
+        history.add(&request, None, 4, Err("")).unwrap();
 
         let list = history.list();
         let times: Vec<_> = list.iter().map(|entry| entry.time).collect();
@@ -234,13 +282,127 @@ mod tests {
         assert!(history.load(list[3].id).is_none());
     }
 
+    fn paths(history: &History) -> Vec<Option<String>> {
+        let list = history.list().into_iter();
+        list.map(|entry| Some(entry.path?.to_str()?.replace('\\', "/")))
+            .collect()
+    }
+
+    fn history_of<'a>(local: &'a LocalStore, paths: &[&str]) -> History<'a> {
+        let history = History::new(local, None);
+        for path in paths.iter().rev() {
+            let path = Some(Path::new(path));
+            history.add(&Request::default(), path, 1, Err("")).unwrap();
+        }
+        history
+    }
+
+    #[test]
+    fn an_index_of_an_older_version_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalStore::for_tests(dir.path());
+        let history = History::new(&local, None);
+        let old = serde_json::json!([{
+            "id": Uuid::new_v4(), "time": 1, "name": "Users", "method": "GET",
+            "url": "http://a.io", "status": 200, "milliseconds": 7,
+        }]);
+        local.save(&history.index(), &old).unwrap();
+        assert_eq!(paths(&history), [None]);
+        history
+            .move_path("users.json".as_ref(), "all.json".as_ref())
+            .unwrap();
+        assert_eq!(history.list()[0].name, "Users");
+    }
+
+    #[test]
+    fn entries_follow_their_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalStore::for_tests(dir.path());
+        let history = history_of(
+            &local,
+            &[
+                "users.json",
+                "users-old.json",
+                "a/x.json",
+                "a/b/x.json",
+                "ab/x.json",
+            ],
+        );
+        let change = |old: &str, new: &str| {
+            history.move_path(old.as_ref(), new.as_ref()).unwrap();
+            paths(&history).into_iter().flatten().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            change("users-old.json", "a/old.json"),
+            [
+                "users.json",
+                "a/old.json",
+                "a/x.json",
+                "a/b/x.json",
+                "ab/x.json"
+            ]
+        );
+        assert_eq!(
+            change("a", "c/a"),
+            [
+                "users.json",
+                "c/a/old.json",
+                "c/a/x.json",
+                "c/a/b/x.json",
+                "ab/x.json"
+            ]
+        );
+        // What an older request left at the new path does not belong to the moved one.
+        assert_eq!(
+            change("ab/x.json", "users.json"),
+            ["c/a/old.json", "c/a/x.json", "c/a/b/x.json", "users.json"]
+        );
+        assert_eq!(history.list().len(), 5);
+    }
+
+    #[test]
+    fn entries_of_deleted_requests_stay_without_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalStore::for_tests(dir.path());
+        let history = history_of(&local, &["a/x.json", "ab/x.json", "users.json"]);
+        history.forget_path("a".as_ref()).unwrap();
+        history.forget_path("users.json".as_ref()).unwrap();
+        assert_eq!(paths(&history), [None, Some("ab/x.json".into()), None]);
+        assert!(history.load(history.list()[0].id).is_some());
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_read_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeyStore::default());
+        let locked = LocalStore::new(dir.path(), keys).unwrap();
+        let local = locked.open().unwrap().store;
+        let history = history_of(&local, &["users.json"]);
+        assert!(locked.is_locked());
+        let without_key = History::new(&locked, None);
+        without_key
+            .move_path("users.json".as_ref(), "all.json".as_ref())
+            .unwrap();
+        without_key.forget_path("users.json".as_ref()).unwrap();
+        assert_eq!(paths(&history), [Some("users.json".into())]);
+
+        let index = dir.path().join(history.index()).with_extension("enc");
+        std::fs::write(&index, "damaged").unwrap();
+        history.forget_path("users.json".as_ref()).unwrap();
+        assert!(!index.exists());
+        let kept = std::fs::read(index.with_extension("damaged.enc")).unwrap();
+        assert_eq!(kept, b"damaged");
+    }
+
     #[test]
     fn old_entries_are_removed() {
         let dir = tempfile::tempdir().unwrap();
         let local = LocalStore::for_tests(dir.path());
         let history = History::new(&local, None);
         for time in (0..).take(MAX_ENTRIES + 5) {
-            history.add(&Request::default(), time, Err("")).unwrap();
+            history
+                .add(&Request::default(), None, time, Err(""))
+                .unwrap();
         }
         let list = history.list();
         assert_eq!((list.len(), list[MAX_ENTRIES - 1].time), (MAX_ENTRIES, 5));

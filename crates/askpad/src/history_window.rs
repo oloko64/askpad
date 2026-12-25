@@ -11,8 +11,21 @@ use uuid::Uuid;
 
 use crate::{response_panel, theme};
 
+/// Which requests a history is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// Requests outside of a collection.
+    Unsaved,
+    Collection(PathBuf),
+    Request {
+        root: PathBuf,
+        path: PathBuf,
+    },
+}
+
 pub struct HistoryWindow {
-    pub root: Option<PathBuf>,
+    pub scope: Scope,
+    pub title: String,
     pub collection: Option<Uuid>,
     pub entries: Vec<Summary>,
     pub filter: String,
@@ -31,7 +44,6 @@ pub fn show(ctx: &Context, window: &mut HistoryWindow) -> Option<Action> {
     let response = Modal::new(Id::unique("history")).show(ctx, |ui| {
         ui.set_width((screen.x - 80.0).min(760.0));
         ui.horizontal(|ui| {
-            ui.strong("History");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(
                     TextEdit::singleline(&mut window.filter)
@@ -39,6 +51,9 @@ pub fn show(ctx: &Context, window: &mut HistoryWindow) -> Option<Action> {
                         .desired_width(220.0),
                 )
                 .accessible_name("Filter history");
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(RichText::new(&window.title).strong()).truncate());
+                });
             });
         });
         ui.add_space(6.0);
@@ -49,10 +64,12 @@ pub fn show(ctx: &Context, window: &mut HistoryWindow) -> Option<Action> {
             .filter(|entry| matches(entry, &filter))
             .collect();
         if entries.is_empty() {
-            ui.weak(if window.entries.is_empty() {
-                "Requests that you send appear here"
-            } else {
-                "Nothing matches the filter"
+            ui.weak(match (&window.scope, window.entries.is_empty()) {
+                (_, false) => "Nothing matches the filter",
+                (Scope::Request { .. }, true) => {
+                    "Nothing yet. Only what you send with this request from now on appears here"
+                }
+                (_, true) => "Requests that you send appear here",
             });
         }
         let now = Zoned::now();
@@ -71,12 +88,14 @@ pub fn show(ctx: &Context, window: &mut HistoryWindow) -> Option<Action> {
             if ui.button("Close").clicked() {
                 action = Some(Action::Close);
             }
-            if !window.entries.is_empty() && ui.button("Clear history").clicked() {
+            // It would clear the history of the whole collection.
+            let can_clear = !matches!(window.scope, Scope::Request { .. });
+            if can_clear && !window.entries.is_empty() && ui.button("Clear history").clicked() {
                 action = Some(Action::Clear);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.checkbox(&mut window.is_kept, "Keep a history")
-                    .on_hover_text("For all collections. It stays on this computer.");
+                    .on_hover_text("For all requests. It stays on this computer.");
             });
         });
     });

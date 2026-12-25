@@ -11,7 +11,6 @@ use askpad_core::{
     bundle::files_of,
     certificates::{self, Candidates},
     codegen::Language,
-    history::History,
     http::{self, Engine, SendId},
     import::curl,
     local::{LocalStore, PREFERENCES_FILE, default_collections_dir},
@@ -20,14 +19,13 @@ use askpad_core::{
     oauth::Tokens,
     resolve::resolve_message,
     state,
-    storage::{Error, Store},
+    storage::{Error, Store, moved_path},
     trash::Trash,
 };
 use eframe::egui::{
     self, Align, CentralPanel, ComboBox, Context, Event, Frame, Key, Layout, Margin, Modifiers,
     Panel, Ui, ViewportCommand,
 };
-use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -39,7 +37,7 @@ use crate::{
     fields,
     folder_settings::{self, FolderSettings},
     folder_window::FolderWindow,
-    history_window::{self, HistoryWindow},
+    history_window::{self, HistoryWindow, Scope},
     modals::{self, ExportOptions, Modal, Outcome},
     password::PasswordWindow,
     preferences::Preferences,
@@ -51,7 +49,7 @@ use crate::{
     sidebar,
     stream_panel::StreamView,
     sync_panel::SyncPanel,
-    tab::{self, ResponseState, SavedTab, Source as FileSource, Tab},
+    tab::{self, Origin, ResponseState, SavedTab, Source as FileSource, Tab},
     tab_bar, theme,
     toasts::Toasts,
     token_panel::{self, Pending},
@@ -64,6 +62,7 @@ mod captures;
 mod deleted;
 mod folder;
 mod folders;
+mod history;
 mod locking;
 mod secrets;
 mod syncing;
@@ -464,6 +463,13 @@ impl App {
             Some(response_panel::Action::UseAsVariable(location)) => {
                 self.ask_for_variable(&location);
             }
+            Some(response_panel::Action::History) => {
+                if let Some(FileSource { root, path }) = self.tab().source.clone()
+                    && !self.needs_password()
+                {
+                    self.show_history(Scope::Request { root, path });
+                }
+            }
             None => {}
         }
     }
@@ -525,8 +531,15 @@ impl App {
         let root = self.tab().root().map(Path::to_owned);
         let entry = root.and_then(|root| self.workspace.entry(&root));
         let environment = entry.and_then(|entry| entry.state.environment.clone());
+        let store = entry.and_then(|entry| entry.store.as_ref().ok());
+        let collection = store.map(Store::id);
         let tab = &mut self.tabs[self.active];
         tab.sent_with = environment;
+        let source = tab.source.as_ref().filter(|_| collection.is_some());
+        tab.origin = Origin {
+            collection,
+            path: source.map(|source| source.path.clone()),
+        };
         tab.send(&mut self.engine, &context, force);
     }
 
@@ -683,78 +696,6 @@ impl App {
         saved.is_ok()
     }
 
-    fn show_history(&mut self, root: Option<PathBuf>) {
-        let store = root.as_ref().and_then(|root| self.workspace.store(root));
-        let collection = store.map(Store::id);
-        self.history = Some(HistoryWindow {
-            entries: History::new(&self.local, collection).list(),
-            root,
-            collection,
-            filter: String::new(),
-            is_kept: self.session.keep_history,
-        });
-    }
-
-    fn history_action(&mut self, action: &history_window::Action) {
-        let Some(mut window) = self.history.take() else {
-            return;
-        };
-        let history = History::new(&self.local, window.collection);
-        match action {
-            history_window::Action::Close => {}
-            history_window::Action::Clear => {
-                if let Err(error) = history.clear() {
-                    self.toasts
-                        .error(format!("Could not clear the history: {error}"));
-                }
-                window.entries = history.list();
-                self.history = Some(window);
-            }
-            history_window::Action::Open(id) => {
-                let Some((request, result)) = history.load(*id) else {
-                    self.toasts.error("This request was too large to be kept");
-                    self.history = Some(window);
-                    return;
-                };
-                let entry = window.entries.iter().find(|entry| entry.id == *id);
-                let time = entry.map(|entry| history_window::when(entry.time, &Zoned::now()));
-                if !self.tab().is_blank() {
-                    self.new_tab();
-                }
-                self.tabs[self.active] = Tab {
-                    collection: window.root,
-                    response: match result {
-                        // The messages of a connection are not kept.
-                        Ok(_) if request.is_websocket() => ResponseState::Empty,
-                        Ok(response) => {
-                            let mut shown = Shown::new(response, Some(&request));
-                            shown.from_history = time;
-                            ResponseState::Done(Box::new(shown))
-                        }
-                        Err(error) => ResponseState::Failed(error),
-                    },
-                    ..Tab::new(self.tab().id, request)
-                };
-            }
-        }
-    }
-
-    /// Remembers what a tab sent.
-    fn record(&mut self, index: usize, result: Result<&http::Response, &str>) {
-        let is_kept = self.session.keep_history && !self.local.is_locked();
-        let tab = &self.tabs[index];
-        let Some(request) = tab.sent.as_ref().filter(|_| is_kept) else {
-            return;
-        };
-        let store = tab.root().and_then(|root| self.workspace.store(root));
-        let history = History::new(&self.local, store.map(Store::id));
-        let time = Timestamp::now().as_millisecond();
-        if let Err(error) = history.add(request, time, result) {
-            self.toasts
-                .error(format!("Could not save the history: {error}"));
-        }
-    }
-
     fn save_cookies(&mut self) {
         if self.local.is_locked() {
             return;
@@ -844,7 +785,7 @@ impl App {
             Action::Password => self.open_password_window(),
             Action::Deleted => self.open_deleted_window(),
             Action::History(_) | Action::Cookies(_) if self.needs_password() => {}
-            Action::History(root) => self.show_history(Some(root)),
+            Action::History(scope) => self.show_history(scope),
             Action::Cookies(root) => {
                 self.cookies = self.workspace.entry(&root).map(|entry| CookieWindow {
                     jar: Arc::clone(&entry.cookies),
@@ -883,6 +824,7 @@ impl App {
             Action::Duplicate { root, path } => {
                 let copy = self.change(&root, |store| store.duplicate(&path));
                 if let Some(copy) = copy {
+                    self.forget_history(&root, &copy);
                     self.copy_secrets(&root, &path, &copy);
                     self.open(root, copy);
                 }
@@ -959,6 +901,7 @@ impl App {
                 };
                 let path = self.change(&root, |store| store.create_request(&folder, &request));
                 if let Some(path) = path {
+                    self.forget_history(&root, &path);
                     self.workspace.reveal(&root, &path);
                     self.open(root, path);
                 }
@@ -1181,6 +1124,7 @@ impl App {
             if tab.is_changed() {
                 tab.collection = Some(root.to_owned());
                 tab.source = None;
+                tab.origin.path = None;
                 tab.saved = Request::default();
             } else {
                 gone.push(tab.id);
@@ -1195,27 +1139,24 @@ impl App {
     fn moved(&mut self, root: &Path, old: &Path, new: &Path) {
         if old != new {
             self.move_secrets(root, old, new);
+            self.move_history(root, old, new);
         }
-        for source in self.tabs.iter_mut().filter_map(|tab| tab.source.as_mut()) {
-            if source.root == root
-                && let Ok(rest) = source.path.strip_prefix(old)
+        for tab in &mut self.tabs {
+            if let Some(source) = &mut tab.source
+                && source.root == root
+                && let Some(moved) = moved_path(&source.path, old, new)
             {
-                source.path = if rest.as_os_str().is_empty() {
-                    new.to_owned()
-                } else {
-                    new.join(rest)
-                };
+                if tab.origin.path.is_some() {
+                    tab.origin.path = Some(moved.clone());
+                }
+                source.path = moved;
             }
         }
         if let Some(entry) = self.workspace.entry_mut(root) {
             entry.open_folders = entry
                 .open_folders
                 .drain()
-                .map(|folder| match folder.strip_prefix(old) {
-                    Ok(rest) if rest.as_os_str().is_empty() => new.to_owned(),
-                    Ok(rest) => new.join(rest),
-                    Err(_) => folder,
-                })
+                .map(|folder| moved_path(&folder, old, new).unwrap_or(folder))
                 .collect();
         }
     }

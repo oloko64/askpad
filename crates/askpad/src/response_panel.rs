@@ -22,6 +22,7 @@ use crate::{
     json_filter::{self, FilterBar, TargetCache},
     picture_view::PictureView,
     sent_panel::{self, SentView},
+    sidebar::button_unless,
     socket_panel, stream_panel,
     tab::{ResponseState, Tab},
     theme,
@@ -145,6 +146,8 @@ pub enum Action {
     SendAnyway,
     GetToken,
     UseAsVariable(Location),
+    /// Shows what the request answered before.
+    History,
 }
 
 /// Shows why there is no response, and what can help.
@@ -173,9 +176,25 @@ pub fn failure(ui: &mut Ui, error: &str) {
     });
 }
 
+/// Opens the history of a request, if it has a file. Returns whether it was clicked.
+pub fn history_button(ui: &mut Ui, is_saved: bool) -> bool {
+    let is_locked = fields::scopes(ui.ctx()).is_locked;
+    is_saved
+        && button_unless(ui, is_locked, "History")
+            .on_hover_text("What this request answered before")
+            .accessible_name("History of this request")
+            .clicked()
+}
+
 /// Shows the request in the place of the response while there is none. Returns whether it
 /// did.
-fn without_response(ui: &mut Ui, state: &ResponseState, view: &mut SentView) -> bool {
+fn without_response(
+    ui: &mut Ui,
+    state: &ResponseState,
+    view: &mut SentView,
+    is_saved: bool,
+    action: &mut Option<Action>,
+) -> bool {
     let (name, has_failed) = match state {
         ResponseState::Empty => ("Canceled", true),
         ResponseState::Loading { .. } => ("Waiting", false),
@@ -185,6 +204,11 @@ fn without_response(ui: &mut Ui, state: &ResponseState, view: &mut SentView) -> 
     ui.horizontal(|ui| {
         ui.selectable_value(&mut view.is_open, false, name);
         ui.selectable_value(&mut view.is_open, true, "Request");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if history_button(ui, is_saved) {
+                *action = Some(Action::History);
+            }
+        });
     });
     if view.is_open {
         sent_panel::ui(ui, view, has_failed);
@@ -192,14 +216,27 @@ fn without_response(ui: &mut Ui, state: &ResponseState, view: &mut SentView) -> 
     view.is_open
 }
 
+/// The same button for a view without a bar.
+pub fn centered_history_button(ui: &mut Ui, is_saved: bool) -> Option<Action> {
+    let button = |ui: &mut Ui| {
+        ui.add_space(8.0);
+        history_button(ui, is_saved)
+    };
+    let is_clicked = ui.vertical_centered(button).inner;
+    is_clicked.then_some(Action::History)
+}
+
 pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
+    let is_saved = tab.source.is_some();
     let mut sent = tab.sent_view.as_deref_mut();
+    let mut history = None;
     if let Some(view) = &mut sent
-        && without_response(ui, &tab.response, view)
+        && without_response(ui, &tab.response, view, is_saved, &mut history)
     {
-        return None;
+        return history;
     }
-    match &mut tab.response {
+    let has_bar = sent.is_some();
+    let action = match &mut tab.response {
         ResponseState::Empty => {
             message(ui, |ui| {
                 ui.weak(if sent.is_some() {
@@ -208,7 +245,7 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                     "Send the request to see the response"
                 });
             });
-            None
+            centered_history_button(ui, is_saved && !has_bar)
         }
         ResponseState::Loading { since, .. } => {
             let elapsed = since.elapsed();
@@ -230,7 +267,7 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                     }
                 });
             }
-            action
+            action.or(centered_history_button(ui, is_saved && !has_bar))
         }
         ResponseState::Blocked(problems) => {
             let mut action = None;
@@ -249,15 +286,13 @@ pub fn ui(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                     action = Some(Action::SendAnyway);
                 }
             });
-            action
+            action.or(centered_history_button(ui, is_saved))
         }
-        ResponseState::Socket(view) => {
-            socket_panel::ui(ui, view);
-            None
-        }
-        ResponseState::Stream(view) => stream_panel::ui(ui, view, sent),
-        ResponseState::Done(shown) => done(ui, shown, sent, tab.download.is_some()),
-    }
+        ResponseState::Socket(view) => socket_panel::ui(ui, view, is_saved),
+        ResponseState::Stream(view) => stream_panel::ui(ui, view, sent, is_saved),
+        ResponseState::Done(shown) => done(ui, shown, sent, tab.download.is_some(), is_saved),
+    };
+    history.or(action)
 }
 
 pub fn message(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
@@ -298,6 +333,7 @@ fn done(
     shown: &mut Shown,
     sent: Option<&mut SentView>,
     downloading: bool,
+    is_saved: bool,
 ) -> Option<Action> {
     let mut action = None;
     let can_filter = shown.can_filter() && !shown.raw;
@@ -345,6 +381,9 @@ fn done(
                     _ => pretty,
                 };
                 ui.copy_text(viewer.document().text().to_owned());
+            }
+            if history_button(ui, is_saved) {
+                action = Some(Action::History);
             }
         });
     });

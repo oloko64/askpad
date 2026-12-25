@@ -1827,6 +1827,231 @@ fn sent_requests_are_in_the_history() {
     harness.get_by_label("Requests that you send appear here");
 }
 
+fn open_shared_history(harness: &mut TestHarness) {
+    click(harness, "Preferences");
+    click(harness, "History of unsaved requests…");
+}
+
+/// Sends the open request to an address and waits for the answer.
+fn send_to(harness: &mut TestHarness, url: &str) {
+    request(harness).url = url.into();
+    harness.run();
+    harness.get_by_label("Send").click();
+    harness.run_ok();
+    wait_for(harness, "200 OK");
+}
+
+fn shows_entry(harness: &TestHarness, url: &str) -> bool {
+    harness.query_by_label(&format!("GET {url}")).is_some()
+}
+
+#[test]
+fn requests_outside_of_a_collection_have_a_history() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("first"));
+    let loose = format!("{}/loose", server.uri());
+    let saved = format!("{}/saved", server.uri());
+    let mut harness = harness();
+    send_to(&mut harness, &loose);
+    assert!(harness.query_by_label("History of this request").is_none());
+    open_shared_history(&mut harness);
+    harness.get_by_label("History of unsaved requests");
+    assert!(shows_entry(&harness, &loose));
+    click(&mut harness, "Close");
+
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Users");
+    send_to(&mut harness, &saved);
+    choose(&mut harness, "Api", "History…");
+    harness.get_by_label("History of \"Api\"");
+    assert!(shows_entry(&harness, &saved) && !shows_entry(&harness, &loose));
+    click(&mut harness, "Close");
+    open_shared_history(&mut harness);
+    assert!(!shows_entry(&harness, &saved));
+
+    click(&mut harness, &format!("GET {loose}"));
+    assert_eq!(request(&mut harness).url, loose);
+    harness.get_by_label_contains("From ");
+    // The menu of the environments is only there for tabs with a collection.
+    assert!(harness.query_by_label("Environment").is_none());
+
+    open_shared_history(&mut harness);
+    click(&mut harness, "Clear history");
+    harness.get_by_label("Requests that you send appear here");
+    click(&mut harness, "Close");
+    choose(&mut harness, "Api", "History…");
+    assert!(shows_entry(&harness, &saved));
+}
+
+#[test]
+fn a_request_has_its_own_history() {
+    let (_runtime, server) = server(ResponseTemplate::new(200));
+    let url = format!("{}/same", server.uri());
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Admin");
+    click(&mut harness, "Create");
+    harness.get_by_label("Admin").click_secondary();
+    harness.run();
+    assert!(harness.query_by_label("History…").is_none());
+    harness.key_press(Key::Escape);
+    harness.run();
+    for name in ["One", "Two"] {
+        create_request(&mut harness, "Admin", name);
+        click(&mut harness, "History of this request");
+        harness.get_by_label_contains("Nothing yet.");
+        click(&mut harness, "Close");
+        request(&mut harness).variables = vec![Variable {
+            secret: true,
+            ..Variable::new("token", "hush-own")
+        }];
+        send_to(&mut harness, &url);
+        shortcut(&mut harness, Key::S);
+    }
+    let entries = |harness: &TestHarness| harness.query_all_by_label(&format!("GET {url}")).count();
+    choose(&mut harness, "Api", "History…");
+    assert_eq!(entries(&harness), 2);
+    click(&mut harness, "Close");
+    click(&mut harness, "History of this request");
+    harness.get_by_label("History of \"Two\"");
+    assert_eq!(entries(&harness), 1);
+    assert!(harness.query_by_label("Clear history").is_none());
+    click(&mut harness, "Close");
+
+    for (old, new) in [("One", "First"), ("Admin", "Staff")] {
+        choose(&mut harness, old, "Rename…");
+        fill(&mut harness, "Name", new);
+        harness.key_press(Key::Enter);
+        harness.run();
+    }
+    choose(&mut harness, "First", "History…");
+    assert_eq!(entries(&harness), 1);
+    click(&mut harness, "Close");
+    choose(&mut harness, "First", "Duplicate");
+    choose(&mut harness, "First copy", "History…");
+    assert_eq!(entries(&harness), 0);
+    click(&mut harness, "Close");
+
+    choose(&mut harness, "First", "Delete");
+    create_request(&mut harness, "Staff", "First");
+    choose(&mut harness, "First", "History…");
+    harness.get_by_label_contains("Nothing yet.");
+    click(&mut harness, "Close");
+    choose(&mut harness, "Api", "History…");
+    assert_eq!(entries(&harness), 2);
+    click(&mut harness, "Close");
+
+    // The same if the file was deleted by another program.
+    let file = collection(&harness, "api")
+        .root()
+        .join("requests/staff/two.json");
+    std::fs::remove_file(file).unwrap();
+    focus_window(&mut harness);
+    create_request(&mut harness, "Staff", "Two");
+    choose(&mut harness, "Two", "History…");
+    harness.get_by_label_contains("Nothing yet.");
+
+    for text in ["/same", "staff", "two.json"] {
+        assert_eq!(local_files_with(&harness, text), [""; 0], "{text}");
+    }
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+}
+
+#[test]
+fn an_answer_goes_to_the_request_that_was_sent() {
+    let delay = Duration::from_secs(2);
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_delay(delay));
+    let url = server.uri();
+    let send = |harness: &mut TestHarness| {
+        request(harness).url.clone_from(&url);
+        harness.step();
+        harness.get_by_label("Send").click();
+        wait_for(harness, "Cancel");
+    };
+    // The spinner never comes to rest.
+    let click = |harness: &mut TestHarness, label: &str| {
+        harness.get_by_label(label).click();
+        harness.run_steps(4);
+    };
+    let menu = |harness: &mut TestHarness, row: &str, item: &str| {
+        harness.get_by_label(row).click_secondary();
+        harness.run_steps(4);
+        harness.get_by_label(item).click();
+        harness.run_steps(4);
+    };
+    let name = |harness: &mut TestHarness, name: &str| {
+        harness
+            .get_by_role_and_label(Role::TextInput, "Name")
+            .focus();
+        harness.run_steps(2);
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.event(Event::Paste(name.into()));
+        harness.run_steps(2);
+        harness.key_press(Key::Enter);
+        harness.run_steps(4);
+    };
+    let entry = format!("GET {url}");
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Old");
+    send(&mut harness);
+    menu(&mut harness, "Old", "Rename…");
+    name(&mut harness, "New");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+    menu(&mut harness, "New", "History…");
+    harness.get_by_label(&entry);
+    click(&mut harness, "Close");
+
+    // The file is gone before the answer is there.
+    send(&mut harness);
+    menu(&mut harness, "New", "Delete");
+    wait_for(&mut harness, "200 OK");
+    harness.run_steps(4);
+    create_request(&mut harness, "Api", "New");
+    menu(&mut harness, "New", "History…");
+    harness.get_by_label_contains("Nothing yet.");
+    click(&mut harness, "Close");
+    menu(&mut harness, "Api", "History…");
+    assert_eq!(harness.query_all_by_label(&entry).count(), 2);
+}
+
+#[test]
+fn the_history_is_closed_while_the_secrets_are_locked() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Users");
+    set_password(&mut harness);
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    click(&mut harness, "Preferences");
+    assert!(!is_enabled(&harness, "History of unsaved requests…"));
+    harness.key_press(Key::Escape);
+    harness.run();
+    click(&mut harness, "Users");
+    assert!(!is_enabled(&harness, "History of this request"));
+    harness.get_by_label("Users").click_secondary();
+    harness.run();
+    assert!(!is_enabled(&harness, "History…"));
+}
+
+#[test]
+fn the_history_button_fits_into_narrow_windows() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string("{\"a\":1}"));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Users");
+    send_to(&mut harness, &server.uri());
+    for size in [[1400.0, 800.0], [830.0, 600.0], [600.0, 420.0]] {
+        harness.set_size(size.into());
+        harness.run();
+        let button = harness.get_by_label("History of this request").rect();
+        assert!(harness.ctx.content_rect().contains_rect(button), "{size:?}");
+        let save = harness.get_all_by_label("Save").last().unwrap().rect();
+        assert!(!button.intersects(save), "{size:?}");
+    }
+}
+
 #[test]
 fn events_are_shown_while_they_arrive_and_stay_after_cancel() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

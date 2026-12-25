@@ -191,6 +191,17 @@ impl fmt::Debug for Packed {
     }
 }
 
+/// Where a request or folder is after it, or a folder around it, was moved from `old` to
+/// `new`. `None` if it stayed where it is.
+pub fn moved_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(old).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        new.to_owned()
+    } else {
+        new.join(rest)
+    })
+}
+
 impl Store {
     /// Creates a collection in a new folder inside `parent`.
     pub fn create(parent: &Path, collection: &Collection) -> Result<Self> {

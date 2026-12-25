@@ -27,6 +27,7 @@ impl App {
             .map_or_else(String::new, |node| node.name().to_owned());
         if let Some(deleted) = self.change(&root, |store| store.delete(path, &trash)) {
             self.detach(&root, path);
+            self.forget_history(&root, path);
             let undo = Undo {
                 secrets: self.take_secrets(&root, path),
                 root,
@@ -42,6 +43,7 @@ impl App {
             Trash::new(&self.local).remove(&undo.deleted.file);
         }
         if let Some(Some(path)) = restored {
+            self.forget_history(&undo.root, &path);
             self.put_secrets(&undo.root, &path, undo.secrets.clone());
             self.workspace.reveal(&undo.root, &path);
         }
@@ -98,6 +100,9 @@ impl App {
                 let Some(path) = self.change(&root, |store| store.restore(packed)) else {
                     return false;
                 };
+                if let Some(path) = &path {
+                    self.forget_history(&root, path);
+                }
                 path
             }
             Content::Request(request) => {

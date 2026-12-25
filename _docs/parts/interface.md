@@ -12,6 +12,7 @@
 | The settings of OAuth 2 and the state of a token | [token_panel.rs](../../crates/askpad/src/token_panel.rs), handled by `App::token_action` |
 | Headers and auth of a folder | [folder_settings.rs](../../crates/askpad/src/folder_settings.rs), [app/folders.rs](../../crates/askpad/src/app/folders.rs) |
 | Deleted items | [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) |
+| The history | [history_window.rs](../../crates/askpad/src/history_window.rs), handled by `App::history_action`. See "History" in [requests.md](requests.md) |
 | The ⚙ menu, theme, size, whether built-in variables are suggested | [preferences.rs](../../crates/askpad/src/preferences.rs) (`Preferences` lives in the egui `Context`), colors in [theme.rs](../../crates/askpad/src/theme.rs) |
 | Keyboard shortcuts | `App::shortcuts` in [app.rs](../../crates/askpad/src/app.rs), the list in [preferences.rs](../../crates/askpad/src/preferences.rs), and the table in the README |
 | Open a request by name | [quick_open.rs](../../crates/askpad/src/quick_open.rs) |
