@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=askpad
+Comment=A minimal API client
+Exec=askpad
+Icon=askpad
+Terminal=false
+Categories=Development;
+Keywords=api;http;rest;graphql;websocket;
+StartupWMClass=askpad

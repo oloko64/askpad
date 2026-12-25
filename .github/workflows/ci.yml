@@ -82,7 +82,7 @@ jobs:
         env:
           TAG: ${{ needs.tag.outputs.tag }}
         run: ASKPAD_VERSION="${TAG#v}" cargo build --release --locked --package askpad
-      - run: .github/scripts/package-linux.sh "$TAG"
+      - run: .github/scripts/package.sh "$TAG" linux
         env:
           TAG: ${{ needs.tag.outputs.tag }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -91,8 +91,46 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  build-others:
+    needs: tag
+    # Private repositories pay for minutes, so there only x.y.0 gets these files.
+    if: ${{ !github.event.repository.private || endsWith(needs.tag.outputs.tag, '.0') }}
+    # A problem on one system must not hold back the others.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            system: windows
+          - os: macos-latest
+            system: macos
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - run: rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The test job skips these systems in a private repository.
+      - if: github.event.repository.private
+        run: cargo test --workspace --locked
+      - run: ASKPAD_VERSION="${TAG#v}" cargo build --release --locked --package askpad
+      - run: .github/scripts/package.sh "$TAG" ${{ matrix.system }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.system }}
+          path: dist/
+          if-no-files-found: error
+
   publish:
-    needs: [tag, build]
+    needs: [tag, build, build-others]
+    # The other systems can be skipped or fail.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
