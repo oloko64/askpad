@@ -17,6 +17,7 @@ use askpad_core::{
     log::State,
     model::{Body, Collection, PartValue, Request},
     oauth::Tokens,
+    proxy::Setting as ProxySetting,
     resolve::resolve_message,
     state,
     storage::{Error, Store, moved_path},
@@ -43,6 +44,7 @@ use crate::{
     modals::{self, ExportOptions, Modal, Outcome},
     password::PasswordWindow,
     preferences::Preferences,
+    proxy_window::ProxyWindow,
     quick_open::{self, QuickOpen},
     request_panel, response_panel,
     response_panel::Shown,
@@ -67,6 +69,7 @@ mod folder;
 mod folders;
 mod history;
 mod locking;
+mod proxy;
 mod secrets;
 mod syncing;
 mod tokens;
@@ -108,6 +111,7 @@ struct Basics {
     collections_dir: PathBuf,
     /// Collections in the folder that the user does not want to see.
     closed: BTreeSet<PathBuf>,
+    proxy: ProxySetting,
 }
 
 impl Default for Basics {
@@ -117,6 +121,7 @@ impl Default for Basics {
             collections: Vec::new(),
             collections_dir: default_collections_dir(),
             closed: BTreeSet::new(),
+            proxy: ProxySetting::default(),
         }
     }
 }
@@ -170,6 +175,7 @@ pub struct App {
     folder_window: Option<FolderWindow>,
     deleted: Option<DeletedWindow>,
     about: Option<AboutWindow>,
+    proxy: Option<ProxyWindow>,
     /// Where the newest release is described.
     latest_release: String,
     sync: SyncPanel,
@@ -216,6 +222,7 @@ impl App {
             folder_window: None,
             deleted: None,
             about: None,
+            proxy: None,
             latest_release: LATEST_RELEASE.to_owned(),
             sync: SyncPanel::new(basics.collections_dir.clone()),
             workspace: Workspace::default(),
@@ -339,6 +346,7 @@ impl App {
         self.show_folder_window(ui);
         self.show_deleted_window(ui.ctx());
         self.show_about_window(ui.ctx());
+        self.show_proxy_window(ui.ctx());
         self.show_sync_window(ui.ctx());
         if let Some(window) = &mut self.quick_open
             && let Some(outcome) = window.show(ui.ctx())
@@ -369,6 +377,7 @@ impl App {
             || self.folder_window.is_some()
             || self.deleted.is_some()
             || self.about.is_some()
+            || self.proxy.is_some()
             || self.sync.has_window()
     }
 
@@ -799,6 +808,7 @@ impl App {
             Action::FolderSettings { root, path } => self.open_folder_settings(root, path),
             Action::Password => self.open_password_window(),
             Action::Deleted => self.open_deleted_window(),
+            Action::Proxy => self.open_proxy_window(),
             Action::About => self.about = Some(AboutWindow::new(ui.ctx())),
             Action::History(_) | Action::Cookies(_) if self.needs_password() => {}
             Action::History(scope) => self.show_history(scope),

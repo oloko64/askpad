@@ -3594,3 +3594,130 @@ fn a_variable_is_made_secret_before_a_push() {
     wait_for(&mut harness, "still encrypted, now with the key store only");
     assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
 }
+
+const PROXY_PASSWORD: &str = "hush-proxy";
+/// Nobody knows this name, so only a proxy can answer.
+const BEHIND_PROXY: &str = "http://api.invalid/a";
+
+fn open_proxy(harness: &mut TestHarness) {
+    click(harness, "Preferences");
+    click(harness, "Proxy…");
+}
+
+fn use_own_proxy(harness: &mut TestHarness, address: &str) {
+    open_proxy(harness);
+    click(harness, "Own proxy");
+    fill(harness, "Address", address);
+    click(harness, "Use this setting");
+}
+
+/// An empty text cannot be pasted.
+fn clear(harness: &mut TestHarness, label: &str) {
+    fill(harness, label, "x");
+    harness.key_press(Key::Backspace);
+    harness.run();
+    assert_eq!(value_of(harness, label), "");
+}
+
+fn value_of(harness: &TestHarness, label: &str) -> String {
+    let field = harness
+        .get_by(|node| node.label().as_deref() == Some(label) && node.role() != Role::Label)
+        .value();
+    field.unwrap_or_default()
+}
+
+fn proxy_logins(runtime: &tokio::runtime::Runtime, server: &MockServer) -> Vec<Option<String>> {
+    let requests = runtime.block_on(server.received_requests()).unwrap();
+    let login = |request: &wiremock::Request| {
+        let header = request.headers.get("proxy-authorization");
+        header.map(|value| value.to_str().unwrap().to_owned())
+    };
+    requests.iter().map(login).collect()
+}
+
+#[test]
+fn the_login_of_a_proxy_is_used_but_never_readable() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let address = server.address();
+    use_own_proxy(&mut harness, &format!("me:{PROXY_PASSWORD}@{address}"));
+    assert!(harness.query_by_label("Use this setting").is_none());
+    send_to(&mut harness, BEHIND_PROXY);
+    // "me:hush-proxy"
+    let login = Some("Basic bWU6aHVzaC1wcm94eQ==".to_owned());
+    assert_eq!(proxy_logins(&runtime, &server), vec![login.clone()]);
+
+    let mut harness = restart(harness);
+    send_to(&mut harness, BEHIND_PROXY);
+    assert_eq!(proxy_logins(&runtime, &server), [login.clone(), login]);
+    for text in [PROXY_PASSWORD, "bWU6aHVzaC1wcm94eQ"] {
+        assert_eq!(files_with(&harness, text), [""; 0]);
+    }
+
+    open_proxy(&mut harness);
+    assert_eq!(value_of(&harness, "Address"), format!("http://{address}"));
+    assert_eq!(value_of(&harness, "User name"), "me");
+    assert!(!value_of(&harness, "Password").contains("hush"));
+    click(&mut harness, "Show the password");
+    assert_eq!(value_of(&harness, "Password"), PROXY_PASSWORD);
+    harness.get_by_label_contains("The login is not encrypted on its way");
+
+    for label in ["User name", "Password"] {
+        clear(&mut harness, label);
+    }
+    click(&mut harness, "Use this setting");
+    send_to(&mut harness, BEHIND_PROXY);
+    assert_eq!(proxy_logins(&runtime, &server).last(), Some(&None));
+    let local = harness.state().dir.path().join("local");
+    assert!(!local.join("proxy.enc").exists());
+}
+
+#[test]
+fn a_locked_login_of_a_proxy_stops_requests() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let address = server.address();
+    set_password(&mut harness);
+    use_own_proxy(&mut harness, &format!("me:{PROXY_PASSWORD}@{address}"));
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    request(&mut harness).url = BEHIND_PROXY.into();
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Unlock your secrets first. The proxy");
+    assert_eq!(requests_to(&runtime, &server), 0);
+    send_to(&mut harness, &format!("http://{address}/direct"));
+    assert_eq!(proxy_logins(&runtime, &server), [None]);
+
+    open_proxy(&mut harness);
+    harness.get_by_label_contains("Unlock your secrets first to change");
+    clear(&mut harness, "Reached directly");
+    click(&mut harness, "Use this setting");
+    click(&mut harness, "Unlock…");
+    fill(&mut harness, "Password", PASSWORD);
+    click(&mut harness, "Unlock");
+    let start = Instant::now();
+    while harness.query_by_label("Forgot password…").is_some() {
+        assert!(start.elapsed() < Duration::from_secs(15), "still locked");
+        std::thread::sleep(Duration::from_millis(10));
+        harness.step();
+    }
+    send_to(&mut harness, BEHIND_PROXY);
+    let logins = proxy_logins(&runtime, &server);
+    assert_eq!(logins.len(), 2);
+    assert!(logins[1].is_some());
+}
+
+#[test]
+fn a_wrong_address_of_a_proxy_is_not_saved() {
+    let mut harness = harness();
+    use_own_proxy(&mut harness, &format!("ftp://me:{PROXY_PASSWORD}@proxy"));
+    harness.get_by_label("Use this setting");
+    click(&mut harness, "No proxy");
+    click(&mut harness, "Use this setting");
+    assert!(harness.query_by_label("Use this setting").is_none());
+    open_proxy(&mut harness);
+    click(&mut harness, "Own proxy");
+    assert_eq!(value_of(&harness, "Address"), "");
+    assert_eq!(files_with(&harness, PROXY_PASSWORD), [""; 0]);
+}

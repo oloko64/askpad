@@ -33,6 +33,7 @@
 | **Folders** | Headers and auth for all requests of a folder or a collection |
 | **OAuth 2** | Client credentials, and a login in your browser (authorization code with PKCE). Tokens are renewed when you send |
 | **Certificates** | Client certificates (mutual TLS) per host, from PEM, PFX and P12 files |
+| **Proxy** | The one of your system, none, or an own HTTP or SOCKS5 proxy, only for askpad |
 | **Flow** | Filter a JSON response with a JSONPath. Right-click a value to put it into a variable, for example a token after a login |
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
 | **Import and export** | OpenAPI, Swagger, Postman, Insomnia, Bruno and curl in, Postman out |
@@ -118,7 +119,7 @@ Email addresses, phone numbers, URLs and IP addresses are reserved for examples,
 
 ## Secrets and the password
 
-Secrets, client certificates, access tokens, cookies, the history, deleted items and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
+Secrets, client certificates, access tokens, the login of a proxy, cookies, the history, deleted items and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
 
 For more protection, set a password under "⚙", "Protection of secrets…". Your secrets then need both the key store and the password, and askpad asks for it at the start. You can also continue without it: your collections work, but their secrets stay locked. You can remove the password at any time, and your secrets stay encrypted.
 
@@ -150,6 +151,17 @@ Some servers only accept clients that show a certificate (mutual TLS). Add yours
 askpad keeps its own encrypted copy, so you can delete the files after saving. Certificates are never part of the collection or an export: everybody adds their own. After a renewal, click "Replace…".
 
 If the server uses a private authority, install that authority in your system, or turn off "Check certificates" for the request.
+
+## Proxy
+
+askpad uses the proxy of your system. On Linux, that means variables such as `HTTPS_PROXY`, not the settings of GNOME or KDE. To change it, open "⚙", "Proxy…":
+
+- **No proxy** connects to every server directly.
+- **Own proxy** takes an address such as `http://proxy.example.com:8080` or `socks5h://127.0.0.1:1080`, and a user name and a password if the proxy needs them. With `socks5h`, the proxy also looks up the names of the servers.
+
+"Reached directly" lists the hosts that do not use your own proxy. At first, this is your own computer. Remove `localhost` and the addresses next to it if a debugging proxy, such as mitmproxy, must see your local servers.
+
+The setting counts for all collections on this computer and is never shared. Pull and push use the proxy settings of Git.
 
 ## Share collections with Git
 

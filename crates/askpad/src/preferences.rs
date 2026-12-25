@@ -103,6 +103,7 @@ impl Preferences {
 pub enum Item {
     Folder,
     Password,
+    Proxy,
     Deleted,
     History,
     About,
@@ -128,6 +129,7 @@ pub fn menu(ui: &mut Ui, is_locked: bool) -> Option<Item> {
     for (label, target) in [
         ("Collections folder…", Item::Folder),
         ("Protection of secrets…", Item::Password),
+        ("Proxy…", Item::Proxy),
         ("Deleted items…", Item::Deleted),
     ] {
         if ui.button(label).clicked() {

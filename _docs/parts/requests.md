@@ -51,6 +51,8 @@
 - `Connection::post_form` uses the certificates of the request, but no cookies, and follows no redirect. Only `error` and `error_description` of an answer are shown, without the secrets that were sent.
 - After a 401, askpad only offers a new token. It never sends the request again by itself.
 
+**Proxy.** One setting for all requests. See [proxy.md](proxy.md).
+
 **Client certificates.** `Tab::prepare` adds the ones that the request can use. See [certificates.md](certificates.md).
 
 **Variables.** The request wins over the environment, the environment over the collection, and the collection over the built-in variables. `Resolver` replaces names and collects problems. A variable without a value is a problem too, whether it is secret (`Problem::NoValue`) or not (`Problem::Empty`). Otherwise `DELETE /users/{{id}}` would go to `/users/`. Every problem stops the request until "Send anyway". New variables start as secret, unless the secrets are locked (`Secrets::Editable` in [fields.rs](../../crates/askpad/src/fields.rs)). Rows with the same name keep separate secrets (`secret_keys` in [state.rs](../../crates/askpad-core/src/state.rs)).

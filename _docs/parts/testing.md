@@ -15,13 +15,13 @@ cargo test --workspace --locked
 | Where | What |
 |---|---|
 | At the end of each core file | Unit tests |
-| [askpad-core/tests/](../../crates/askpad-core/tests/http.rs) | HTTP, WebSocket, OAuth 2, client certificates and generated code against real local servers |
+| [askpad-core/tests/](../../crates/askpad-core/tests/http.rs) | HTTP, WebSocket, OAuth 2, client certificates, proxies and generated code against real local servers |
 | [askpad/tests/app.rs](../../crates/askpad/tests/app.rs) | Clicks through the whole app without a screen |
 | [askpad/tests/viewer.rs](../../crates/askpad/tests/viewer.rs) | The view for large texts |
 
-Five tests are ignored by default: four measure time and need `--release`, and one builds a Rust project.
+Six tests are ignored by default: four measure time and need `--release`, one builds a Rust project, and `a_request_of_another_process` is started by another test, which gives it its own variables.
 
-Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `harness_with_keys` (with a certain key store), `restart`, `open_protection`, `set_password`, `unlock`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`, `server_for_certificates`, `token_server` (gives tokens of OAuth 2), `redirecting_server` (leads to another server, or to none), `press_secondary` (the right mouse button), `point_in_body` (a row of the response), `copied` (the clipboard), `copy_with` (clicks and returns what was copied), `save_settings`, `files_with` (files that contain a text), `local_state` (what is kept outside of the files), `send_to` (sends to an address and waits for the answer), `open_shared_history`, `open_about` (with a server in the place of GitHub).
+Helpers in `tests/app.rs`: `harness` (app in a temporary folder), `harness_with_keys` (with a certain key store), `restart`, `open_protection`, `set_password`, `unlock`, `click`, `fill`, `choose` (menu of a row), `wait_for`, `click_when_shown`, `server`, `harness_with_secrets`, `harness_with_own_secret` (a secret in a request), `connected_harness` (with a Git remote), `other_person`, `server_for_certificates`, `token_server` (gives tokens of OAuth 2), `redirecting_server` (leads to another server, or to none), `press_secondary` (the right mouse button), `point_in_body` (a row of the response), `copied` (the clipboard), `copy_with` (clicks and returns what was copied), `save_settings`, `files_with` (files that contain a text), `local_state` (what is kept outside of the files), `send_to` (sends to an address and waits for the answer), `open_shared_history`, `open_about` (with a server in the place of GitHub), `open_proxy`, `use_own_proxy`, `value_of` (the text of a field), `clear` (an empty text cannot be pasted with `fill`).
 
 Things that cost time before:
 

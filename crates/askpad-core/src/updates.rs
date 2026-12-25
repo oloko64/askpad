@@ -8,8 +8,9 @@ use reqwest::{
     redirect::{Attempt, Policy},
 };
 use serde::Deserialize;
+use url::Url;
 
-use crate::{VERSION, http::cause};
+use crate::{VERSION, http::cause, proxy::Proxy};
 
 const HOST: &str = "api.github.com";
 pub const LATEST_RELEASE: &str = "https://api.github.com/repos/oloko64/askpad/releases/latest";
@@ -51,8 +52,12 @@ struct Release {
 }
 
 /// The newest release, if it is newer than this app.
-pub(crate) async fn check(address: &str, timeout: Duration) -> Result<Option<Version>, String> {
-    let body = tokio::time::timeout(timeout, fetch(address))
+pub(crate) async fn check(
+    address: &str,
+    timeout: Duration,
+    proxy: &Proxy,
+) -> Result<Option<Version>, String> {
+    let body = tokio::time::timeout(timeout, fetch(address, proxy))
         .await
         .unwrap_or_else(|_| Err("GitHub did not answer in time".into()))?;
     let release: Release = serde_json::from_slice(&body).map_err(|_| NOT_UNDERSTOOD)?;
@@ -68,15 +73,19 @@ fn newer(tag: &str, installed: &str) -> Result<Option<Version>, String> {
 }
 
 /// Uses a client of its own, so that nothing of a collection gets into the request.
-async fn fetch(address: &str) -> Result<Vec<u8>, String> {
-    let unreachable = |error: reqwest::Error| format!("Could not reach GitHub: {}", cause(&error));
-    let client = Client::builder()
+async fn fetch(address: &str, proxy: &Proxy) -> Result<Vec<u8>, String> {
+    let unreachable = |error: reqwest::Error| {
+        let reason = proxy.explain(&error).unwrap_or_else(|| cause(&error));
+        format!("Could not reach GitHub: {reason}")
+    };
+    let url = Url::parse(address).map_err(|error| error.to_string())?;
+    proxy.check(&url)?;
+    let builder = Client::builder()
         .redirect(Policy::custom(follow))
-        .referer(false)
-        .build()
-        .map_err(unreachable)?;
+        .referer(false);
+    let client = proxy.apply(builder)?.build().map_err(unreachable)?;
     let mut answer = client
-        .get(address)
+        .get(url)
         // GitHub needs a name, but the version is nobody's business.
         .header(USER_AGENT, "askpad")
         .header(ACCEPT, "application/vnd.github+json")
@@ -127,7 +136,7 @@ mod tests {
             let server = MockServer::start().await;
             let mock = Mock::given(any()).respond_with(response);
             mock.mount(&server).await;
-            let result = check(&server.uri(), timeout).await;
+            let result = check(&server.uri(), timeout, &Proxy::default()).await;
             (result, server.received_requests().await.unwrap())
         })
     }
@@ -215,7 +224,9 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        let result = Runtime::new().unwrap().block_on(check(&address, TIMEOUT));
+        let result = Runtime::new()
+            .unwrap()
+            .block_on(check(&address, TIMEOUT, &Proxy::default()));
         assert!(result.unwrap_err().contains("Could not reach GitHub"));
     }
 
@@ -229,7 +240,9 @@ mod tests {
             let redirect = ResponseTemplate::new(301).insert_header("location", other.uri());
             let mock = Mock::given(any()).respond_with(redirect);
             mock.mount(&server).await;
-            let error = check(&server.uri(), TIMEOUT).await.unwrap_err();
+            let error = check(&server.uri(), TIMEOUT, &Proxy::default())
+                .await
+                .unwrap_err();
             assert!(error.contains("301"), "{error}");
             assert!(other.received_requests().await.unwrap().is_empty());
         });

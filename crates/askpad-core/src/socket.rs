@@ -189,7 +189,13 @@ async fn connect(mut trip: Trip) -> Result<(WebSocket, Response), String> {
     let answer = loop {
         let request = trip.request().await?.upgrade();
         let answer = request.protocols(trip.protocols.clone()).send().await;
-        let answer = answer.map_err(|error| explain(&error))?;
+        let answer = answer.map_err(|error| match &error {
+            reqwest_websocket::Error::Reqwest(error) => trip.describe(error),
+            error => explain(error),
+        })?;
+        if let Some(error) = trip.refusal(answer.status().as_u16()) {
+            return Err(error);
+        }
         if !trip.follow(answer.status(), answer.headers())? {
             break answer;
         }
