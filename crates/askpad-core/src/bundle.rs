@@ -239,6 +239,7 @@ impl Bundle {
         state: &mut State,
         folder: &Path,
     ) -> Result<(), Error> {
+        store.check_folders(&[folder])?;
         self.hide_typed_secrets(&names_around_requests(store, state));
         state.unconfirmed_files.extend(self.files());
         for environment in self.environments {
@@ -334,14 +335,21 @@ fn item(
 ) -> Option<Item> {
     match node {
         Node::Folder {
-            folder, children, ..
-        } => Some(Item::Folder {
-            name: folder.name.clone(),
-            items: children
-                .iter()
-                .filter_map(|node| item(node, read, notes))
-                .collect(),
-        }),
+            path,
+            folder,
+            children,
+        } => {
+            if folder.is_err() {
+                notes.push(format!("{}/folder.json cannot be read", path.display()));
+            }
+            Some(Item::Folder {
+                name: node.name().to_owned(),
+                items: children
+                    .iter()
+                    .filter_map(|node| item(node, read, notes))
+                    .collect(),
+            })
+        }
         Node::Request { path, request } => {
             if let Ok(request) = request {
                 return Some(Item::Request(Box::new(read(path, &request.value))));
@@ -499,6 +507,27 @@ mod tests {
         };
         let names: Vec<_> = children.iter().map(Node::name).collect();
         assert_eq!(names, ["b", "a", "a", "Users"]);
+    }
+
+    #[test]
+    fn a_broken_folder_is_exported_with_a_note_and_refuses_an_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut state) = bundle().create(dir.path()).unwrap();
+        std::fs::write(store.root().join("requests/users/folder.json"), "<<<<<<<").unwrap();
+        store.reload().unwrap();
+        let Converted { bundle, notes } =
+            Bundle::collect(&store, &state, Path::new("users"), false);
+        assert_eq!(notes, ["users/folder.json cannot be read"]);
+        assert_eq!(bundle.count_requests(), 3);
+
+        let import = Bundle {
+            environments: vec![Environment::new("new")],
+            ..bundle
+        };
+        let before = (store.clone(), state.clone());
+        let result = import.add_to(&mut store, &mut state, Path::new("users"));
+        assert!(result.is_err());
+        assert_eq!((store, state), before);
     }
 
     #[test]

@@ -351,6 +351,50 @@ fn a_new_request_is_saved_into_a_folder() {
 }
 
 #[test]
+fn a_broken_folder_is_marked_and_left_alone() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    choose(&mut harness, "Api", "New folder…");
+    fill(&mut harness, "Name", "Admin area");
+    click(&mut harness, "Create");
+    create_request(&mut harness, "Admin area", "List");
+    let file = collection(&harness, "api")
+        .root()
+        .join("requests/admin-area/folder.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "<<<<<<< ours").unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+
+    harness.get_by_label("admin-area").click_secondary();
+    harness.run();
+    harness.get_by_label("Delete");
+    for hidden in ["New request…", "New folder…", "Rename…", "Duplicate"] {
+        assert!(harness.query_by_label(hidden).is_none(), "{hidden}");
+    }
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("admin-area").hover();
+    wait_for(&mut harness, "folder.json cannot be read");
+
+    // The requests inside still work.
+    harness.get_by_label("List").click();
+    harness.run();
+    request(&mut harness).url = "a.io".into();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    let store = collection(&harness, "api");
+    let saved = store.request("admin-area/list.json".as_ref()).unwrap();
+    assert_eq!(saved.value.url, "a.io");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "<<<<<<< ours");
+
+    std::fs::write(&file, good).unwrap();
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+    harness.get_by_label("Admin area");
+}
+
+#[test]
 fn items_are_renamed_duplicated_deleted_and_restored() {
     let mut harness = harness();
     create_collection(&mut harness, "Api");

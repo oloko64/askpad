@@ -454,8 +454,15 @@ fn target_field(ui: &mut Ui, target: &mut Option<(PathBuf, PathBuf)>, workspace:
 
 fn collect_folders(nodes: &[Node], folders: &mut Vec<PathBuf>) {
     for node in nodes {
-        if let Node::Folder { path, children, .. } = node {
-            folders.push(path.clone());
+        if let Node::Folder {
+            path,
+            folder,
+            children,
+        } = node
+        {
+            if folder.is_ok() {
+                folders.push(path.clone());
+            }
             collect_folders(children, folders);
         }
     }
