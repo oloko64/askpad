@@ -71,7 +71,7 @@ jobs:
     steps:
       - run: |
           apt-get update
-          apt-get install --yes --no-install-recommends build-essential ca-certificates cmake curl git pkg-config
+          apt-get install --yes --no-install-recommends build-essential ca-certificates cmake curl file git pkg-config
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
           curl --proto '=https' --tlsv1.2 --silent --show-error --fail https://sh.rustup.rs |
@@ -82,7 +82,8 @@ jobs:
         env:
           TAG: ${{ needs.tag.outputs.tag }}
         run: ASKPAD_VERSION="${TAG#v}" cargo build --release --locked --package askpad
-      - run: .github/scripts/package.sh "$TAG" linux
+      - run: .github/scripts/appimage-tools.sh "$RUNNER_TEMP/appimage-tools"
+      - run: APPIMAGE_TOOLS="$RUNNER_TEMP/appimage-tools" .github/scripts/package.sh "$TAG" linux
         env:
           TAG: ${{ needs.tag.outputs.tag }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

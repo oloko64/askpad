@@ -208,7 +208,7 @@ This is too large for one change. Each milestone ends with an app that works and
 - gRPC, GraphQL schema browsing and completion, and GraphQL subscriptions.
 - Accounts, cloud sync and team features. Git covers sharing, only with a click.
 - OpenAPI import. It is the best candidate for after v1.
-- Package formats such as AppImage, `.deb` and Flatpak, publishing to crates.io, and Linux on ARM.
+- Package formats such as `.deb` and Flatpak, publishing to crates.io, and Linux on ARM.
 
 ## Definition of Done
 
