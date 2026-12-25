@@ -29,7 +29,8 @@ use crate::{
     model::{Collection, Environment, FORMAT_VERSION, Folder, Request},
 };
 
-const COLLECTION_FILE: &str = "collection.json";
+/// Every folder with this file is a collection.
+pub const COLLECTION_FILE: &str = "collection.json";
 const FOLDER_FILE: &str = "folder.json";
 const ENVIRONMENTS: &str = "environments";
 const REQUESTS: &str = "requests";

@@ -600,6 +600,7 @@ impl App {
                 self.dialogs.pick_folder(ui.ctx(), Purpose::OpenCollection);
             }
             Action::Import => self.dialogs.pick_file(ui.ctx(), Purpose::Import),
+            Action::ImportFolder => self.dialogs.pick_folder(ui.ctx(), Purpose::Import),
             Action::Export { root, path } => self.ask_to_export(root, path),
             Action::ImportCurl => {
                 self.modal = Some(Modal::ImportCurl {

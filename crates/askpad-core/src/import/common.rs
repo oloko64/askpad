@@ -267,6 +267,19 @@ pub fn map_variables(text: &str, mut map: impl FnMut(&str) -> Option<String>) ->
     out
 }
 
+/// Turns the generated values of Postman and Bruno into the ones of askpad.
+pub fn convert_generated(text: &str, place: &str, notes: &mut Notes) -> String {
+    map_variables(text, |name| match name {
+        "$guid" | "$randomUUID" => Some("{{$uuid}}".into()),
+        "$timestamp" | "$isoTimestamp" => None,
+        name if name.starts_with('$') => {
+            notes.add(format!("The generated value {{{{{name}}}}}"), place);
+            None
+        }
+        _ => None,
+    })
+}
+
 /// Turns path parameters such as `/users/:id` into variables. The value comes
 /// from the parameters of the request. The URL must not have a query.
 pub fn path_params(request: &mut Request, values: &[(String, String)]) {

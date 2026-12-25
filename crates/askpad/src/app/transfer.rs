@@ -10,7 +10,7 @@ use askpad_core::{
     bundle::{Bundle, Converted, EXTENSION, Item},
     export::{postman_collection, postman_environments},
     import,
-    storage::slug,
+    storage::{COLLECTION_FILE, slug},
 };
 use eframe::egui::Ui;
 
@@ -20,8 +20,6 @@ use crate::{
     tab::Tab,
     workspace::Entry,
 };
-
-const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
 impl App {
     /// Asks how to export a collection, or an item for a path that is not empty.
@@ -115,13 +113,13 @@ impl App {
         }
     }
 
-    /// Imports a file, or opens a folder with a collection.
+    /// Imports a file or a folder. A collection of askpad is opened where it is.
     pub fn import(&mut self, path: &Path) {
-        if path.is_dir() {
+        if path.join(COLLECTION_FILE).is_file() {
             self.open_collection(path);
             return;
         }
-        match read_file(path) {
+        match import::read_path(path) {
             Ok(converted) => self.add_import(converted),
             Err(error) => self.toasts.error(error),
         }
@@ -239,17 +237,6 @@ fn write_beside(target: &Path, name: &str, text: &str) -> std::io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-}
-
-fn read_file(path: &Path) -> Result<Converted, String> {
-    let name = path.display();
-    let describe = |error: std::io::Error| format!("Could not read {name}: {error}");
-    if std::fs::metadata(path).map_err(describe)?.len() > MAX_FILE_BYTES {
-        return Err(format!("{name} is too large to be a collection"));
-    }
-    let bytes = std::fs::read(path).map_err(describe)?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{name} is not a text file"))?;
-    import::read(&text)
 }
 
 #[cfg(test)]

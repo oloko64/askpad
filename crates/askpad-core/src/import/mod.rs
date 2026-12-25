@@ -1,5 +1,7 @@
 //! Reads requests that come from other programs.
 
+use std::{fs, path::Path};
+
 use serde_json::Value;
 
 use crate::{
@@ -7,10 +9,47 @@ use crate::{
     model::FORMAT_VERSION,
 };
 
+mod bruno;
 pub(crate) mod common;
 pub mod curl;
 mod insomnia;
 mod postman;
+
+const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Reads an exported file or a folder of Bruno.
+pub fn read_path(path: &Path) -> Result<Converted, String> {
+    if path.is_dir() {
+        if path.join(bruno::ROOT_FILE).is_file() {
+            return bruno::read_folder(path);
+        }
+        if path.join(bruno::OLD_ROOT_FILE).is_file() {
+            return Err(
+                "This collection has the older format of Bruno. Convert it in Bruno, or export it \
+                 there as a Postman collection."
+                    .into(),
+            );
+        }
+        return Err(format!("There is no collection in {}", path.display()));
+    }
+    let is_bruno = path
+        .file_name()
+        .is_some_and(|name| name == bruno::ROOT_FILE);
+    match path.parent().filter(|_| is_bruno) {
+        Some(folder) => bruno::read_folder(folder),
+        None => read(&read_text(path)?),
+    }
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    let name = path.display();
+    let describe = |error: std::io::Error| format!("Could not read {name}: {error}");
+    if fs::metadata(path).map_err(describe)?.len() > MAX_FILE_BYTES {
+        return Err(format!("{name} is too large to be a collection"));
+    }
+    let bytes = fs::read(path).map_err(describe)?;
+    String::from_utf8(bytes).map_err(|_| format!("{name} is not a text file"))
+}
 
 /// Reads an exported file and finds out which program wrote it.
 pub fn read(text: &str) -> Result<Converted, String> {
@@ -32,6 +71,9 @@ pub fn read(text: &str) -> Result<Converted, String> {
             bundle,
             notes: Vec::new(),
         });
+    }
+    if bruno::is_collection(&json) {
+        return Ok(bruno::read(&json));
     }
     if insomnia::is_v5(&json) {
         return insomnia::read_v5(&json);

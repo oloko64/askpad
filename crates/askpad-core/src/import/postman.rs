@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::common::{
-    Notes, content_type, decoded, drop_content_type, is_set, list, map_request, map_variables,
+    Notes, content_type, convert_generated, decoded, drop_content_type, is_set, list, map_request,
     path_params, text, text_body,
 };
 use crate::{
@@ -44,7 +44,7 @@ pub fn collection(json: &Value) -> Converted {
     let auth = auth(&json["auth"], &name, &mut notes).unwrap_or_default();
     let mut variables: Vec<_> = list(&json["variable"]).iter().map(variable).collect();
     for variable in &mut variables {
-        variable.value = convert_text(&variable.value, &name, &mut notes);
+        variable.value = convert_generated(&variable.value, &name, &mut notes);
     }
     let bundle = Bundle {
         items: items(&json["item"], "", None, &mut notes),
@@ -95,7 +95,9 @@ fn items(json: &Value, path: &str, folder_auth: Option<&Auth>, notes: &mut Notes
             {
                 request.auth = auth.clone();
             }
-            map_request(&mut request, &mut |text| convert_text(text, &place, notes));
+            map_request(&mut request, &mut |text| {
+                convert_generated(text, &place, notes)
+            });
             Item::Request(Box::new(request))
         })
         .collect()
@@ -122,18 +124,6 @@ fn note_extras(json: &Value, place: &str, notes: &mut Notes) {
     if !list(&json["response"]).is_empty() {
         notes.add("Example responses", place);
     }
-}
-
-fn convert_text(text: &str, place: &str, notes: &mut Notes) -> String {
-    map_variables(text, |name| match name {
-        "$guid" | "$randomUUID" => Some("{{$uuid}}".into()),
-        "$timestamp" | "$isoTimestamp" => None,
-        name if name.starts_with('$') => {
-            notes.add(format!("The generated value {{{{{name}}}}}"), place);
-            None
-        }
-        _ => None,
-    })
 }
 
 fn row(json: &Value) -> KeyValue {

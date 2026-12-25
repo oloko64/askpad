@@ -25,6 +25,7 @@ pub enum Action {
     OpenCollection,
     ImportCurl,
     Import,
+    ImportFolder,
     /// An empty path stands for the whole collection.
     Export {
         root: PathBuf,
@@ -93,6 +94,13 @@ pub fn ui(
                 ui.separator();
                 if ui.button("Import file…").clicked() {
                     action = Some(Action::Import);
+                }
+                if ui
+                    .button("Import folder…")
+                    .on_hover_text("A collection of Bruno")
+                    .clicked()
+                {
+                    action = Some(Action::ImportFolder);
                 }
                 if ui.button("Paste curl command…").clicked() {
                     action = Some(Action::ImportCurl);
