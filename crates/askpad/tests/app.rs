@@ -886,6 +886,30 @@ fn a_token_from_a_response_is_used_by_the_next_request() {
 }
 
 #[test]
+fn a_large_number_from_a_response_stays_exact() {
+    let body = r#"{"id":123456789012345678901}"#;
+    let (runtime, server) = server(ResponseTemplate::new(200).set_body_string(body));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Create");
+    request(&mut harness).url = server.uri();
+    request(&mut harness).captures = vec![Capture {
+        variable: "id".into(),
+        source: CaptureSource::Body("id".into()),
+        enabled: true,
+    }];
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "✔ id");
+
+    click(&mut harness, "New tab");
+    request(&mut harness).url = format!("{}/{{{{id}}}}", server.uri());
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[1].url.path(), "/123456789012345678901");
+}
+
+#[test]
 fn a_captured_token_is_not_written_to_the_request() {
     let body = r#"{"token":"abc123","typed":"new"}"#;
     let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string(body));

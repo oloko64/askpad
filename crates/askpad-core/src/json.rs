@@ -117,6 +117,26 @@ fn reindent(text: &str) -> String {
     out
 }
 
+/// Removes the spaces and line breaks around values. The text must be valid JSON.
+pub(crate) fn compact(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        i = match bytes[i] {
+            b'"' => string_end(bytes, i).min(bytes.len()),
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+                continue;
+            }
+            _ => i + 1,
+        };
+        out.push_str(&text[start..i]);
+    }
+    out
+}
+
 fn newline(out: &mut String, depth: usize) {
     out.push('\n');
     for _ in 0..depth {
@@ -259,6 +279,14 @@ mod tests {
         assert!(formatted.contains("12345678901234567890123"));
         assert!(formatted.contains(r#""\"{,}: é 日本\\""#));
         assert_eq!(formatted.matches("\"n\"").count(), 2);
+    }
+
+    #[test]
+    fn compact_keeps_the_text_of_values() {
+        let text = "{ \"a b\" : [ 1.50 ,\r\n\t1e3 ],\n \"s\": \" \\\" é \" }";
+        let expected = r#"{"a b":[1.50,1e3],"s":" \" é "}"#;
+        assert_eq!(compact(text), expected);
+        assert_eq!(compact(&format(text).unwrap()), expected);
     }
 
     #[test]
