@@ -313,6 +313,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "futures-util",
+ "hyper-util",
  "image",
  "insta",
  "jiff",

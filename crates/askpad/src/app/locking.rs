@@ -19,6 +19,7 @@ impl App {
     /// Loads the collections, and the tabs unless they are locked.
     pub(super) fn start(&mut self) {
         self.is_started = true;
+        self.use_proxy();
         let folder = &self.basics.collections_dir;
         let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.clone());
         self.basics.collections_dir = folder.components().collect();
@@ -103,6 +104,7 @@ impl App {
                     for entry in &mut self.workspace.entries {
                         entry.load_local(&self.local);
                     }
+                    self.use_proxy();
                     self.fill_secrets();
                     self.restore_session();
                 } else {

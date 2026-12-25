@@ -4,9 +4,9 @@ Please report a vulnerability in private, through "Report a vulnerability" in th
 
 ## What askpad does with your data
 
-- It has no accounts and no telemetry. It only connects to the addresses in your requests, to the token server of a request that uses OAuth 2, to GitHub when you click "Check for updates" and, if you connect your collections folder to a Git remote, to that remote.
+- It has no accounts and no telemetry. It only connects to the addresses in your requests, to the token server of a request that uses OAuth 2, to GitHub when you click "Check for updates", to a proxy if your system or you set one, and, if you connect your collections folder to a Git remote, to that remote.
 - "Check for updates" asks GitHub for the newest release. askpad never does this by itself, and it does not download or install anything. GitHub sees your IP address, but no data of yours and not your version.
-- Values that are marked as secret, client certificates with their keys, access tokens, cookies, the history, deleted items and your open tabs are stored in your user data folder, outside of the collection. They are always encrypted (XChaCha20-Poly1305). See "How secrets are encrypted" below.
+- Values that are marked as secret, client certificates with their keys, access tokens, the login of a proxy, cookies, the history, deleted items and your open tabs are stored in your user data folder, outside of the collection. They are always encrypted (XChaCha20-Poly1305). See "How secrets are encrypted" below.
 - The decrypted data is only in memory while askpad runs.
 - Not encrypted are the files of your collections, and backups from the time when askpad did not encrypt everything yet. Memory that your system writes to the disk, such as swap or hibernation, can also hold secrets.
 - Files of a collection hold the names of secrets, never their values. A token or password that you type into the auth, a header, a parameter or a form field becomes a secret variable when you save. This includes the settings of folders and collections. askpad cannot recognize every secret in an address or a body, so use a variable there.
@@ -25,6 +25,9 @@ Please report a vulnerability in private, through "Report a vulnerability" in th
 - Imported requests that send a file from your computer ask before the first time.
 - Certificates of servers are checked, unless a request turns that off in its options.
 - A client certificate is sent only over an encrypted connection, only to the hosts that you enter, and only if the server asks for it. After a redirect, askpad chooses again for the new host. The key never leaves your computer: the server gets the certificate and a signature. askpad cannot show, copy or export the key, and it does not save the passphrase of the file.
+- A proxy sees the address and the content of requests without encryption, and the host of all others. askpad never turns off the check of certificates because of a proxy.
+- The login of your own proxy is encrypted on your computer and never part of a collection, an export, copied code or an error. On its way to the proxy, it is only encrypted if the address of the proxy starts with `https`. The window says so.
+- If your own proxy cannot be used, for example because its login is locked, askpad stops with an error. It does not connect without the proxy instead, except to the hosts that you listed as reached directly.
 - askpad does not delete the file that you add a certificate from. Delete it yourself, or keep it in a safe place.
 
 ## How secrets are encrypted

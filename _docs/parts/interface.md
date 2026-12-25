@@ -12,6 +12,7 @@
 | The settings of OAuth 2 and the state of a token | [token_panel.rs](../../crates/askpad/src/token_panel.rs), handled by `App::token_action` |
 | Headers and auth of a folder | [folder_settings.rs](../../crates/askpad/src/folder_settings.rs), [app/folders.rs](../../crates/askpad/src/app/folders.rs) |
 | "About…" and the check for updates | [about_window.rs](../../crates/askpad/src/about_window.rs), handled in [app/about.rs](../../crates/askpad/src/app/about.rs) |
+| "Proxy…" | [proxy_window.rs](../../crates/askpad/src/proxy_window.rs), handled in [app/proxy.rs](../../crates/askpad/src/app/proxy.rs). See [proxy.md](proxy.md) |
 | Deleted items | [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) |
 | The history | [history_window.rs](../../crates/askpad/src/history_window.rs), handled by `App::history_action`. See "History" in [requests.md](requests.md) |
 | The ⚙ menu, theme, size, whether built-in variables are suggested | [preferences.rs](../../crates/askpad/src/preferences.rs) (`Preferences` lives in the egui `Context`), colors in [theme.rs](../../crates/askpad/src/theme.rs) |
@@ -26,6 +27,7 @@
 - `reveal_button` remembers a value for as long as the app runs. Where a secret must be hidden again, keep the state with the data, as `SentView` does.
 - The bundled fonts have no icons. Symbols such as ⚙ come from the fonts of the system. If a symbol is not common, draw it, as `search_button` in `sidebar.rs` does.
 - A texture is created once and kept, as in `PictureView`. It must not be larger than `max_texture_side`.
+- Text that appears when a field loses the focus can move a button away during the click on it. Show it while the user types.
 - The highlighted button is the safe choice. "Push anyway" and "Allow this server" are therefore never highlighted.
 
 ## Add a window

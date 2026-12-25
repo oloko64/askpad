@@ -15,6 +15,7 @@ mod modals;
 mod password;
 mod picture_view;
 mod preferences;
+mod proxy_window;
 mod quick_open;
 mod request_panel;
 mod response_panel;
