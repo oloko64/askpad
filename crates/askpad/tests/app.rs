@@ -14,7 +14,10 @@ use askpad_core::{
     storage::Store,
 };
 use eframe::egui::{Event, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
@@ -578,6 +581,61 @@ fn a_token_from_a_response_is_used_by_the_next_request() {
     // The value is not in the files that are shared.
     let store = collection(&harness, "api");
     assert_eq!(store.collection().variables, []);
+}
+
+#[test]
+fn a_captured_token_is_not_written_to_the_request() {
+    let body = r#"{"token":"abc123","typed":"new"}"#;
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string(body));
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    create_request(&mut harness, "Api", "Login");
+    let login = request(&mut harness);
+    login.url = server.uri();
+    login.variables = vec![Variable::new("token", ""), Variable::new("typed", "mine")];
+    login.captures = ["token", "typed"]
+        .map(|name| Capture {
+            variable: name.into(),
+            source: CaptureSource::Body(name.into()),
+            enabled: true,
+        })
+        .into();
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "✔ token");
+    assert_eq!(request(&mut harness).variables[0].value, "abc123");
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("Save request")
+            .is_some_and(|save| save.accesskit_node().is_disabled())
+    );
+
+    request(&mut harness).method = "POST".into();
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    let on_disk = |harness: &TestHarness| {
+        let store = collection(harness, "api");
+        store
+            .request(Path::new("login.json"))
+            .unwrap()
+            .value
+            .clone()
+    };
+    let saved = on_disk(&harness);
+    assert_eq!(saved.method, "POST");
+    assert_eq!(saved.variables[0].value, "");
+    assert_eq!(saved.variables[1].value, "mine");
+
+    let mut harness = restart(harness);
+    assert_eq!(request(&mut harness).variables[0].value, "abc123");
+    request(&mut harness).variables[0].value = "typed by hand".into();
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    let saved = on_disk(&harness);
+    assert_eq!(saved.variables[0].value, "typed by hand");
+    assert_eq!(saved.variables[1].value, "mine");
 }
 
 #[test]

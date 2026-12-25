@@ -859,13 +859,13 @@ impl App {
                 let Some(index) = self.index_of(tab) else {
                     return;
                 };
-                let mut request = self.tabs[index].request.clone();
+                let mut request = self.tabs[index].for_file();
                 name.trim().clone_into(&mut request.name);
                 let path = self.change(&root, |store| store.create_request(&folder, &request));
                 if let Some(path) = path {
                     self.workspace.reveal(&root, &path);
                     let tab = &mut self.tabs[index];
-                    tab.request = request.clone();
+                    tab.request.name.clone_from(&request.name);
                     tab.saved = request;
                     tab.source = Some(FileSource { root, path });
                     if close {
@@ -952,7 +952,7 @@ impl App {
         let Some(source) = self.tabs[index].source.clone() else {
             return;
         };
-        let request = self.tabs[index].request.clone();
+        let request = self.tabs[index].for_file();
         let result = self.change(&source.root, |store| {
             store.save_request(&source.path, &request, force)
         });
@@ -973,9 +973,7 @@ impl App {
             .as_ref()
             .and_then(|source| Some((self.workspace.store(&source.root)?, &source.path)));
         if let Some(stored) = store.and_then(|(store, path)| store.request(path)) {
-            tab.request = stored.value.clone();
-            tab.saved = stored.value.clone();
-            tab.check_json();
+            tab.replace(stored.value.clone());
         } else {
             self.toasts.error("The file cannot be read");
         }
@@ -1294,6 +1292,7 @@ impl App {
         }
         let root = tab.root().map(Path::to_owned);
         let environment = tab.sent_with.clone();
+        let mut captured = Vec::new();
         let mut results = Vec::new();
         for (name, value) in capture::run(&tab.request.captures, response) {
             let own = tab
@@ -1303,6 +1302,7 @@ impl App {
                 .find(|variable| variable.enabled && variable.name.trim() == name);
             let result = value.and_then(|value| {
                 if let Some(own) = own {
+                    captured.push((name.clone(), value.clone()));
                     own.value = value;
                     return Ok(Source::Request);
                 }
@@ -1316,6 +1316,7 @@ impl App {
             });
             results.push((name, result));
         }
+        self.tabs[index].captured.extend(captured);
         if let Some(root) = root {
             self.save_state(&root);
         }
