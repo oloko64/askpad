@@ -33,8 +33,8 @@ use crate::{
 /// Every folder with this file is a collection.
 pub const COLLECTION_FILE: &str = "collection.json";
 const FOLDER_FILE: &str = "folder.json";
-const ENVIRONMENTS: &str = "environments";
-const REQUESTS: &str = "requests";
+pub(crate) const ENVIRONMENTS: &str = "environments";
+pub(crate) const REQUESTS: &str = "requests";
 const MAX_SLUG_CHARS: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,7 +599,7 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<(String, bool)>> {
     Ok(names)
 }
 
-fn is_json(name: &str) -> bool {
+pub(crate) fn is_json(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
@@ -671,7 +671,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 /// Writes to a temporary file first, so a crash cannot leave half a file.
-fn write_text(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut builder = tempfile::Builder::new();
     builder.prefix(".askpad-");

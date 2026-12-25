@@ -20,6 +20,7 @@ pub mod resolve;
 pub mod socket;
 pub mod state;
 pub mod storage;
+pub mod sync;
 pub mod url;
 pub mod variables;
 pub mod vault;
