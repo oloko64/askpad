@@ -4,6 +4,10 @@
 use serde::de::IgnoredAny;
 
 const INDENT: &str = "  ";
+/// A server can send lists in lists in lists. Without limits, a body of 100 kB would
+/// become several GB of spaces.
+const MAX_INDENTED_DEPTH: usize = 100;
+const MAX_INDENTS: usize = 256 * 1024 * 1024;
 
 pub fn is_valid(text: &str) -> bool {
     serde_json::from_str::<IgnoredAny>(text).is_ok()
@@ -80,6 +84,11 @@ pub fn plain(value: &str) -> String {
 }
 
 pub(crate) fn reindent(text: &str) -> String {
+    reindent_within(text, MAX_INDENTS)
+}
+
+/// `indents` is how many levels can be written in total, over all lines.
+fn reindent_within(text: &str, mut indents: usize) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + text.len() / 2);
     let mut depth = 0;
@@ -101,16 +110,16 @@ pub(crate) fn reindent(text: &str) -> String {
                     continue;
                 }
                 depth += 1;
-                newline(&mut out, depth);
+                newline(&mut out, depth, &mut indents);
             }
             close @ (b'}' | b']') => {
                 depth -= 1;
-                newline(&mut out, depth);
+                newline(&mut out, depth, &mut indents);
                 out.push(close as char);
             }
             b',' => {
                 out.push(',');
-                newline(&mut out, depth);
+                newline(&mut out, depth, &mut indents);
             }
             b':' => out.push_str(": "),
             b' ' | b'\t' | b'\r' | b'\n' => {}
@@ -142,9 +151,11 @@ pub(crate) fn compact(text: &str) -> String {
     out
 }
 
-fn newline(out: &mut String, depth: usize) {
+fn newline(out: &mut String, depth: usize, indents: &mut usize) {
+    let count = depth.min(MAX_INDENTED_DEPTH).min(*indents);
+    *indents -= count;
     out.push('\n');
-    for _ in 0..depth {
+    for _ in 0..count {
         out.push_str(INDENT);
     }
 }
@@ -298,6 +309,29 @@ mod tests {
     fn formatting_twice_changes_nothing() {
         let once = format(r#"[{"a" : "b"} , true,-1e5]"#).unwrap();
         assert_eq!(format(&once).unwrap(), once);
+    }
+
+    #[test]
+    fn deep_nesting_stays_small() {
+        let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let deep = nested(200_000);
+        let formatted = super::format(&deep).unwrap();
+        assert!(formatted.len() < 210 * deep.len(), "{}", formatted.len());
+        assert_eq!(compact(&formatted), deep);
+
+        // Up to the limit, every level is indented.
+        let formatted = super::format(&nested(MAX_INDENTED_DEPTH)).unwrap();
+        let widest = format!("\n{}1\n", INDENT.repeat(MAX_INDENTED_DEPTH));
+        assert!(formatted.contains(&widest));
+    }
+
+    #[test]
+    fn indentation_ends_when_there_is_too_much() {
+        let text = "[[1,2,3]]";
+        assert_eq!(reindent_within(text, 100), super::format(text).unwrap());
+        let formatted = reindent_within(text, 4);
+        assert_eq!(formatted, "[\n  [\n    1,\n  2,\n3\n]\n]");
+        assert_eq!(compact(&formatted), text);
     }
 
     #[test]

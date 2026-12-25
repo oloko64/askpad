@@ -41,6 +41,8 @@
 
 **Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file. `capture::find` copies numbers, lists and objects from the text of the response, because `serde_json::Value` rounds large and exact numbers. "Use as variable…" adds a rule and runs only that one (`App::use_as_variable`). If the request changed since it was sent, or the response is from the history, it only adds the rule.
 
+**Formatting JSON.** `json::reindent` limits how deep and how much it indents (`MAX_INDENTED_DEPTH`, `MAX_INDENTS`). Otherwise a small body with many levels would fill the memory. Deeper lines keep their line breaks, and no value changes.
+
 **Places in JSON.** `location_at` finds the path of a byte offset, and `ranges_of` finds the places of many paths in one pass. Both work on the text, so nothing is rounded, and both take the last of two equal names, as `serde_json` does. `location_at` must not call itself for each level, because a response can be nested deeper than the stack allows.
 
 **The filter.** `Filter` has a thread that reads the body once and answers only the newest path. It cuts the matches out of the text, at most 10,000. `Matches::location` turns a path in the matches into the path in the body. The filter works on the formatted body and is not saved.
