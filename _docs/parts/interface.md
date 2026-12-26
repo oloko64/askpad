@@ -17,6 +17,7 @@
 | Deleted items | [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) |
 | The history | [history_window.rs](../../crates/askpad/src/history_window.rs), handled by `App::history_action`. See "History" in [requests.md](requests.md) |
 | The ⚙ menu, theme, size, whether built-in variables are suggested | [preferences.rs](../../crates/askpad/src/preferences.rs) (`Preferences` lives in the egui `Context`), colors in [theme.rs](../../crates/askpad/src/theme.rs) |
+| The size of the window at the start | [window_size.rs](../../crates/askpad/src/window_size.rs), see [below](#the-size-of-the-window) |
 | Keyboard shortcuts | `App::shortcuts` in [app.rs](../../crates/askpad/src/app.rs), the list in [preferences.rs](../../crates/askpad/src/preferences.rs), and the table in the README |
 | Open a request by name | [quick_open.rs](../../crates/askpad/src/quick_open.rs), opened by `App::search_requests` for both the shortcut and the magnifying glass above the collections |
 | Messages in the corner | [toasts.rs](../../crates/askpad/src/toasts.rs) |
@@ -34,6 +35,16 @@
 - egui offers a modal only the size that it had last, also after it was closed. A list at its end that got shorter cannot grow again without `min_scrolled_height`, as in `QuickOpen::show`. Windows with a row of buttons below the list do not have this problem, since that row keeps their height.
 - Text that appears when a field loses the focus can move a button away during the click on it. Show it while the user types.
 - The highlighted button is the safe choice. "Push anyway" and "Allow this server" are therefore never highlighted.
+
+## The size of the window
+
+`WindowSize` is what is saved, and `Watcher::watch` follows the window in every frame of `App::ui`.
+
+- The size is in points of the system: points of egui times `zoom_factor`. `ViewportBuilder` takes the same, because the zoom is still 1 when the window is created. `the_size_stays_the_same_over_many_starts` checks this.
+- It comes from `viewport_rect`, since Wayland does not tell `inner_rect`.
+- A size counts only after it stayed the same for a moment, so dragging the edge writes nothing.
+- While the window is maximized, only that is remembered, and the last normal size stays. Full screen changes nothing.
+- X11 cannot maximize a window that is not visible yet, so `Watcher` asks again in the first frame. On macOS, egui knows only at the start whether the window is maximized, so `eframe::App::ui` asks the window itself.
 
 ## Add a window
 

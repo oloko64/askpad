@@ -29,6 +29,8 @@
 
 **Changes of other programs.** When the window gets the focus, `App::reload_collections` reads the files again and looks for new collections.
 
+**The size of the window.** `main` reads it with `WindowSize::read` before the window exists, and before `App::new` reads the rest of `Basics`. `App::save_session` saves it, also before the secrets are open, because then the collections in `Basics` are still those from the disk. A damaged size is corrected on its own and never makes the rest of the file unreadable. See [interface.md](interface.md#the-size-of-the-window).
+
 **The collections folder.** `App::scan_folder` lists every collection in the folder, except the ones in `Basics::closed`, and removes those whose files are gone. `move_collection` also works between disks and keeps hidden files such as `.git`. `check_folder` refuses the folder in which askpad keeps its own data.
 
 ## Where data is
@@ -47,7 +49,7 @@ In the user data folder (`LocalStore::for_user`), never shared:
 
 | File | What | On the disk |
 |---|---|---|
-| `preferences.json` | Theme, size, whether built-in variables are suggested, list of collections, collections folder, proxy without its login (`Basics`) | Readable, because it is needed before the key. It never holds a secret |
+| `preferences.json` | Theme, size, size of the window (`WindowSize`), whether built-in variables are suggested, list of collections, collections folder, proxy without its login (`Basics`) | Readable, because it is needed before the key. It never holds a secret |
 | `vault.json` | The encrypted key, and what opens it | Readable, but worth nothing alone |
 | `session.json` | Open tabs and drafts (`Session`) | Encrypted |
 | `collections/<id>.json` | Secrets, captured values, selected environment | Encrypted |

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use askpad::app::App;
+use askpad::{app::App, window_size::WindowSize};
 use askpad_core::{
     bundle::{Bundle, Encrypted, Item, Settings},
     key_store::{Failure, MemoryKeyStore},
@@ -17,7 +17,7 @@ use askpad_core::{
     sync::repository,
 };
 use eframe::egui::{
-    Event, Id, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role, pos2, vec2,
+    Event, Id, Key, Modifiers, Vec2, ViewportEvent, ViewportId, accesskit::Role, pos2, vec2,
 };
 use egui_kittest::{
     Harness,
@@ -99,9 +99,13 @@ fn harness_with_keys(dir: TempDir, keys: Arc<MemoryKeyStore>) -> TestHarness {
     harness
 }
 
+fn quit(harness: &mut TestHarness) {
+    eframe::App::on_exit(harness.state_mut().app.as_mut().unwrap(), None);
+}
+
 fn restart(mut harness: TestHarness) -> TestHarness {
+    quit(&mut harness);
     let state = harness.state_mut();
-    eframe::App::on_exit(state.app.as_mut().unwrap(), None);
     let dir = std::mem::replace(&mut state.dir, tempfile::tempdir().unwrap());
     let keys = Arc::clone(&state.keys);
     harness_with_keys(dir, keys)
@@ -2847,6 +2851,91 @@ fn the_theme_and_the_size_are_kept() {
 }
 
 /// Starts the app again with the server in the place of GitHub, and opens "About…".
+fn preferences(harness: &TestHarness) -> serde_json::Value {
+    let path = harness.state().dir.path().join("local/preferences.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The size with which the next window is created. The one of the tests does not use it.
+fn next_size(harness: &TestHarness) -> Vec2 {
+    let dir = harness.state().dir.path().join("local");
+    let local = LocalStore::new(&dir, harness.state().keys.clone()).unwrap();
+    WindowSize::read(&local).builder().inner_size.unwrap()
+}
+
+#[test]
+fn the_size_of_the_window_is_kept() {
+    let mut harness = harness();
+    assert_eq!(next_size(&harness), vec2(1200.0, 760.0));
+    harness.set_size(vec2(900.0, 600.0));
+    let start = Instant::now();
+    while next_size(&harness) != vec2(900.0, 600.0) {
+        assert!(start.elapsed() < Duration::from_secs(15), "not saved");
+        harness.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Size");
+    click(&mut harness, "150%");
+    harness.set_size(vec2(640.0, 440.0));
+    harness.run_steps(5);
+    quit(&mut harness);
+    assert_eq!(next_size(&harness), vec2(960.0, 660.0));
+
+    let root = harness.input_mut().viewports.get_mut(&ViewportId::ROOT);
+    root.unwrap().maximized = Some(true);
+    harness.set_size(vec2(1280.0, 720.0));
+    harness.run_steps(5);
+    quit(&mut harness);
+    assert_eq!(next_size(&harness), vec2(960.0, 660.0));
+    assert_eq!(preferences(&harness)["window"]["is_maximized"], true);
+}
+
+#[test]
+fn a_damaged_size_of_the_window_loses_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = LocalStore::new(&dir.path().join("local"), Arc::<MemoryKeyStore>::default());
+    let basics = serde_json::json!({
+        "preferences": { "theme": "light", "size": 125, "built_ins": false },
+        "window": "large",
+        "collections": [],
+        "collections_dir": dir.path().join("collections"),
+        "closed": [dir.path().join("collections/old")],
+    });
+    local
+        .unwrap()
+        .save_plain(PREFERENCES_FILE, &basics)
+        .unwrap();
+
+    let mut harness = harness_in(dir);
+    assert!(!harness.ctx.global_style().visuals.dark_mode);
+    harness.set_size(vec2(800.0, 500.0));
+    harness.run_steps(5);
+    quit(&mut harness);
+    assert_eq!(next_size(&harness), vec2(1000.0, 625.0));
+    let saved = preferences(&harness);
+    for name in ["preferences", "collections", "collections_dir", "closed"] {
+        assert_eq!(saved[name], basics[name], "{name}");
+    }
+}
+
+#[test]
+fn the_size_of_the_window_is_kept_without_the_password() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Shop");
+    set_password(&mut harness);
+    let mut harness = restart(harness);
+    harness.get_by_label("Quit");
+    let before = preferences(&harness);
+    assert_eq!(before["collections"].as_array().unwrap().len(), 1);
+    harness.set_size(vec2(900.0, 600.0));
+    harness.run_steps(5);
+    quit(&mut harness);
+    assert_eq!(next_size(&harness), vec2(900.0, 600.0));
+    assert_eq!(preferences(&harness)["collections"], before["collections"]);
+}
+
 fn open_about(harness: &mut TestHarness, server: &MockServer) {
     let state = harness.state_mut();
     state.releases = server.uri();

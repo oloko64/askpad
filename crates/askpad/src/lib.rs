@@ -32,6 +32,7 @@ mod theme;
 mod toasts;
 mod token_panel;
 pub mod viewer;
+pub mod window_size;
 mod workspace;
 
 /// A PNG file.
