@@ -1,6 +1,7 @@
 //! The editor for the parts of a request.
 
 use askpad_core::{
+    document::Syntax,
     import::curl,
     json,
     model::{
@@ -15,7 +16,9 @@ use eframe::egui::{
 use jiff::Zoned;
 
 use crate::{
+    body_search::BodySearch,
     fields::{Code, Secrets, code_field, remove_button, secret_field, table, text_field},
+    folded_body::FoldedBody,
     history_window,
     tab::{Context, Tab},
     theme, token_panel,
@@ -176,6 +179,7 @@ fn set_websocket(tab: &mut Tab, is_websocket: bool) {
     tab.request.body = convert(&tab.request.body, new);
     tab.section = Section::Body;
     tab.body_search.close();
+    tab.folded_body.close();
     tab.check_json();
 }
 
@@ -500,6 +504,7 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     let Body::WebSocket { messages } = &mut tab.request.body else {
         return None;
     };
+    let before = tab.message;
     ui.horizontal_wrapped(|ui| {
         for (index, message) in messages.iter().enumerate() {
             let name = if message.name.is_empty() {
@@ -523,8 +528,15 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         if find_button(ui) {
             tab.body_search.open(&["Message"]);
         }
+        if let Some(message) = messages.get(tab.message) {
+            let folded = &mut tab.folded_body;
+            fold_button(ui, folded, "Message", &message.text, syntax_of(message));
+        }
     });
     tab.message = tab.message.min(messages.len().saturating_sub(1));
+    if tab.message != before {
+        tab.folded_body.close();
+    }
     let is_blank = messages.is_empty();
     let mut blank = Message::default();
     let message = messages.get_mut(tab.message).unwrap_or(&mut blank);
@@ -550,22 +562,63 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             }
         });
     });
-    let is_json = !message.binary && json::check_template(&message.text).is_ok();
+    let syntax = syntax_of(message);
     ui.push_id(tab.message, |ui| {
         let code = Code {
             name: "Message",
             hint: "{ \"type\": \"hello\" }",
-            is_json,
+            is_json: syntax.is_some(),
             problem: None,
         };
-        code_field(ui, &mut message.text, &mut tab.body_search, code)
+        let views = (&mut tab.body_search, &mut tab.folded_body);
+        body_field(ui, &mut message.text, views, code, syntax);
     });
     if remove {
         messages.remove(tab.message);
+        tab.folded_body.close();
     } else if is_blank && blank != Message::default() {
         messages.push(blank);
     }
     action
+}
+
+/// The syntax of a message if it can be folded.
+fn syntax_of(message: &Message) -> Option<Syntax> {
+    let is_json = !message.binary && json::check_template(&message.text).is_ok();
+    is_json.then_some(Syntax::Json)
+}
+
+/// Shows an editor or its folded view. Returns whether the text was changed.
+fn body_field(
+    ui: &mut Ui,
+    text: &mut String,
+    (search, folded): (&mut BodySearch, &mut FoldedBody),
+    code: Code,
+    syntax: Option<Syntax>,
+) -> bool {
+    !folded.show(ui, text, search, code, syntax) && code_field(ui, text, search, code).changed()
+}
+
+fn fold_button(
+    ui: &mut Ui,
+    folded: &mut FoldedBody,
+    editor: &'static str,
+    text: &str,
+    syntax: Option<Syntax>,
+) {
+    if syntax.is_none() {
+        return;
+    }
+    let is_open = folded.is_open(editor);
+    let button = Button::new("Fold").selected(is_open);
+    let button = ui
+        .add_enabled(is_open || text.contains('\n'), button)
+        .on_hover_text("Fold objects and lists. You can only read the text there.")
+        .on_disabled_hover_text("Only a text with several lines can be folded")
+        .accessible_name(format!("Fold: {editor}"));
+    if button.clicked() {
+        folded.toggle(editor);
+    }
 }
 
 fn find_button(ui: &mut Ui) -> bool {
@@ -573,6 +626,12 @@ fn find_button(ui: &mut Ui) -> bool {
         .on_hover_text("Ctrl+F while the cursor is in the text")
         .accessible_name("Search the body")
         .clicked()
+}
+
+/// The syntax of a text if it is YAML.
+fn yaml(content_type: &str) -> Option<Syntax> {
+    let syntax = Syntax::of_content_type(content_type);
+    Some(syntax).filter(|syntax| *syntax == Syntax::Yaml)
 }
 
 fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
@@ -610,6 +669,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                     if ui.selectable_label(selected, body_label(&choice)).clicked() && !selected {
                         *body = convert(body, choice);
                         tab.body_search.close();
+                        tab.folded_body.close();
                         changed = true;
                     }
                 }
@@ -618,18 +678,17 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             .accessible_name("Body type");
         match body {
             Body::Json { text } => {
-                let formatted = json::format_template(text);
-                if ui
-                    .add_enabled(formatted.is_ok(), Button::new("Format"))
-                    .clicked()
-                    && let Ok(formatted) = formatted
+                // Formatting in every frame would take too long for a large body.
+                let is_valid = tab.json_problem.is_none() && !text.trim().is_empty();
+                if ui.add_enabled(is_valid, Button::new("Format")).clicked()
+                    && let Ok(formatted) = json::format_template(text)
                 {
                     *text = formatted;
                     changed = true;
                 }
             }
             Body::Text { content_type, .. } => {
-                let width = (ui.available_width() - 60.0).min(260.0);
+                let width = (ui.available_width() - 110.0).min(260.0);
                 text_field(ui, content_type, "Content type", width);
             }
             _ => {}
@@ -643,6 +702,15 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         if !editors.is_empty() && find_button(ui) {
             tab.body_search.open(editors);
         }
+        let folded = &mut tab.folded_body;
+        folded.keep_only(editors);
+        match body {
+            Body::Json { text } => fold_button(ui, folded, "JSON body", text, Some(Syntax::Json)),
+            Body::Text { text, content_type } => {
+                fold_button(ui, folded, "Text body", text, yaml(content_type));
+            }
+            _ => {}
+        }
         if let Some(problem) = &tab.json_problem {
             let color = theme::warning(ui.visuals().dark_mode);
             ui.add(egui::Label::new(RichText::new(&problem.text).color(color)).truncate());
@@ -650,7 +718,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     });
 
     let problem = tab.json_problem.as_ref().and_then(|problem| problem.line);
-    let search = &mut tab.body_search;
+    let (search, folded) = (&mut tab.body_search, &mut tab.folded_body);
     match &mut tab.request.body {
         Body::None | Body::WebSocket { .. } => {}
         Body::Json { text } => {
@@ -660,14 +728,15 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 is_json: true,
                 problem,
             };
-            changed |= code_field(ui, text, search, code).changed();
+            changed |= body_field(ui, text, (search, folded), code, Some(Syntax::Json));
         }
-        Body::Text { text, .. } => {
+        Body::Text { text, content_type } => {
             let code = Code {
                 name: "Text body",
                 ..Code::default()
             };
-            changed |= code_field(ui, text, search, code).changed();
+            let syntax = yaml(content_type);
+            changed |= body_field(ui, text, (search, folded), code, syntax);
         }
         Body::GraphQl { query, variables } => {
             egui::Panel::bottom("graphql-variables")
@@ -677,14 +746,18 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     ui.add_space(4.0);
-                    ui.label("Variables");
+                    let syntax = Some(Syntax::Json);
+                    ui.horizontal(|ui| {
+                        ui.label("Variables");
+                        fold_button(ui, folded, "GraphQL variables", variables, syntax);
+                    });
                     let code = Code {
                         name: "GraphQL variables",
                         hint: "{ \"id\": 1 }",
                         is_json: true,
                         problem,
                     };
-                    changed |= code_field(ui, variables, search, code).changed();
+                    changed |= body_field(ui, variables, (&mut *search, folded), code, syntax);
                 });
             let code = Code {
                 name: "GraphQL query",

@@ -5,7 +5,6 @@
 
 use std::ops::Range;
 
-use askpad_core::document;
 use eframe::egui::{
     Align, Color32, Context, CornerRadius, Galley, Id, Memory, Pos2, Rect, Shape, TextEdit, Ui,
     Vec2,
@@ -15,11 +14,12 @@ use eframe::egui::{
 
 use crate::{
     fields::{byte_index, cursor},
-    response_panel::{Searched, search_bar},
-    theme,
+    matches::Matches,
+    response_panel::{Bar, Searched, search_bar},
+    viewer::Viewer,
 };
 
-const MAX_MATCHES: usize = 10_000;
+const BAR_NAME: &str = "Find in the body";
 
 /// The search in the editors of a request. Editors are told apart by their names.
 #[derive(Default)]
@@ -36,7 +36,7 @@ struct Open {
     editor: &'static str,
     typed: String,
     take_focus: bool,
-    matches: Matches,
+    matches: Found,
 }
 
 impl BodySearch {
@@ -68,7 +68,7 @@ impl BodySearch {
             editor,
             typed: String::new(),
             take_focus: true,
-            matches: Matches::default(),
+            matches: Found::default(),
         });
         open.take_focus = true;
         self.open = Some(open);
@@ -95,28 +95,72 @@ impl BodySearch {
             id,
         };
         let focus = std::mem::take(&mut open.take_focus);
-        let name = "Find in the body";
-        let bar = search_bar(ui, &mut open.typed, &mut searched, name, focus);
+        let bar = search_bar(ui, &mut open.typed, &mut searched, BAR_NAME, focus);
         if bar.is_open {
-            // A click with the mouse takes the focus away, and with it the keys.
-            if bar.clicked && ui.memory(|memory| memory.focused().is_none()) {
-                ui.memory_mut(|memory| memory.request_focus(bar.field));
-            }
-            if bar.has_focus || bar.clicked {
-                self.remember(ui, editor);
-            }
+            self.keep_focus(ui, editor, &bar);
             return returns;
         }
         if let Some(found) = open.matches.current() {
-            let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-            let cursor = CCursorRange::one(CCursor::new(found.end));
-            state.cursor.set_char_range(Some(cursor));
-            TextEdit::store_state(ui.ctx(), id, state);
+            set_cursor(ui.ctx(), id, found.end);
         }
         self.close();
         self.returns_to = Some(editor);
         ui.ctx().request_repaint();
         returns
+    }
+
+    /// Shows the bar above the folded view of an editor, if it is open there. Returns whether
+    /// it was closed.
+    pub fn view_bar(&mut self, ui: &mut Ui, editor: &'static str, viewer: &mut Viewer) -> bool {
+        let Some(open) = self.open.as_mut().filter(|open| open.editor == editor) else {
+            viewer.find("");
+            return false;
+        };
+        let focus = std::mem::take(&mut open.take_focus);
+        let bar = search_bar(ui, &mut open.typed, viewer, BAR_NAME, focus);
+        if bar.is_open {
+            self.keep_focus(ui, editor, &bar);
+        } else {
+            self.close();
+        }
+        !bar.is_open
+    }
+
+    fn keep_focus(&mut self, ui: &Ui, editor: &'static str, bar: &Bar) {
+        // A click with the mouse takes the focus away, and with it the keys.
+        if bar.clicked && ui.memory(|memory| memory.focused().is_none()) {
+            ui.memory_mut(|memory| memory.request_focus(bar.field));
+        }
+        if bar.has_focus || bar.clicked {
+            self.remember(ui, editor);
+        }
+    }
+
+    /// The byte where the current match of an editor starts.
+    pub fn place(&self, editor: &str) -> Option<usize> {
+        let open = self.open.as_ref().filter(|open| open.editor == editor)?;
+        Some(open.matches.matches.current()?.start)
+    }
+
+    /// Goes from the folded view back to the editor, with the cursor at a byte of the text.
+    pub fn return_to(
+        &mut self,
+        ctx: &Context,
+        editor: &'static str,
+        id: Id,
+        text: &str,
+        place: Option<usize>,
+    ) {
+        if let Some(place) = place {
+            set_cursor(ctx, id, text[..place].chars().count());
+            if let Some(open) = self.open.as_mut().filter(|open| open.editor == editor) {
+                open.matches.find(&open.typed, text, place);
+                // The cursor is what must be visible.
+                open.matches.matches.reveal = false;
+            }
+        }
+        self.returns_to = Some(editor);
+        ctx.request_repaint();
     }
 
     /// Call it when a part of this editor has the focus.
@@ -144,13 +188,20 @@ impl BodySearch {
             // The bar was drawn with the old count.
             ui.ctx().request_repaint();
         }
-        if std::mem::take(&mut matches.reveal)
+        if std::mem::take(&mut matches.matches.reveal)
             && let Some(found) = matches.current()
         {
             scroll_to(ui, galley, position, found.start);
         }
         matches.marks(ui, galley, position)
     }
+}
+
+fn set_cursor(ctx: &Context, id: Id, character: usize) {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let cursor = CCursorRange::one(CCursor::new(character));
+    state.cursor.set_char_range(Some(cursor));
+    TextEdit::store_state(ctx, id, state);
 }
 
 /// Scrolls to a character if it is not visible.
@@ -166,7 +217,7 @@ pub fn scroll_to(ui: &Ui, galley: &Galley, position: Pos2, character: usize) {
 
 /// The matches together with the text of an editor.
 struct InEditor<'a> {
-    matches: &'a mut Matches,
+    matches: &'a mut Found,
     text: &'a str,
     ctx: Context,
     id: Id,
@@ -174,7 +225,7 @@ struct InEditor<'a> {
 
 impl Searched for InEditor<'_> {
     fn find(&mut self, needle: &str) {
-        if self.matches.needle == needle {
+        if self.matches.matches.needle() == needle {
             self.matches.follow(self.text);
             return;
         }
@@ -184,95 +235,69 @@ impl Searched for InEditor<'_> {
     }
 
     fn step(&mut self, forward: bool) {
-        self.matches.step(forward);
+        self.matches.matches.step(forward);
     }
 
     fn position(&self) -> String {
-        self.matches.position()
+        self.matches.matches.position()
     }
 }
 
+/// The matches in the text of an editor.
 #[derive(Default)]
-struct Matches {
-    needle: String,
+struct Found {
+    matches: Matches,
     /// The text that was searched.
     text: String,
-    bytes: Vec<Range<usize>>,
-    /// The same places, counted in characters.
+    /// The places of the matches, counted in characters.
     characters: Vec<Range<usize>>,
-    current: usize,
-    /// Moves the current match into view when its place is known.
-    reveal: bool,
 }
 
-impl Matches {
+impl Found {
     /// Goes to the first match after the cursor, or to the first one of the text.
     fn find(&mut self, needle: &str, text: &str, cursor: usize) {
-        needle.clone_into(&mut self.needle);
-        self.search(text);
-        let next = self.bytes.partition_point(|found| found.start < cursor);
-        self.current = if next < self.bytes.len() { next } else { 0 };
-        self.reveal = !self.bytes.is_empty();
+        self.matches.find(needle, text, cursor);
+        self.take_places(text);
     }
 
     /// Searches again if the text is a new one, and stays at the same match, or at the next one
     /// if it is gone. Returns whether the text is new.
     fn follow(&mut self, text: &str) -> bool {
-        if self.needle.is_empty() || self.text == text {
+        if self.matches.needle().is_empty() || self.text == text {
             return false;
         }
-        let count = self.bytes.len();
-        let current = self.bytes.get(self.current);
-        let place = current.map(|found| moved(&self.text, text, found));
-        self.search(text);
-        let place = match place {
+        let count = self.characters.len();
+        let current = self.matches.current();
+        let place = current.map(|found| moved(&self.text, text, &found));
+        self.matches.search(text);
+        self.take_places(text);
+        match place {
             // Such as the same text with other spaces.
-            Some(Err(_)) if self.bytes.len() == count => return true,
-            Some(Ok(place) | Err(place)) => place,
-            None => 0,
-        };
-        let next = self.bytes.partition_point(|found| found.start < place);
-        self.current = next.min(self.bytes.len().saturating_sub(1));
+            Some(Err(_)) if self.characters.len() == count => {}
+            Some(Ok(place) | Err(place)) => self.matches.select(place),
+            None => self.matches.select(0),
+        }
         true
     }
 
-    fn search(&mut self, text: &str) {
+    fn take_places(&mut self, text: &str) {
         text.clone_into(&mut self.text);
-        self.bytes = document::find(text, &self.needle, MAX_MATCHES);
         let (mut at, mut count) = (0, 0);
         let mut characters_before = |offset: usize| {
             count += text[at..offset].chars().count();
             at = offset;
             count
         };
-        let places = self.bytes.iter();
+        let places = self.matches.places().iter();
         let places = places
             .map(|found| characters_before(found.start)..characters_before(found.end))
             .collect();
         self.characters = places;
     }
 
-    fn step(&mut self, forward: bool) {
-        let count = self.bytes.len();
-        if count > 0 {
-            let step = if forward { 1 } else { count - 1 };
-            self.current = (self.current + step) % count;
-            self.reveal = true;
-        }
-    }
-
-    /// Such as "2 of 7".
-    fn position(&self) -> String {
-        match self.bytes.len() {
-            0 => "Not found".into(),
-            MAX_MATCHES => format!("{} of {MAX_MATCHES}+", self.current + 1),
-            count => format!("{} of {count}", self.current + 1),
-        }
-    }
-
     /// The current match in characters.
     fn current(&self) -> Option<Range<usize>> {
-        self.characters.get(self.current).cloned()
+        self.characters.get(self.matches.index()).cloned()
     }
 
     fn marks(&self, ui: &Ui, galley: &Galley, position: Pos2) -> Vec<Shape> {
@@ -281,7 +306,6 @@ impl Matches {
             return marks;
         }
         let visible = ui.clip_rect().y_range();
-        let color = theme::warning(ui.visuals().dark_mode);
         let mut start = 0;
         for row in &galley.rows {
             let origin = position + row.pos.to_vec2();
@@ -299,13 +323,12 @@ impl Matches {
                     let x_of = |at: usize| row.x_offset(CharIndex(at - start));
                     let left = x_of(found.start.max(start));
                     let right = x_of(found.end.min(end));
-                    let strength = if index == self.current { 0.6 } else { 0.25 };
                     marks.push(mark(
                         Rect::from_min_max(
                             origin + Vec2::new(left, 0.0),
                             origin + Vec2::new(right, row.height()),
                         ),
-                        color.gamma_multiply(strength),
+                        self.matches.color(ui, index),
                     ));
                 }
             }
@@ -341,8 +364,8 @@ fn moved(old: &str, new: &str, place: &Range<usize>) -> Result<usize, usize> {
 mod tests {
     use super::*;
 
-    fn search(needle: &str, text: &str, cursor: usize) -> Matches {
-        let mut matches = Matches::default();
+    fn search(needle: &str, text: &str, cursor: usize) -> Found {
+        let mut matches = Found::default();
         matches.find(needle, text, cursor);
         matches
     }
@@ -350,17 +373,17 @@ mod tests {
     #[test]
     fn a_search_starts_at_the_cursor_and_goes_around() {
         let mut matches = search("ab", "ab AB ab", 1);
-        assert_eq!(matches.position(), "2 of 3");
-        matches.step(true);
-        matches.step(true);
-        assert_eq!(matches.position(), "1 of 3");
-        matches.step(false);
-        assert_eq!(matches.position(), "3 of 3");
-        assert_eq!(search("ab", "ab AB x", 6).position(), "1 of 2");
+        assert_eq!(matches.matches.position(), "2 of 3");
+        matches.matches.step(true);
+        matches.matches.step(true);
+        assert_eq!(matches.matches.position(), "1 of 3");
+        matches.matches.step(false);
+        assert_eq!(matches.matches.position(), "3 of 3");
+        assert_eq!(search("ab", "ab AB x", 6).matches.position(), "1 of 2");
 
         let mut nothing = search("z", "ab", 0);
-        nothing.step(true);
-        assert_eq!(nothing.position(), "Not found");
+        nothing.matches.step(true);
+        assert_eq!(nothing.matches.position(), "Not found");
         assert_eq!(nothing.current(), None);
     }
 
@@ -386,7 +409,7 @@ mod tests {
             ("ab", "1 of 1"),
         ] {
             assert!(matches.follow(text));
-            assert_eq!(matches.position(), position, "{text}");
+            assert_eq!(matches.matches.position(), position, "{text}");
         }
     }
 }

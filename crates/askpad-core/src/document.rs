@@ -130,11 +130,6 @@ impl Document {
         &self.parts
     }
 
-    /// See [`find`].
-    pub fn find(&self, needle: &str, limit: usize) -> Vec<Range<usize>> {
-        find(&self.text, needle, limit)
-    }
-
     /// Number of rows. Always at least one.
     pub fn row_count(&self) -> usize {
         self.rows.len()
@@ -207,16 +202,16 @@ mod tests {
 
     #[test]
     fn finds_text_in_any_case() {
-        let document = Document::new("Äpfel a.b\nAXB äpfel".into(), Syntax::Plain);
+        let text = "Äpfel a.b\nAXB äpfel";
         let find = |needle: &str| -> Vec<_> {
-            let found = document.find(needle, 10);
-            found.into_iter().map(|r| &document.text()[r]).collect()
+            let found = super::find(text, needle, 10);
+            found.into_iter().map(|r| &text[r]).collect()
         };
         assert_eq!(find("äPFEL"), ["Äpfel", "äpfel"]);
         assert_eq!(find("a.b"), ["a.b"]);
         assert_eq!(find("b\na"), ["b\nA"]);
         assert!(find("").is_empty() && find("(").is_empty());
-        assert_eq!(document.find("a", 1).len(), 1);
+        assert_eq!(super::find(text, "a", 1).len(), 1);
     }
 
     #[test]

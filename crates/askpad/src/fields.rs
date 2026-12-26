@@ -117,10 +117,14 @@ pub struct Code<'a> {
     pub problem: Option<usize>,
 }
 
+/// The search bar moves an editor, and the usual ids depend on what is above.
+pub fn editor_id(ui: &Ui, name: &str) -> Id {
+    ui.make_persistent_id((name, "text"))
+}
+
 /// A multi-line editor with line numbers and a search that fills the available space.
 pub fn code_field(ui: &mut Ui, text: &mut String, search: &mut BodySearch, code: Code) -> Response {
-    // The search bar moves the editor, and the usual ids depend on what is above.
-    let id = ui.make_persistent_id((code.name, "text"));
+    let id = editor_id(ui, code.name);
     let got_focus = search.bar(ui, code.name, id, text);
     let coloring = if code.is_json {
         Coloring::Json

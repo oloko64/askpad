@@ -8,6 +8,7 @@
 | The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images, [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) for events, [sent_panel.rs](../../crates/askpad/src/sent_panel.rs) for the request that was sent |
 | The filter of a JSON body, and the menu of a value | [json_filter.rs](../../crates/askpad/src/json_filter.rs). `Viewer::place` says which value was clicked or found |
 | Folding objects and lists | [folding.rs](../../crates/askpad-core/src/folding.rs) (`Part`, `Folds`), `arrow_button` in [viewer.rs](../../crates/askpad/src/viewer.rs), `fold_menu` in [response_panel.rs](../../crates/askpad/src/response_panel.rs). See "Folding" below |
+| Folding in the body of a request | [folded_body.rs](../../crates/askpad/src/folded_body.rs) (`FoldedBody`, in `Tab::folded_body`), `fold_button` and `body_field` in [request_panel.rs](../../crates/askpad/src/request_panel.rs). See "Folding" below |
 | Tabs, their menu, drafts, unsaved changes | [tab.rs](../../crates/askpad/src/tab.rs), [tab_bar.rs](../../crates/askpad/src/tab_bar.rs). "Close others" is `App::close_others`, "Save all" is `App::save_all` |
 | The line and the clock of a copy from the history | `history_line` in [request_panel.rs](../../crates/askpad/src/request_panel.rs), `clock` in [tab_bar.rs](../../crates/askpad/src/tab_bar.rs) |
 | The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
@@ -62,16 +63,26 @@ Folding only changes what `Viewer` draws. `Document` always has the whole text, 
 - The current match of a search opens the parts around it (`Folds::reveal`).
 - In a narrow panel, `fold_menu` gets a line of its own, or it would cover the tabs of the response.
 
+A `TextEdit` cannot hide lines, so the body of a request has a view for reading, which takes the place of the editor. Never cut text out of the editor to hide it: a request would be sent or saved without it.
+
+- `FoldedBody` gets the text as `&str` and cannot change it. `body_field` draws either the view or `code_field`.
+- `Open::follow` compares the text in every frame and makes a new `Viewer` only if it changed. From `SLOW_BYTES` on, a thread does it, and nothing is shown until it is ready. An old text is never shown.
+- JSON bodies, the variables of GraphQL, YAML in a text body and messages that are valid JSON can be folded. The query of GraphQL is not JSON, so it has no button.
+- Another body type or another message closes the view. New ways to change these must call `FoldedBody::close` too.
+- A click, Enter, Escape and "Edit" lead back to the editor. `Viewer::visible_place` says where the cursor goes, and `BodySearch::return_to` puts it there. Enter works because egui turns it into a click on what has the focus.
+
 ## Search
 
 `search_bar` in [response_panel.rs](../../crates/askpad/src/response_panel.rs) is the bar for everything that is `Searched`: a `Viewer`, or an editor of a body. `find` in [document.rs](../../crates/askpad-core/src/document.rs) searches for both.
 
 - `App::shortcuts` asks `BodySearch::open_at_cursor` first. It knows the editor that was used last, and what had the focus in it: the text or the search bar. Everywhere else, Ctrl+F searches the response.
-- A search gives bytes, and the text of egui counts characters. `Matches::search` finds both once for each new text. Never do this in every frame, because a body can have many MB.
-- `Matches::follow` compares the text in every frame, so everything that changes a body is noticed without telling the search.
+- [matches.rs](../../crates/askpad/src/matches.rs) (`Matches`) has what was found, the current match, the text "2 of 7" and the color of the marks, for a `Viewer` and for an editor.
+- A search gives bytes, and the text of egui counts characters. `Found::take_places` in [body_search.rs](../../crates/askpad/src/body_search.rs) counts them once for each new text. Never do this in every frame, because a body can have many MB.
+- `Found::follow` compares the text in every frame, so everything that changes a body is noticed without telling the search.
 - `code_field` draws the marks behind the text: it reserves a shape before the `TextEdit`, which has no background of its own, and fills it when the places are known.
 - An editor has an id with its name. The usual ids of egui change when something appears above, and then the cursor and the focus are lost.
 - A closed bar gives the focus back one frame later, or the editor gets the key that closed it.
+- The search goes on when the folded view of a body opens or closes. `BodySearch::view_bar` draws the bar there, and the `Viewer` searches.
 
 ## Add a window
 
