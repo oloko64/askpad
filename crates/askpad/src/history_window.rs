@@ -162,13 +162,28 @@ fn row(ui: &mut Ui, entry: &Summary, now: &Zoned) -> bool {
     response.on_hover_text(&entry.name).clicked()
 }
 
+/// The same as `when`, as the end of a sentence.
+pub fn sent(milliseconds: i64, now: &Zoned) -> String {
+    let word = if is_today(milliseconds, now) {
+        "at"
+    } else {
+        "on"
+    };
+    format!("sent {word} {}", when(milliseconds, now))
+}
+
+fn is_today(milliseconds: i64, now: &Zoned) -> bool {
+    Timestamp::from_millisecond(milliseconds)
+        .is_ok_and(|time| time.to_zoned(TimeZone::system()).date() == now.date())
+}
+
 /// The time for entries of today, and the day for older ones.
 pub fn when(milliseconds: i64, now: &Zoned) -> String {
     let Ok(time) = Timestamp::from_millisecond(milliseconds) else {
         return String::new();
     };
     let time = time.to_zoned(TimeZone::system());
-    let format = if time.date() == now.date() {
+    let format = if is_today(milliseconds, now) {
         "%H:%M:%S"
     } else if time.year() == now.year() {
         "%b %d %H:%M"

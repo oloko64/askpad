@@ -206,7 +206,9 @@ Collections, folders and requests can be exported for askpad or for Postman (v2.
 |---|---|
 | Ctrl+Enter | Send |
 | Ctrl+S | Save |
+| Ctrl+Shift+S | Save all open requests that were saved before |
 | Ctrl+N, Ctrl+W | New tab, close tab |
+| Ctrl+Shift+W | Close all other tabs |
 | Ctrl+Tab | Next tab |
 | Ctrl+K | Open a request by name, like the magnifying glass next to ⚙ |
 | Ctrl+F | Find in the response |

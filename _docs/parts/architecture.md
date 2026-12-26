@@ -19,6 +19,7 @@ The app starts in [main.rs](../../crates/askpad/src/main.rs), which creates `App
 | [app/about.rs](../../crates/askpad/src/app/about.rs) | The window about askpad, and its check for updates |
 | [app/folder.rs](../../crates/askpad/src/app/folder.rs) | The collections folder |
 | [app/locking.rs](../../crates/askpad/src/app/locking.rs) | The start, opening the secrets, and working without them |
+| [app/saving.rs](../../crates/askpad/src/app/saving.rs) | Saving all open requests at once |
 | [app/secrets.rs](../../crates/askpad/src/app/secrets.rs) | The secrets of requests, while files are saved, moved and deleted |
 | [app/deleted.rs](../../crates/askpad/src/app/deleted.rs) | Deleting, undoing it, and restoring from the trash |
 | [app/proxy.rs](../../crates/askpad/src/app/proxy.rs) | The proxy setting |

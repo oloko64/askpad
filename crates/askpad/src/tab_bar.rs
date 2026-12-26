@@ -1,12 +1,18 @@
 //! The row of open requests.
 
-use eframe::egui::{self, Button, RichText, ScrollArea, Ui};
+use eframe::egui::{
+    self, Atom, Atoms, Button, Color32, Painter, Rect, RichText, ScrollArea, Stroke, Ui,
+};
+use jiff::Zoned;
 
-use crate::{tab::Tab, theme};
+use crate::{history_window, tab::Tab, theme};
 
 pub enum Action {
     Select(u64),
     Close(u64),
+    /// Closes all tabs except this one.
+    CloseOthers(u64),
+    SaveAll,
     New,
 }
 
@@ -20,7 +26,7 @@ pub fn ui(ui: &mut Ui, tabs: &[Tab], active: u64) -> Option<Action> {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for tab in tabs {
                     ui.push_id(tab.id, |ui| {
-                        if let Some(chosen) = one(ui, tab, tab.id == active) {
+                        if let Some(chosen) = one(ui, tab, tab.id == active, tabs.len() == 1) {
                             action = Some(chosen);
                         }
                     });
@@ -38,7 +44,7 @@ pub fn ui(ui: &mut Ui, tabs: &[Tab], active: u64) -> Option<Action> {
     action
 }
 
-fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
+fn one(ui: &mut Ui, tab: &Tab, is_active: bool, is_only: bool) -> Option<Action> {
     let mut action = None;
     let dark = ui.visuals().dark_mode;
     let method = tab.request.method_label();
@@ -46,20 +52,34 @@ fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
     if name.len() < tab.request.name.len() {
         name.push('…');
     }
-    let atoms = (
+    let mut atoms = Atoms::new((
         RichText::new(method)
             .small()
             .monospace()
             .color(theme::method_color(method, dark)),
         RichText::new(name),
-    );
+    ));
+    if tab.history.is_some() {
+        atoms.push_left(Atom::paint(egui::Vec2::splat(12.0), |ui, args| {
+            clock(ui.painter(), args.rect, args.fallback_text_color);
+        }));
+    }
+    let note = if tab.history.is_some() {
+        ", from the history"
+    } else {
+        ""
+    };
     let response = ui
         .add(Button::selectable(is_active, atoms))
-        .on_hover_text(match &tab.source {
-            Some(source) => source.path.display().to_string(),
-            None => "Not saved yet".into(),
+        .on_hover_text(match (&tab.source, &tab.history) {
+            (Some(source), _) => source.path.display().to_string(),
+            (None, Some(copy)) => {
+                let sent = history_window::sent(copy.time, &Zoned::now());
+                format!("From the history, {sent}")
+            }
+            (None, None) => "Not saved yet".into(),
         })
-        .accessible_name(format!("Tab {}", tab.request.name));
+        .accessible_name(format!("Tab {}{note}", tab.request.name));
     if is_active && ui.input(|input| input.pointer.any_released()) {
         response.scroll_to_me(None);
     }
@@ -69,6 +89,25 @@ fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
     if response.middle_clicked() {
         action = Some(Action::Close(tab.id));
     }
+    response.context_menu(|ui| {
+        if ui.button("Close").clicked() {
+            action = Some(Action::Close(tab.id));
+        }
+        if ui
+            .add_enabled(!is_only, Button::new("Close others"))
+            .clicked()
+        {
+            action = Some(Action::CloseOthers(tab.id));
+        }
+        ui.separator();
+        if ui
+            .button("Save all")
+            .on_hover_text("All open requests that were saved before")
+            .clicked()
+        {
+            action = Some(Action::SaveAll);
+        }
+    });
     let is_changed = tab.is_changed();
     let close = ui
         .add(
@@ -90,4 +129,13 @@ fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
         action = Some(Action::Close(tab.id));
     }
     action
+}
+
+/// The bundled fonts have no symbol for it.
+fn clock(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.2, color);
+    let center = rect.center();
+    painter.circle_stroke(center, 5.0, stroke);
+    painter.line_segment([center, center - egui::vec2(0.0, 3.2)], stroke);
+    painter.line_segment([center, center + egui::vec2(2.4, 0.0)], stroke);
 }

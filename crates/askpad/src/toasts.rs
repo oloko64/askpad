@@ -43,6 +43,14 @@ impl Toasts {
         self.push(text.into(), true, None);
     }
 
+    /// For a text that takes longer to read.
+    pub fn long(&mut self, text: impl Into<String>, is_error: bool) {
+        self.push(text.into(), is_error, None);
+        if let Some(toast) = self.0.last_mut() {
+            toast.until += VISIBLE;
+        }
+    }
+
     fn push(&mut self, text: String, is_error: bool, undo: Option<Undo>) {
         let visible = if undo.is_some() { VISIBLE * 2 } else { VISIBLE };
         self.0.push(Toast {

@@ -12,8 +12,11 @@ use eframe::egui::{
     self, Button, ComboBox, DragValue, PopupCloseBehavior, RichText, ScrollArea, TextStyle, Ui,
 };
 
+use jiff::Zoned;
+
 use crate::{
     fields::{Secrets, code_field, remove_button, secret_field, table, text_field},
+    history_window,
     tab::{Context, Tab},
     theme, token_panel,
 };
@@ -47,6 +50,33 @@ pub enum Action {
     Token(token_panel::Action),
 }
 
+/// Says that a tab has a copy from the history. Returns whether to open the original.
+pub fn history_line(ui: &mut Ui, tab: &Tab, has_original: bool) -> bool {
+    let Some(copy) = &tab.history else {
+        return false;
+    };
+    let mut text = format!(
+        "From the history, {}. Changes here do not affect the original request.",
+        history_window::sent(copy.time, &Zoned::now())
+    );
+    let mut variables = tab.request.variables.iter();
+    if variables.any(|variable| variable.secret && variable.value.is_empty()) {
+        text.push_str(" The values of its secrets are not kept in the history.");
+    }
+    let mut open = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(text);
+        if has_original {
+            open = ui
+                .button("Open original")
+                .on_hover_text("The request that this was sent from, as it is now")
+                .clicked();
+        }
+    });
+    ui.add_space(4.0);
+    open
+}
+
 pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> {
     let mut action = None;
     let loading = tab.is_running();
@@ -54,9 +84,14 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> 
     ui.horizontal(|ui| {
         method_menu(ui, tab);
         let button_width = 78.0;
-        let save_width = 54.0;
+        let code_width = 54.0;
+        let (save_label, save_width) = match &tab.history {
+            Some(_) if ui.available_width() >= 480.0 => ("Save as new…", 104.0),
+            Some(_) => ("Save…", code_width),
+            None => ("Save", code_width),
+        };
         let gaps = ui.spacing().item_spacing.x * 3.0;
-        let width = ui.available_width() - button_width - save_width * 2.0 - gaps;
+        let width = ui.available_width() - button_width - save_width - code_width - gaps;
         let field = text_field(ui, &mut tab.request.url, "URL or curl command", width)
             .accessible_name("URL");
         let pasted = ui.input(|input| {
@@ -93,16 +128,22 @@ pub fn url_bar(ui: &mut Ui, tab: &mut Tab, context: &Context) -> Option<Action> 
                 Action::Send
             });
         }
-        let save = Button::new("Save").min_size(egui::vec2(save_width, 28.0));
+        let save = Button::new(save_label).min_size(egui::vec2(save_width, 28.0));
         if ui
             .add_enabled(tab.is_changed() || tab.source.is_none(), save)
-            .on_hover_text("Ctrl+S")
-            .accessible_name("Save request")
+            .on_hover_text(match &tab.history {
+                Some(_) => "Save as a new request (Ctrl+S)",
+                None => "Ctrl+S",
+            })
+            .accessible_name(match &tab.history {
+                Some(_) => "Save as new request",
+                None => "Save request",
+            })
             .clicked()
         {
             action = Some(Action::Save);
         }
-        let code = Button::new("Code").min_size(egui::vec2(save_width, 28.0));
+        let code = Button::new("Code").min_size(egui::vec2(code_width, 28.0));
         if ui
             .add_enabled(!is_websocket, code)
             .on_hover_text("Copy as curl, JavaScript, Python, Rust or Go")

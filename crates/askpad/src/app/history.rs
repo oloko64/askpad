@@ -9,7 +9,7 @@ use super::App;
 use crate::{
     history_window::{self, Action, HistoryWindow, Scope},
     response_panel::Shown,
-    tab::{ResponseState, Tab},
+    tab::{HistoryCopy, ResponseState, Source, Tab},
 };
 
 impl App {
@@ -67,22 +67,43 @@ impl App {
                     self.history = Some(window);
                     return;
                 };
-                let entry = window.entries.iter().find(|entry| entry.id == *id);
-                let time = entry.map(|entry| history_window::when(entry.time, &Zoned::now()));
-                if !self.tab().is_blank() {
+                let Some(entry) = window.entries.iter().find(|entry| entry.id == *id) else {
+                    return;
+                };
+                let collection = match window.scope {
+                    Scope::Unsaved => None,
+                    Scope::Collection(root) | Scope::Request { root, .. } => Some(root),
+                };
+                let original = collection.clone().zip(entry.path.clone());
+                let copy = HistoryCopy {
+                    id: *id,
+                    time: entry.time,
+                    original: original.map(|(root, path)| Source { root, path }),
+                };
+                let is_same = |tab: &Tab| {
+                    let is_unused = !tab.is_changed() && tab.sent.is_none();
+                    is_unused && tab.history.as_ref().is_some_and(|copy| copy.id == *id)
+                };
+                if let Some(index) = self.tabs.iter().position(is_same) {
+                    self.active = index;
+                    // After a restart, the response is not there anymore.
+                    if !matches!(self.tabs[index].response, ResponseState::Empty) {
+                        return;
+                    }
+                } else if !self.tab().is_blank() {
                     self.new_tab();
                 }
                 self.tabs[self.active] = Tab {
-                    collection: match window.scope {
-                        Scope::Unsaved => None,
-                        Scope::Collection(root) | Scope::Request { root, .. } => Some(root),
-                    },
+                    collection,
+                    history: Some(copy),
+                    saved: request.clone(),
                     response: match result {
                         // The messages of a connection are not kept.
                         Ok(_) if request.is_websocket() => ResponseState::Empty,
                         Ok(response) => {
                             let mut shown = Shown::new(response, Some(&request));
-                            shown.from_history = time;
+                            shown.from_history =
+                                Some(history_window::when(entry.time, &Zoned::now()));
                             ResponseState::Done(Box::new(shown))
                         }
                         Err(error) => ResponseState::Failed(error),
@@ -113,6 +134,12 @@ impl App {
     /// Must be called for deleted requests, and for new ones: a file can also be deleted
     /// outside of askpad, and then its entries are still waiting for its path.
     pub(super) fn forget_history(&mut self, root: &Path, path: &Path) {
+        for tab in &mut self.tabs {
+            if let Some(copy) = &mut tab.history {
+                copy.original
+                    .take_if(|original| original.root == root && original.path.starts_with(path));
+            }
+        }
         self.change_history(root, |history| history.forget_path(path));
     }
 

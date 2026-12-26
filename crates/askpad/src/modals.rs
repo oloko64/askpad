@@ -69,6 +69,10 @@ pub enum Modal {
         tab: u64,
         name: String,
     },
+    /// The changed tabs that are left after all others were closed.
+    CloseOthers {
+        tabs: Vec<u64>,
+    },
     /// Tabs with changes would be lost, since drafts are locked.
     QuitLocked {
         changed: usize,
@@ -164,7 +168,9 @@ impl Modal {
             Self::NewFolder { .. } => "New folder",
             Self::Rename { .. } => "Rename",
             Self::SaveAs { .. } => "Save request",
-            Self::CloseChanged { .. } | Self::QuitLocked { .. } => "Unsaved changes",
+            Self::CloseChanged { .. } | Self::CloseOthers { .. } | Self::QuitLocked { .. } => {
+                "Unsaved changes"
+            }
             Self::Conflict { .. } => "Changed on disk",
             Self::TokenServers { .. } => "Not sent yet",
             Self::UseAsVariable { .. } => "Use as variable",
@@ -181,6 +187,8 @@ impl Modal {
             Self::Export { .. } => "Choose file…",
             Self::Imported(_) => "OK",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
+            Self::CloseOthers { tabs } if tabs.len() == 1 => "Keep it open",
+            Self::CloseOthers { .. } => "Keep them open",
             Self::Conflict { .. } => "Keep mine",
             Self::QuitLocked { .. } => "Quit without saving",
             Self::TokenServers { servers, .. } if servers.len() > 1 => "Allow these servers",
@@ -213,6 +221,7 @@ impl Modal {
             | Self::ImportPassword { .. }
             | Self::ImportCurl { .. }
             | Self::CloseChanged { .. }
+            | Self::CloseOthers { .. }
             | Self::QuitLocked { .. }
             | Self::TokenServers { .. }
             | Self::Conflict { .. } => None,
@@ -250,6 +259,11 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         ui.add_space(6.0);
         if let Modal::CloseChanged { name, .. } = current {
             ui.label(format!("\"{name}\" has changes that are not saved."));
+        }
+        if let Modal::CloseOthers { tabs } = current {
+            let requests = count(tabs.len(), "request");
+            let verb = if tabs.len() == 1 { "has" } else { "have" };
+            ui.label(format!("{requests} {verb} changes that are not saved."));
         }
         if let Modal::QuitLocked { changed } = current {
             let requests = count(*changed, "open request");
@@ -332,11 +346,11 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             }
             let is_complete = current.is_complete();
             confirmed = ui.add_enabled(is_complete, button).clicked() || (is_complete && submitted);
-            if !matches!(current, Modal::Imported(_)) {
+            if !matches!(current, Modal::Imported(_) | Modal::CloseOthers { .. }) {
                 canceled = ui.button("Cancel").clicked();
             }
             let discard = match current {
-                Modal::CloseChanged { .. } => Some("Discard changes"),
+                Modal::CloseChanged { .. } | Modal::CloseOthers { .. } => Some("Discard changes"),
                 Modal::Conflict { .. } => Some("Load from disk"),
                 Modal::QuitLocked { .. } => Some("Unlock secrets…"),
                 _ => None,

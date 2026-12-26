@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use askpad_core::{
     model::Request,
     state::{RequestValues, State},
-    storage::Node,
+    storage::{Error, Node},
     typed::{hide_in_request, names_around_requests},
 };
 
@@ -14,39 +14,63 @@ use super::{App, FileSource};
 impl App {
     /// Changes the state of a collection and saves it. If that fails, nothing changes.
     pub(super) fn change_state(&mut self, root: &Path, change: impl FnOnce(&mut State)) -> bool {
+        let changed = self.try_change_state(root, change);
+        if let Err(error) = &changed {
+            self.toasts.error(error.to_string());
+        }
+        changed.is_ok()
+    }
+
+    fn try_change_state(
+        &mut self,
+        root: &Path,
+        change: impl FnOnce(&mut State),
+    ) -> Result<(), Error> {
         let Some(entry) = self.workspace.entry_mut(root) else {
-            return true;
+            return Ok(());
         };
         let old = entry.state.clone();
         change(&mut entry.state);
-        if entry.state == old || self.save_state(root) {
-            return true;
+        if entry.state == old {
+            return Ok(());
         }
-        if let Some(entry) = self.workspace.entry_mut(root) {
+        let saved = self.try_save_state(root);
+        if saved.is_err()
+            && let Some(entry) = self.workspace.entry_mut(root)
+        {
             entry.state = old;
         }
-        false
+        saved
     }
 
     /// Moves secrets that were typed into the fields of a tab into variables, before the
     /// tab is saved in a collection. Returns false if that is not possible now.
     pub(super) fn hide_typed_secrets(&mut self, index: usize, root: &Path) -> bool {
-        let Some(entry) = self.workspace.entry(root) else {
+        if let Some(hidden) = self.move_typed_secrets(index, root) {
+            self.show_hidden(&hidden);
             return true;
+        }
+        !self.needs_password()
+    }
+
+    /// Returns the names of the new variables, or `None` if the secrets are locked.
+    pub(super) fn move_typed_secrets(&mut self, index: usize, root: &Path) -> Option<Vec<String>> {
+        let Some(entry) = self.workspace.entry(root) else {
+            return Some(Vec::new());
         };
-        let Ok(store) = &entry.store else { return true };
+        let Ok(store) = &entry.store else {
+            return Some(Vec::new());
+        };
         let others = names_around_requests(store, &entry.state);
         let mut request = self.tabs[index].request.clone();
         let hidden = hide_in_request(&mut request, &others);
-        if hidden.is_empty() {
-            return true;
+        if !hidden.is_empty() {
+            if self.local.is_locked() {
+                return None;
+            }
+            self.tabs[index].request = request;
         }
-        if self.needs_password() {
-            return false;
-        }
-        self.tabs[index].request = request;
-        self.show_hidden(&hidden);
-        true
+        Some(hidden)
     }
 
     pub(super) fn show_hidden(&mut self, names: &[String]) {
@@ -66,26 +90,24 @@ impl App {
         source: &FileSource,
         request: &Request,
         force: bool,
-    ) -> Option<Request> {
+    ) -> Result<Request, Error> {
         let FileSource { root, path } = source;
         let public = request.without_secrets();
         let entry = self.workspace.entry(root);
         let old = entry.map_or_else(Vec::new, |entry| entry.state.request_values(path));
         // The values must be safe here before they leave the file.
         let is_locked = self.local.is_locked();
-        if !is_locked
-            && !self.change_state(root, |state| {
+        if !is_locked {
+            self.try_change_state(root, |state| {
                 state.store_request(path, request);
-            })
-        {
-            return None;
+            })?;
         }
-        let saved = self.change(root, |store| store.save_request(path, &public, force));
-        if saved.is_none() && !is_locked {
+        let saved = self.try_change(root, |store| store.save_request(path, &public, force));
+        if saved.is_err() && !is_locked {
             self.put_secrets(root, path, old);
         }
         saved?;
-        Some(if is_locked { public } else { request.clone() })
+        Ok(if is_locked { public } else { request.clone() })
     }
 
     /// Creates a request. Returns its path and what was saved.
