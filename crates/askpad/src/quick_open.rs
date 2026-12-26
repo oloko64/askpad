@@ -26,6 +26,8 @@ pub struct QuickOpen {
     candidates: Vec<Candidate>,
     query: String,
     selected: usize,
+    /// The most that the list needed since the window was opened.
+    list_height: f32,
 }
 
 pub enum Outcome {
@@ -45,6 +47,7 @@ impl QuickOpen {
             candidates,
             query: String::new(),
             selected: 0,
+            list_height: 0.0,
         }
     }
 
@@ -67,8 +70,10 @@ impl QuickOpen {
 
     pub fn show(&mut self, ctx: &Context) -> Option<Outcome> {
         let mut outcome = None;
+        let screen = ctx.content_rect().size();
+        let height = (screen.y - 100.0).clamp(100.0, 440.0);
         let response = Modal::new(Id::unique("quick-open")).show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width((screen.x - 80.0).min(600.0));
             let step = ui.input_mut(|input| {
                 let mut pressed = |key| input.consume_key(Modifiers::NONE, key);
                 i32::from(pressed(Key::ArrowDown)) - i32::from(pressed(Key::ArrowUp))
@@ -93,10 +98,18 @@ impl QuickOpen {
                 .selected
                 .saturating_add_signed(step as isize)
                 .min(results.len().saturating_sub(1));
-            if results.is_empty() {
-                ui.weak("Nothing found");
-            }
-            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            // egui offers only the last size of the window, so without a minimum the list
+            // could not grow again.
+            let list = ScrollArea::vertical()
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, true]);
+            let list = list.show(ui, |ui| {
+                // The window does not jump while the user types.
+                ui.set_min_height(self.list_height.min(height));
+                if results.is_empty() {
+                    ui.weak("Nothing found");
+                }
                 for (index, candidate) in results.iter().enumerate() {
                     let dark = ui.visuals().dark_mode;
                     let row = ui.horizontal(|ui| {
@@ -122,6 +135,7 @@ impl QuickOpen {
                 }
             });
             self.selected = selected;
+            self.list_height = self.list_height.max(list.content_size.y);
         });
         if outcome.is_none() && response.should_close() {
             outcome = Some(Outcome::Closed);

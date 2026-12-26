@@ -16,7 +16,9 @@ use askpad_core::{
     storage::Store,
     sync::repository,
 };
-use eframe::egui::{Event, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role, pos2};
+use eframe::egui::{
+    Event, Id, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role, pos2, vec2,
+};
 use egui_kittest::{
     Harness,
     kittest::{AccessKitNode, By, NodeT, Queryable},
@@ -2736,6 +2738,72 @@ fn a_request_is_found_by_its_name() {
     harness.run();
     assert!(harness.query_by_label("Find a request").is_none());
     assert_eq!(request(&mut harness).name, "Ping");
+}
+
+fn height_of_window(harness: &TestHarness, name: &str) -> f32 {
+    let rect = harness
+        .ctx
+        .memory(|memory| memory.area_rect(Id::unique(name)));
+    rect.unwrap().height()
+}
+
+#[test]
+fn the_search_for_requests_keeps_its_size() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Shop");
+    let mut store = collection(&harness, "shop");
+    for number in 0..30 {
+        let request = Request {
+            name: format!("Order {number}"),
+            ..Request::default()
+        };
+        store.create_request(Path::new(""), &request).unwrap();
+    }
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+
+    shortcut(&mut harness, Key::K);
+    let height = height_of_window(&harness, "quick-open");
+    assert!(height > 440.0, "{height}");
+    let assert_same = |harness: &TestHarness| {
+        let current = height_of_window(harness, "quick-open");
+        assert!((current - height).abs() < 1.0, "{current} after {height}");
+    };
+    fill(&mut harness, "Find a request", "zzz");
+    harness.get_by_label("Nothing found");
+    assert_same(&harness);
+    fill(&mut harness, "Find a request", "order");
+    assert_same(&harness);
+
+    fill(&mut harness, "Find a request", "zzz");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Find a request").is_none());
+    shortcut(&mut harness, Key::K);
+    assert_same(&harness);
+}
+
+#[test]
+fn the_search_for_requests_fits_into_the_smallest_window() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Shop");
+    for _ in 0..4 {
+        for name in ["List orders", "Create order", "Ping", "Pong"] {
+            create_request(&mut harness, "Shop", name);
+        }
+    }
+    // With a size of 200%, only half of the points are left.
+    for size in [vec2(720.0, 420.0), vec2(360.0, 210.0)] {
+        harness.set_size(size);
+        shortcut(&mut harness, Key::K);
+        let id = Id::unique("quick-open");
+        let rect = harness.ctx.memory(|memory| memory.area_rect(id)).unwrap();
+        let screen = harness.ctx.content_rect();
+        assert!(screen.contains_rect(rect), "{rect} in {screen}");
+        assert!(rect.height() > size.y / 2.0, "{rect}");
+        harness.key_press(Key::Escape);
+        harness.run();
+    }
 }
 
 #[test]

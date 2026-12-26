@@ -31,6 +31,7 @@
 - The bundled fonts have no icons. Symbols such as ⚙ come from the fonts of the system. If a symbol is not common, draw it, as `search_button` in `sidebar.rs` and `clock` in `tab_bar.rs` do.
 - `consume_key` ignores an additional Shift. In `App::shortcuts`, check a shortcut with Shift before the same one without it.
 - A texture is created once and kept, as in `PictureView`. It must not be larger than `max_texture_side`.
+- egui offers a modal only the size that it had last, also after it was closed. A list at its end that got shorter cannot grow again without `min_scrolled_height`, as in `QuickOpen::show`. Windows with a row of buttons below the list do not have this problem, since that row keeps their height.
 - Text that appears when a field loses the focus can move a button away during the click on it. Show it while the user types.
 - The highlighted button is the safe choice. "Push anyway" and "Allow this server" are therefore never highlighted.
 
