@@ -29,18 +29,16 @@ impl App {
             self.workspace.entries.retain(|entry| entry.root != root);
             self.detach(&root, Path::new(""));
         }
-        let found = match collections_in(&folder) {
-            Ok(found) => found,
-            Err(error) => {
-                self.toasts.error(error.to_string());
-                return;
-            }
-        };
+        let found = collections_in(&folder).unwrap_or_else(|error| {
+            self.toasts.error(error.to_string());
+            Vec::new()
+        });
         for root in found {
             if !self.basics.closed.contains(&root) && self.workspace.entry(&root).is_none() {
                 self.workspace.entries.push(Entry::load(root, &self.local));
             }
         }
+        self.workspace.sort();
     }
 
     pub(super) fn close_collection(&mut self, root: PathBuf) {

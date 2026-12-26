@@ -784,7 +784,9 @@ impl App {
             entry.certificates = Arc::new(rows.to_vec());
             self.engine.forget_clients();
         }
-        match settings.save(store, &mut entry.state, &trash) {
+        let saved = settings.save(store, &mut entry.state, &trash);
+        self.workspace.sort();
+        match saved {
             Ok(()) => {
                 self.save_state(&settings.root);
                 self.show_hidden(&hidden);
@@ -1044,7 +1046,10 @@ impl App {
         change: impl FnOnce(&mut Store) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.sync.check();
-        self.workspace.store_mut(root).and_then(change)
+        let result = self.workspace.store_mut(root).and_then(change);
+        // Many changes read the collection again, so even its name can be another one now.
+        self.workspace.sort();
+        result
     }
 
     /// Saves a tab, or asks for a place if it has none.
@@ -1161,6 +1166,10 @@ impl App {
         if !entry.reload(&self.local) {
             return;
         }
+        self.workspace.sort();
+        let Some(entry) = self.workspace.entry(root) else {
+            return;
+        };
         let Ok(store) = &entry.store else { return };
         let mut gone = Vec::new();
         for tab in &mut self.tabs {

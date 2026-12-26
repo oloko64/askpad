@@ -107,10 +107,17 @@ impl Entry {
 
 #[derive(Default)]
 pub struct Workspace {
+    /// Sorted by [`Workspace::sort`], so an index is only valid until something changes.
     pub entries: Vec<Entry>,
 }
 
 impl Workspace {
+    /// Sorts by the shown names. Call it after the list changed or a collection was read again.
+    pub fn sort(&mut self) {
+        self.entries
+            .sort_by_cached_key(|entry| (entry.name().to_lowercase(), entry.root.clone()));
+    }
+
     pub fn entry_mut(&mut self, root: &Path) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|entry| entry.root == root)
     }
@@ -150,6 +157,7 @@ impl Workspace {
             return Err(error.clone());
         }
         self.entries.push(entry);
+        self.sort();
         Ok(())
     }
 
@@ -164,5 +172,45 @@ impl Workspace {
                     .map(Path::to_owned),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use askpad_core::{key_store::MemoryKeyStore, model::Collection, storage::COLLECTION_FILE};
+
+    use super::*;
+
+    fn roots(workspace: &Workspace) -> Vec<&str> {
+        let roots = workspace.entries.iter().map(|entry| &entry.root);
+        roots
+            .filter_map(|root| root.file_name()?.to_str())
+            .collect()
+    }
+
+    #[test]
+    fn collections_are_sorted_by_name_and_then_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeyStore::default());
+        let local = LocalStore::new(&dir.path().join("local"), keys).unwrap();
+        for (folder, name) in [("1", "Zeta"), ("2", "same"), ("3", "Same"), ("4", "alpha")] {
+            let store = Store::create(dir.path(), &Collection::new(name)).unwrap();
+            std::fs::rename(store.root(), dir.path().join(folder)).unwrap();
+        }
+        let mut workspace = Workspace::default();
+        for folder in ["3", "1", "4", "2"] {
+            workspace.open(&dir.path().join(folder), &local).unwrap();
+        }
+        assert_eq!(roots(&workspace), ["4", "2", "3", "1"]);
+
+        // One that cannot be read is shown with the name of its folder.
+        let alpha = dir.path().join("4");
+        std::fs::write(alpha.join(COLLECTION_FILE), "<<<<<<< ours").unwrap();
+        std::fs::rename(&alpha, dir.path().join("Still")).unwrap();
+        workspace.entries.retain(|entry| entry.root != alpha);
+        let broken = Entry::load(dir.path().join("Still"), &local);
+        workspace.entries.insert(0, broken);
+        workspace.sort();
+        assert_eq!(roots(&workspace), ["2", "3", "Still", "1"]);
     }
 }

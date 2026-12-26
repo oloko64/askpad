@@ -23,7 +23,7 @@
 
 **The trash.** `Store::delete` first saves the item in the [Trash](../../crates/askpad-core/src/trash.rs) and then removes its files. Without the key this fails and nothing is deleted. [app/deleted.rs](../../crates/askpad/src/app/deleted.rs) and [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) restore items.
 
-**Changing a collection.** Go through `App::change`. It shows errors and tells the sync bar to check again.
+**Changing a collection.** Go through `App::change`. It shows errors, tells the sync bar to check again, and sorts the collections. Code that changes `Workspace::entries` or reads a collection again without it must call `Workspace::sort`.
 
 **Broken files.** A file that cannot be read, for example with a conflict marker, is shown with the reason and never replaced. `Node` keeps the error for requests and for the `folder.json` of folders. The requests in such a folder can be opened and saved, but nothing can be added, moved or renamed there, because that writes the order. `Store::check_folders` refuses it before the first step, so every new function that writes an order must call it. A missing `folder.json` is fine, since folders can be made by hand.
 

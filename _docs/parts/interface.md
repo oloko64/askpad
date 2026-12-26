@@ -22,6 +22,7 @@
 | Messages in the corner | [toasts.rs](../../crates/askpad/src/toasts.rs) |
 | The dialogs of the system for choosing files | [dialogs.rs](../../crates/askpad/src/dialogs.rs), with `Purpose` in [app.rs](../../crates/askpad/src/app.rs) |
 
+- The collections are always sorted by the name that is shown (`Workspace::sort`), without looking at upper and lower case, and then by their path. Their order can change with every action, so never keep an index into `Workspace::entries`: remember `Entry::root`. Folders and requests keep the order of the user.
 - Colors come from `theme.rs` and exist for dark and light. Look at both after a change.
 - Every field and button needs a name for screen readers, with `accessible_name` if it has no text. The tests use the same names.
 - A menu of the right mouse button also needs a button, such as "Value" next to "Filter", for the keyboard and screen readers. The menu of a tab has ✕ and shortcuts for this.

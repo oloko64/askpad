@@ -3681,6 +3681,88 @@ fn the_folder_decides_which_collections_are_listed() {
     assert!(harness.query_by_label("first").is_none());
 }
 
+/// The names of these rows from top to bottom.
+fn in_order(harness: &TestHarness, names: &[&str]) -> Vec<String> {
+    let mut names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+    names.sort_by_key(|name| harness.get_by_label(name).rect().top() as i32);
+    names
+}
+
+#[test]
+fn collections_are_sorted_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("collections");
+    let create = |folder: &Path, name| {
+        let store = Store::create(folder, &Collection::new(name)).unwrap();
+        store.root().to_owned()
+    };
+    let zeta = create(&folder, "Zeta");
+    let old = [
+        zeta.clone(),
+        create(&folder, "alpha"),
+        create(&folder, "Beta"),
+    ];
+    let keys = Arc::new(MemoryKeyStore::default());
+    let local = LocalStore::new(&dir.path().join("local"), keys).unwrap();
+    let basics = serde_json::json!({ "collections_dir": folder, "collections": old });
+    local.save_plain(PREFERENCES_FILE, &basics).unwrap();
+    let mut harness = harness_in(dir);
+    let names = ["Zeta", "Beta", "alpha"];
+    assert_eq!(in_order(&harness, &names), ["alpha", "Beta", "Zeta"]);
+
+    // New, opened from another place, and found in the folder.
+    create_second(&mut harness);
+    let outside = create(&harness.state().dir.path().join("outside"), "Gamma");
+    let app = harness.state_mut().app.as_mut().unwrap();
+    app.import(&outside);
+    create(&folder, "delta");
+    focus_window(&mut harness);
+    let names = ["second", "Zeta", "Gamma", "delta", "Beta", "alpha"];
+    let sorted = ["alpha", "Beta", "delta", "Gamma", "second", "Zeta"];
+    assert_eq!(in_order(&harness, &names), sorted);
+
+    // Another program changes a name.
+    let mut store = Store::load(&zeta).unwrap();
+    store
+        .update_collection(|collection| collection.name = "able".into())
+        .unwrap();
+    focus_window(&mut harness);
+    let names = ["second", "alpha", "able"];
+    assert_eq!(in_order(&harness, &names), ["able", "alpha", "second"]);
+
+    let harness = restart(harness);
+    assert_eq!(in_order(&harness, &names), ["able", "alpha", "second"]);
+}
+
+#[test]
+fn a_renamed_collection_moves_and_keeps_its_requests() {
+    let mut harness = harness();
+    create_collection(&mut harness, "alpha");
+    create_request(&mut harness, "alpha", "One");
+    create_second(&mut harness);
+    choose(&mut harness, "alpha", "Rename…");
+    fill(&mut harness, "Name", "Zulu");
+    click(&mut harness, "Rename");
+    let order = in_order(&harness, &["Zulu", "second"]);
+    assert_eq!(order, ["second", "Zulu"]);
+
+    // The open request and the menus still belong to the same collection.
+    edit(&mut harness, "Tab One", "https://one");
+    shortcut(&mut harness, Key::S);
+    let url = |harness: &TestHarness| {
+        let store = collection(harness, "alpha");
+        let one = store.request("one.json".as_ref()).unwrap();
+        one.value.url.clone()
+    };
+    assert_eq!(url(&harness), "https://one");
+    create_request(&mut harness, "Zulu", "Two");
+    assert_eq!(names(&harness, "alpha"), ["One", "Two"]);
+    assert_eq!(names(&harness, "second"), [""; 0]);
+    choose(&mut harness, "second", "Close");
+    assert!(harness.query_by_label("second").is_none());
+    harness.get_by_label("Zulu");
+}
+
 #[test]
 fn collections_move_to_a_new_folder() {
     let (runtime, server) = server(ResponseTemplate::new(200));
