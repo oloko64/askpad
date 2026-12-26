@@ -145,7 +145,7 @@ Before askpad sends your login to a server for the first time, it asks you. It a
 Some servers only accept clients that show a certificate (mutual TLS). Add yours in the settings of the collection, under "Certificates":
 
 1. Enter the host, such as `api.example.com`, `api.example.com:8443` or `*.example.com`. Variables work too, but a fixed host is safer in a collection that you share, because others can change a variable.
-2. Choose the certificate: PEM or DER with its key, or one PFX or P12 file. Enter the passphrase if the file has one.
+2. Choose the certificate: PEM or DER with its key, or one PFX or P12 file. Enter the passphrase if the file has one. Old certificates (X.509 version 1) work too.
 3. If two environments use the same host, limit each certificate to its environment.
 
 askpad keeps its own encrypted copy, so you can delete the files after saving. Certificates are never part of the collection or an export: everybody adds their own. After a renewal, click "Replace…".

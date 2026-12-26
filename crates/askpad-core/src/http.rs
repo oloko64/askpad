@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     VERSION,
-    certificates::{Candidates, Identity},
+    certificates::{Candidates, Identity, Tls},
     cookies::Jar,
     decode,
     document::{Document, Syntax},
@@ -264,21 +264,17 @@ impl Clients {
             // `Trip::follow` does it.
             .redirect(Policy::none())
             .referer(false)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tls_danger_accept_invalid_certs(!options.verify_certificates);
-        if options.http1_only {
-            builder = builder.http1_only();
-        }
+            .connect_timeout(CONNECT_TIMEOUT);
         if let Some(jar) = jar {
             builder = builder.cookie_provider(Arc::clone(jar));
         }
-        if let Some(certificate) = certificate {
-            let tls = certificate.tls().map_err(|error| describe(&error))?;
-            builder = builder.identity(tls);
-        }
+        let tls = Tls {
+            verify_certificates: options.verify_certificates,
+            http1_only: options.http1_only,
+        };
         let client = self
             .proxy
-            .apply(builder)?
+            .apply(tls.apply(builder, certificate)?)?
             .build()
             .map_err(|error| describe(&error))?;
         self.lock().insert(options, client.clone());

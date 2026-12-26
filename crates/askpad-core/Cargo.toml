@@ -27,7 +27,9 @@ percent-encoding.workspace = true
 pkcs8.workspace = true
 reqwest.workspace = true
 reqwest-websocket.workspace = true
+rustls.workspace = true
 rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
@@ -55,6 +57,7 @@ zbus-secret-service-keyring-store.workspace = true
 
 [dev-dependencies]
 pkcs8 = { workspace = true, features = ["getrandom", "pem"] }
+h2.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true

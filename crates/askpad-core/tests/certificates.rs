@@ -11,35 +11,46 @@ use askpad_core::{
     certificates::{Candidates, Certificate, Files, Identity, read},
     cookies::Jar,
     http::{Engine, Event, Response},
+    key_store::MemoryKeyStore,
+    local::LocalStore,
     log::State,
     model::{Auth, Body, KeyValue, Request},
     prepare::{PreparedRequest, prepare},
+    proxy::{Mode, Proxy, Setting},
     variables::Scopes,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use p12_keystore::{
     Certificate as Chained, EncryptionAlgorithm, KeyStore, KeyStoreEntry, MacAlgorithm, PrivateKey,
     PrivateKeyChain,
 };
 use pkcs8::{PrivateKeyInfoRef, der::pem::LineEnding};
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SigningKey as _};
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
     runtime::Runtime,
 };
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
-        RootCertStore, ServerConfig,
+        CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore,
+        ServerConfig, SignatureScheme, SupportedProtocolVersion,
+        client::danger::HandshakeSignatureValid,
         crypto::aws_lc_rs,
-        pki_types::{CertificateDer, PrivateKeyDer},
-        server::WebPkiClientVerifier,
+        pki_types::{CertificateDer, PrivateKeyDer, UnixTime},
+        server::{
+            WebPkiClientVerifier,
+            danger::{ClientCertVerified, ClientCertVerifier},
+        },
+        version::{TLS12, TLS13},
     },
     server::TlsStream,
 };
-use x509_parser::prelude::{FromDer, X509Certificate};
+use tokio_tungstenite::tungstenite::http;
+use x509_parser::prelude::{FromDer, X509Certificate, X509Version};
 
 const PASSPHRASE: &str = "hush-passphrase";
 
@@ -83,6 +94,159 @@ impl Authority {
             key,
         }
     }
+
+    /// `rcgen` only writes version 3. The older ones have no extensions.
+    fn old_client(&self, name: &str, version: X509Version) -> Client {
+        let client = self.client(name);
+        let own = parse(&client.der);
+        let content = own.tbs_certificate.as_ref();
+        let (_, rest) = split_after(content, &[0xa0, 3, 2, 1, 2]);
+        let (kept, _) = split_after(rest, own.public_key().raw);
+        let content = match version {
+            X509Version::V1 => kept.to_vec(),
+            version => [&[0xa0, 3, 2, 1, version.0.try_into().unwrap()], kept].concat(),
+        };
+        let content = element(0x30, &content);
+        let (_, rest) = split_after(&client.der, own.tbs_certificate.as_ref());
+        let algorithm = &rest[..2 + usize::from(rest[1])];
+        let signature = self.issuer.key().sign(&content).unwrap();
+        let signature = element(3, &[&[0], &signature[..]].concat());
+        let der = element(0x30, &[&content, algorithm, &signature].concat());
+        assert_eq!(parse(&der).version(), version);
+        assert_eq!(parse(&der).extensions(), []);
+        Client {
+            pem: pem(&der),
+            der,
+            key: client.key,
+        }
+    }
+
+    /// For servers on this computer.
+    fn server(&self) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+        let certificate = params.signed_by(&key, &self.issuer).unwrap();
+        let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+        (certificate.der().clone(), key)
+    }
+}
+
+fn parse(der: &[u8]) -> X509Certificate<'_> {
+    X509Certificate::from_der(der).unwrap().1
+}
+
+fn pem(der: &[u8]) -> String {
+    let encoded = STANDARD.encode(der);
+    format!("-----BEGIN CERTIFICATE-----\n{encoded}\n-----END CERTIFICATE-----\n")
+}
+
+fn split_after<'a>(data: &'a [u8], part: &[u8]) -> (&'a [u8], &'a [u8]) {
+    let mut places = data.windows(part.len());
+    let start = places.position(|place| place == part).unwrap();
+    data.split_at(start + part.len())
+}
+
+/// Writes a part of a certificate in DER.
+fn element(tag: u8, content: &[u8]) -> Vec<u8> {
+    let [.., high, low] = content.len().to_be_bytes();
+    let head = match content.len() {
+        0..=0x7f => vec![tag, low],
+        0x80..=0xff => vec![tag, 0x81, low],
+        _ => vec![tag, 0x82, high, low],
+    };
+    [&head, content].concat()
+}
+
+/// Accepts what an authority signed, like `WebPkiClientVerifier`, which only knows version 3.
+#[derive(Debug)]
+struct AnyVersion(CertificateDer<'static>);
+
+impl AnyVersion {
+    fn new(authority: &Authority) -> Arc<Self> {
+        Arc::new(Self(authority.der.clone()))
+    }
+}
+
+fn check_signature(
+    signer: &[u8],
+    scheme: SignatureScheme,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let known = aws_lc_rs::default_provider().signature_verification_algorithms;
+    let signer = parse(signer);
+    let key = &signer.public_key().subject_public_key.data;
+    known
+        .mapping
+        .iter()
+        .filter(|(known, _)| *known == scheme)
+        .flat_map(|(_, algorithms)| *algorithms)
+        .any(|algorithm| algorithm.verify_signature(key, message, signature).is_ok())
+        .then_some(())
+        .ok_or(Error::InvalidCertificate(CertificateError::BadSignature))
+}
+
+impl ClientCertVerifier for AnyVersion {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        own: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        let own = parse(own);
+        // What `KeyPair::generate` uses.
+        let scheme = SignatureScheme::ECDSA_NISTP384_SHA384;
+        let (content, signature) = (&own.tbs_certificate, &own.signature_value.data);
+        check_signature(&self.0, scheme, content.as_ref(), signature)
+            .map(|()| ClientCertVerified::assertion())
+            .map_err(|_| Error::InvalidCertificate(CertificateError::UnknownIssuer))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        own: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        check_signature(own, signed.scheme, message, signed.signature())
+            .map(|()| HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        own: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.verify_tls12_signature(message, own, signed)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Requires a certificate of any version, and shows one of the authority itself.
+fn config(
+    authority: &Authority,
+    versions: &[&'static SupportedProtocolVersion],
+    protocols: &[&str],
+) -> ServerConfig {
+    let (own, key) = authority.server();
+    let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_client_cert_verifier(AnyVersion::new(authority))
+        .with_single_cert(vec![own], key)
+        .unwrap();
+    config.alpn_protocols = protocols.iter().map(|&name| name.into()).collect();
+    config
 }
 
 struct Folder(TempDir);
@@ -208,6 +372,13 @@ impl Server {
             .with_client_cert_verifier(verifier.build().unwrap())
             .with_single_cert(vec![own.cert.der().clone()], private)
             .unwrap();
+        Self::start(config, answer)
+    }
+
+    fn start(
+        config: ServerConfig,
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Self {
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let runtime = Runtime::new().unwrap();
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -224,7 +395,7 @@ impl Server {
                     };
                     let shown = stream.get_ref().1.peer_certificates();
                     let client = shown.map(|chain| {
-                        let (_, own) = X509Certificate::from_der(&chain[0]).unwrap();
+                        let own = parse(&chain[0]);
                         let name = own.subject().iter_common_name().next().unwrap();
                         name.as_str().unwrap().to_owned()
                     });
@@ -313,6 +484,13 @@ fn with(request: &Request, rows: &[Certificate], environment: Option<&str>) -> P
     request.options.verify_certificates = false;
     let mut prepared = prepare(&request).unwrap();
     prepared.certificates = Candidates::new(rows, environment, &Scopes::default());
+    prepared
+}
+
+/// With "Check certificates", which [`with`] turns off.
+fn checked(request: &Request, rows: &[Certificate]) -> PreparedRequest {
+    let mut prepared = with(request, rows, None);
+    prepared.options.verify_certificates = true;
     prepared
 }
 
@@ -718,23 +896,8 @@ fn downloads_use_certificates() {
     assert_eq!(fs::read_to_string(target).unwrap(), "ok");
 }
 
-#[test]
-fn websockets_use_certificates() {
-    let authority = Authority::new();
-    let identity = Folder::new().identity(&authority.client("Anna"));
+fn socket_server(config: ServerConfig) -> (u16, Runtime) {
     let runtime = Runtime::new().unwrap();
-    let own = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
-    let private = PrivateKeyDer::try_from(own.signing_key.serialize_der()).unwrap();
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let mut roots = RootCertStore::empty();
-    roots.add(authority.der.clone()).unwrap();
-    let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), Arc::clone(&provider));
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_client_cert_verifier(verifier.build().unwrap())
-        .with_single_cert(vec![own.cert.der().clone()], private)
-        .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -750,33 +913,306 @@ fn websockets_use_certificates() {
             });
         }
     });
+    (port, runtime)
+}
+
+fn socket(url: &str) -> Request {
+    Request {
+        body: Body::WebSocket {
+            messages: Vec::new(),
+        },
+        ..get(url)
+    }
+}
+
+fn open_socket(engine: &mut Engine, request: PreparedRequest) -> Result<(), String> {
+    let socket = engine.connect(request, None);
+    let start = Instant::now();
+    loop {
+        match &socket.log().state {
+            State::Connecting => {}
+            State::Failed(error) => return Err(error.clone()),
+            _ => return Ok(()),
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "no answer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn websockets_use_certificates() {
+    let authority = Authority::new();
+    let identity = Folder::new().identity(&authority.client("Anna"));
+    let own = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+    let private = PrivateKeyDer::try_from(own.signing_key.serialize_der()).unwrap();
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(authority.der.clone()).unwrap();
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), Arc::clone(&provider));
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier.build().unwrap())
+        .with_single_cert(vec![own.cert.der().clone()], private)
+        .unwrap();
+    let (port, _runtime) = socket_server(config);
     let target = format!("wss://127.0.0.1:{port}/");
     let to = target.clone();
     let first = Server::new(&authority, Asks::Required, move |_| redirect(302, &to));
     let rows = [row("127.0.0.1", &identity)];
     let mut engine = engine();
-    let mut open = |url: &str, rows: &[Certificate]| {
-        let request = Request {
-            body: Body::WebSocket {
-                messages: Vec::new(),
-            },
-            ..get(url)
-        };
-        let socket = engine.connect(with(&request, rows, None), None);
-        let start = Instant::now();
-        loop {
-            match &socket.log().state {
-                State::Connecting => {}
-                State::Failed(error) => return Err(error.clone()),
-                _ => return Ok(()),
-            }
-            assert!(start.elapsed() < Duration::from_secs(20), "no answer");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
+    let mut open =
+        |url: &str, rows: &[Certificate]| open_socket(&mut engine, with(&socket(url), rows, None));
     assert_eq!(open(&target, &rows), Ok(()));
     assert_eq!(open(&first.url("/").replace("https", "wss"), &rows), Ok(()));
     assert_eq!(first.clients(), [Some("Anna".into())]);
     let error = open(&target, &[]).unwrap_err();
     assert_eq!(error, "127.0.0.1 requires a client certificate");
+}
+
+#[test]
+fn old_certificates_are_sent_too() {
+    let authority = Authority::new();
+    let folder = Folder::new();
+    for (tls, version) in [
+        (&TLS12, X509Version::V1),
+        (&TLS13, X509Version::V1),
+        (&TLS13, X509Version::V2),
+    ] {
+        let server = Server::start(config(&authority, &[tls], &[]), ok);
+        let client = authority.old_client("Anna", version);
+        let key = client.key.serialize_pem();
+        let chain = format!("{}{}", client.pem, authority.pem);
+        let identities = [
+            ("PEM", folder.pair(&client.pem, &key, "")),
+            ("chain", folder.one(format!("{key}{chain}"), "")),
+            (
+                "DER",
+                folder.pair(&client.der, client.key.serialize_der(), ""),
+            ),
+            (
+                "PFX",
+                folder.one(pkcs12(&authority, &client, false, PASSPHRASE), PASSPHRASE),
+            ),
+        ];
+        for (kind, identity) in identities {
+            let identity = identity.unwrap_or_else(|error| panic!("{kind}: {error}"));
+            assert_eq!(identity.name, "Anna");
+            let request = with(&get(&server.url("/")), &[row("127.0.0.1", &identity)], None);
+            let response = send(request).unwrap_or_else(|error| panic!("{kind}: {error}"));
+            assert_eq!(response.status, 200);
+            assert_eq!(server.clients(), [Some("Anna".into())], "{kind}");
+        }
+        let stranger = folder.identity(&Authority::new().old_client("Eve", version));
+        let rows = [row("127.0.0.1", &stranger)];
+        let error = send(with(&get(&server.url("/")), &rows, None)).unwrap_err();
+        assert!(error.contains("does not accept the client"), "{error}");
+    }
+}
+
+#[test]
+fn an_old_certificate_with_the_wrong_key_is_refused() {
+    let authority = Authority::new();
+    let client = authority.old_client("Anna", X509Version::V1);
+    let other = authority.old_client("Ben", X509Version::V1);
+    let folder = Folder::new();
+    let error = folder.pair(&client.pem, other.key.serialize_pem(), "");
+    assert_eq!(
+        error.unwrap_err(),
+        "The key does not belong to the first certificate in the file"
+    );
+    let chain = format!("{}{}", other.pem, client.pem);
+    let error = folder.pair(&chain, client.key.serialize_pem(), "");
+    assert!(error.unwrap_err().contains("does not belong to"));
+}
+
+/// The setup for old certificates does not get the check from the HTTP library, so without
+/// this test nobody would notice that it is missing.
+#[test]
+fn a_server_with_an_unknown_authority_is_refused_with_every_certificate() {
+    let authority = Authority::new();
+    let folder = Folder::new();
+    let server = Server::start(config(&authority, &[&TLS12, &TLS13], &[]), ok);
+    let (port, _runtime) = socket_server(config(&authority, &[&TLS13], &[]));
+    let address = format!("wss://127.0.0.1:{port}/");
+    for client in [
+        authority.client("Anna"),
+        authority.old_client("Anna", X509Version::V1),
+        authority.old_client("Anna", X509Version::V2),
+    ] {
+        let version = parse(&client.der).version();
+        let rows = [row("127.0.0.1", &folder.identity(&client))];
+        let mut engine = engine();
+        let request = get(&server.url("/"));
+        for _ in 0..2 {
+            let error = send_with(&mut engine, checked(&request, &rows), None).unwrap_err();
+            let expected = "Could not connect to 127.0.0.1: invalid peer certificate";
+            assert!(error.starts_with(expected), "{version}: {error}");
+            assert_eq!(server.clients(), [], "{version}");
+            let error = open_socket(&mut engine, checked(&socket(&address), &rows)).unwrap_err();
+            assert!(error.starts_with(expected), "{version}: {error}");
+            // A client without the check is kept, but must not be used for the next round.
+            send_with(&mut engine, with(&request, &rows, None), None).unwrap();
+            assert_eq!(server.clients(), [Some("Anna".into())], "{version}");
+            assert_eq!(
+                open_socket(&mut engine, with(&socket(&address), &rows, None)),
+                Ok(())
+            );
+        }
+    }
+}
+
+/// Only Linux takes the authorities from a variable.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_with_a_known_authority_is_accepted_with_an_old_certificate() {
+    let authority = Authority::new();
+    let folder = Folder::new();
+    let server = Server::start(config(&authority, &[&TLS12, &TLS13], &[]), ok);
+    let client = authority.old_client("Anna", X509Version::V1);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_checked_request_of_another_process",
+            "--ignored",
+        ])
+        .env("SSL_CERT_FILE", folder.write("roots.pem", &authority.pem))
+        .env_remove("SSL_CERT_DIR")
+        .env("CLIENT", folder.write("client.pem", &client.pem))
+        .env(
+            "KEY",
+            folder.write("client.key", client.key.serialize_pem()),
+        )
+        .env("PORT", server.port.to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(server.clients(), [Some("Anna".into())]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "started by the test above"]
+fn a_checked_request_of_another_process() {
+    let Some(certificate) = std::env::var_os("CLIENT") else {
+        return;
+    };
+    let files = Files {
+        certificate: certificate.into(),
+        key: std::env::var_os("KEY").map(Into::into),
+    };
+    let identity = read(&files, "").unwrap();
+    let port = std::env::var("PORT").unwrap();
+    let send = |host: &str| {
+        let request = get(&format!("https://{host}:{port}/"));
+        send(checked(&request, &[row(host, &identity)]))
+    };
+    assert_eq!(send("127.0.0.1").unwrap().status, 200);
+    let error = send("localhost").unwrap_err();
+    assert!(error.contains("not valid for name"), "{error}");
+}
+
+#[test]
+fn old_certificates_work_over_http_2() {
+    let authority = Authority::new();
+    let acceptor = config(&authority, &[&TLS12, &TLS13], &["h2", "http/1.1"]);
+    let acceptor = TlsAcceptor::from(Arc::new(acceptor));
+    let runtime = Runtime::new().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    runtime.spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let stream = acceptor.accept(stream).await.unwrap();
+            let mut connection = h2::server::handshake(stream).await.unwrap();
+            while let Some(Ok((_, mut answer))) = connection.accept().await {
+                let mut body = answer
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                body.send_data("ok".into(), true).unwrap();
+            }
+        }
+    });
+    let client = authority.old_client("Anna", X509Version::V1);
+    let rows = [row("127.0.0.1", &Folder::new().identity(&client))];
+    let request = get(&format!("https://127.0.0.1:{port}/"));
+    let response = send(with(&request, &rows, None)).unwrap();
+    assert_eq!(
+        (response.status, response.http_version.as_str()),
+        (200, "HTTP/2.0")
+    );
+}
+
+#[test]
+fn old_certificates_work_with_redirects_and_websockets() {
+    let authority = Authority::new();
+    let folder = Folder::new();
+    let identity = |name| folder.identity(&authority.old_client(name, X509Version::V1));
+    let (anna, ben) = (identity("Anna"), identity("Ben"));
+    let all = [&TLS12, &TLS13];
+    let last = Server::start(config(&authority, &all, &[]), ok);
+    // It prefers HTTP/2, which does not work for WebSocket.
+    let (port, _runtime) = socket_server(config(&authority, &all, &["h2", "http/1.1"]));
+    let (target, socket_target) = (last.url("/"), format!("wss://127.0.0.1:{port}/"));
+    let first = Server::start(config(&authority, &all, &[]), move |path| match path {
+        "/socket" => redirect(302, &socket_target),
+        _ => redirect(302, &target),
+    });
+    let rows = [
+        row(&first.host(), &anna),
+        row(&last.host(), &ben),
+        row(&format!("127.0.0.1:{port}"), &ben),
+    ];
+    let response = send(with(&get(&first.url("/")), &rows, None)).unwrap();
+    assert_eq!((response.status, response.url), (200, last.url("/")));
+    assert_eq!(first.clients(), [Some("Anna".into())]);
+    assert_eq!(last.clients(), [Some("Ben".into())]);
+
+    let request = socket(&first.url("/socket").replace("https", "wss"));
+    assert_eq!(
+        open_socket(&mut engine(), with(&request, &rows, None)),
+        Ok(())
+    );
+    assert_eq!(first.clients(), [Some("Anna".into())]);
+}
+
+#[test]
+fn old_certificates_work_through_a_proxy() {
+    let authority = Authority::new();
+    let folder = Folder::new();
+    let server = Server::start(config(&authority, &[&TLS12, &TLS13], &[]), ok);
+    let runtime = Runtime::new().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let to = server.host();
+    runtime.spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(client.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"CONNECT api.invalid:443 "));
+            let mut server = TcpStream::connect(&to).await.unwrap();
+            client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let _ = copy_bidirectional(&mut client, &mut server).await;
+        }
+    });
+    let keys = Arc::<MemoryKeyStore>::default();
+    let local = LocalStore::new(&folder.0.path().join("data"), keys).unwrap();
+    let setting = Setting {
+        mode: Mode::Own,
+        address,
+        ..Setting::default()
+    };
+    let client = authority.old_client("Anna", X509Version::V1);
+    let rows = [row("api.invalid", &folder.identity(&client))];
+    let mut engine = engine();
+    engine.set_proxy(Proxy::new(&setting, &local));
+    // Only the proxy knows this name.
+    let request = get("https://api.invalid/");
+    let response = send_with(&mut engine, with(&request, &rows, None), None).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(server.clients(), [Some("Anna".into())]);
+    let error = send_with(&mut engine, checked(&request, &rows), None).unwrap_err();
+    assert!(error.contains("invalid peer certificate"), "{error}");
+    assert_eq!(server.clients(), []);
 }
