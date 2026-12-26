@@ -3,6 +3,7 @@
 | Task | Start here |
 |---|---|
 | The editor of a request | [request_panel.rs](../../crates/askpad/src/request_panel.rs), [fields.rs](../../crates/askpad/src/fields.rs) (text fields and tables that know variables) |
+| The text of a body, with its line numbers | `code_field` and `line_numbers` in [fields.rs](../../crates/askpad/src/fields.rs), for every body that is text. `gutter_width` and `paint_line_number` in [viewer.rs](../../crates/askpad/src/viewer.rs) give it the look of the response. `Tab::json_problem` has the line that is marked |
 | The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images, [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) for events, [sent_panel.rs](../../crates/askpad/src/sent_panel.rs) for the request that was sent |
 | The filter of a JSON body, and the menu of a value | [json_filter.rs](../../crates/askpad/src/json_filter.rs). `Viewer::place` says which value was clicked or found |
 | Folding objects and lists | [folding.rs](../../crates/askpad-core/src/folding.rs) (`Part`, `Folds`), `arrow_button` in [viewer.rs](../../crates/askpad/src/viewer.rs), `fold_menu` in [response_panel.rs](../../crates/askpad/src/response_panel.rs). See "Folding" below |

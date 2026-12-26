@@ -9,12 +9,16 @@ use askpad_core::{
     variables::{Scopes, Source, references},
 };
 use eframe::egui::{
-    self, Area, Button, Color32, Context, EventFilter, Frame, Id, Key, Modifiers, Order, Response,
-    RichText, TextBuffer, TextEdit, TextFormat, TextStyle, Ui, Vec2,
+    self, Area, Button, Color32, Context, EventFilter, FontId, Frame, Galley, Id, Key, Margin,
+    Modifiers, Order, Pos2, Response, RichText, TextBuffer, TextEdit, TextFormat, TextStyle, Ui,
+    Vec2,
     text::{CCursor, CCursorRange, LayoutJob},
 };
 
-use crate::{theme, viewer::token_color};
+use crate::{
+    theme,
+    viewer::{gutter_width, paint_line_number, token_color},
+};
 
 /// Highlighting runs over the whole text on every change, so it stops here.
 const MAX_HIGHLIGHTED_BYTES: usize = 300_000;
@@ -101,27 +105,82 @@ pub fn reveal_button(ui: &mut Ui, name: &str, value: &str) -> bool {
     shown
 }
 
-/// A multi-line editor that fills the available space.
-pub fn code_field(ui: &mut Ui, name: &str, text: &mut String, hint: &str, json: bool) -> Response {
-    let coloring = if json {
+/// How a [`code_field`] looks.
+#[derive(Clone, Copy, Default)]
+pub struct Code<'a> {
+    /// For screen readers. It also tells the editors of a request apart.
+    pub name: &'static str,
+    pub hint: &'a str,
+    pub is_json: bool,
+    /// The line that has a problem, starting at 1.
+    pub problem: Option<usize>,
+}
+
+/// A multi-line editor with line numbers that fills the available space.
+pub fn code_field(ui: &mut Ui, text: &mut String, code: Code) -> Response {
+    let coloring = if code.is_json {
         Coloring::Json
     } else {
         Coloring::Variables
     };
     egui::ScrollArea::vertical()
-        .id_salt(name)
+        .id_salt(code.name)
         .auto_shrink(false)
         .show(ui, |ui| {
             let size = ui.available_size();
-            edit_kind(ui, text, coloring, true, |edit| {
-                edit.hint_text(RichText::new(hint).weak())
-                    .margin(egui::Margin::same(8))
+            let font = TextStyle::Monospace.resolve(ui.style());
+            let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+            let gutter = |text: &str| {
+                let breaks = text.bytes().filter(|byte| *byte == b'\n').count();
+                gutter_width(breaks + 1, char_width).ceil() as i8
+            };
+            let left = gutter(text);
+            let Edited {
+                response,
+                galley,
+                position,
+            } = edit_kind(ui, text, coloring, true, |edit| {
+                edit.hint_text(RichText::new(code.hint).weak())
+                    .margin(Margin {
+                        left,
+                        ..Margin::same(8)
+                    })
                     .desired_width(f32::INFINITY)
                     .min_size(size)
-            })
-            .accessible_name(name)
+            });
+            if response.changed() && gutter(text) != left {
+                ui.request_repaint();
+            }
+            line_numbers(ui, &galley, position, &font, code.problem);
+            response.accessible_name(code.name)
         })
         .inner
+}
+
+/// Draws a number next to the first row of each line that is visible.
+fn line_numbers(ui: &Ui, galley: &Galley, position: Pos2, font: &FontId, problem: Option<usize>) {
+    let visible = ui.clip_rect().y_range();
+    let rows = &galley.rows;
+    let first = rows.partition_point(|row| position.y + row.max_y() < visible.min);
+    let breaks = rows[..first].iter().filter(|row| row.ends_with_newline);
+    let mut line = breaks.count() + 1;
+    for index in first..rows.len() {
+        let y = position.y + rows[index].min_y();
+        if y > visible.max {
+            break;
+        }
+        if index == 0 || rows[index - 1].ends_with_newline {
+            let color = if problem == Some(line) {
+                theme::warning(ui.visuals().dark_mode)
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            paint_line_number(ui.painter(), Pos2::new(position.x, y), line, font, color);
+        }
+        if rows[index].ends_with_newline {
+            line += 1;
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,7 +207,14 @@ fn edit(
     coloring: Coloring,
     style: impl FnOnce(TextEdit) -> TextEdit,
 ) -> Response {
-    edit_kind(ui, text, coloring, false, style)
+    edit_kind(ui, text, coloring, false, style).response
+}
+
+/// A field after it was drawn, with the place of its text.
+struct Edited {
+    response: Response,
+    galley: Arc<Galley>,
+    position: Pos2,
 }
 
 fn edit_kind(
@@ -157,7 +223,7 @@ fn edit_kind(
     coloring: Coloring,
     multiline: bool,
     style: impl FnOnce(TextEdit) -> TextEdit,
-) -> Response {
+) -> Edited {
     let scopes = scopes(ui.ctx());
     let id = ui.next_auto_id().with("text");
     let list_id = id.with("suggestions");
@@ -191,8 +257,13 @@ fn edit_kind(
     }
     let output = field.show(ui);
     let mut response = output.response.response.clone();
+    let edited = |response| Edited {
+        response,
+        galley: output.galley.clone(),
+        position: output.galley_pos,
+    };
     if coloring == Coloring::Hidden {
-        return response;
+        return edited(response);
     }
 
     if response.has_focus() {
@@ -256,7 +327,7 @@ fn edit_kind(
             response = response.on_hover_ui_at_pointer(|ui| describe(ui, &name, &scopes));
         }
     }
-    response
+    edited(response)
 }
 
 fn byte_index(text: &str, cursor: CCursor) -> usize {

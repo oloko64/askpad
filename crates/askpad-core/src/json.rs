@@ -1,6 +1,8 @@
 //! JSON helpers that work on text, so numbers, key order and duplicate keys
 //! come out exactly as they went in.
 
+use std::fmt;
+
 use serde::de::IgnoredAny;
 
 const INDENT: &str = "  ";
@@ -8,6 +10,21 @@ const INDENT: &str = "  ";
 /// become several GB of spaces.
 const MAX_INDENTED_DEPTH: usize = 100;
 const MAX_INDENTS: usize = 256 * 1024 * 1024;
+
+/// Why a text is not valid JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Names the line too.
+    pub text: String,
+    /// Starts at 1. An empty text has none.
+    pub line: Option<usize>,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
 
 pub fn is_valid(text: &str) -> bool {
     serde_json::from_str::<IgnoredAny>(text).is_ok()
@@ -19,7 +36,7 @@ pub fn format(text: &str) -> Option<String> {
 }
 
 /// Like [`format`], but accepts `{{variables}}` where a value is expected.
-pub fn format_template(text: &str) -> Result<String, String> {
+pub fn format_template(text: &str) -> Result<String, Problem> {
     let (json, variables) = hide_variables(text);
     check(&json, text)?;
     let mut out = reindent(&json);
@@ -30,13 +47,16 @@ pub fn format_template(text: &str) -> Result<String, String> {
 }
 
 /// Explains why a body is not valid JSON, treating `{{variables}}` as values.
-pub fn check_template(text: &str) -> Result<(), String> {
+pub fn check_template(text: &str) -> Result<(), Problem> {
     check(&hide_variables(text).0, text)
 }
 
-fn check(json: &str, original: &str) -> Result<(), String> {
+fn check(json: &str, original: &str) -> Result<(), Problem> {
     if original.trim().is_empty() {
-        return Err("The body is empty".into());
+        return Err(Problem {
+            text: "The body is empty".into(),
+            line: None,
+        });
     }
     match serde_json::from_str::<IgnoredAny>(json) {
         Ok(_) => Ok(()),
@@ -44,7 +64,10 @@ fn check(json: &str, original: &str) -> Result<(), String> {
         Err(error) => {
             let text = error.to_string();
             let reason = text.split(" at line ").next().unwrap_or(&text);
-            Err(format!("Line {}: {reason}", error.line()))
+            Err(Problem {
+                text: format!("Line {}: {reason}", error.line()),
+                line: Some(error.line()),
+            })
         }
     }
 }
@@ -355,9 +378,13 @@ mod tests {
             "{\n  \"id\": {{id}},\n  \"n\": \"{{ name }}\",\n  \"l\": [\n    {{a}},\n    {{b}}\n  ],\n  \"o\": {\n    \"x\": {{y}}\n  }\n}"
         );
         assert!(format_template("{{body}}").is_ok());
+        let problem = format_template("{\n  \"a\": \n}").unwrap_err();
+        assert_eq!(problem.to_string(), "Line 3: expected value");
+        assert_eq!(problem.line, Some(3));
+        assert_eq!(check_template(" \n").unwrap_err().line, None);
         assert_eq!(
-            format_template("{\n  \"a\": \n}").unwrap_err(),
-            "Line 3: expected value"
+            check_template("{\"é\": {{x}},\n").unwrap_err().line,
+            Some(2)
         );
         assert!(check_template("{\"é\": {{x}} }").is_ok());
         assert!(check_template("{{x").is_err());

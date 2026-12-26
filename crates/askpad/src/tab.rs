@@ -230,7 +230,7 @@ pub struct Tab {
     /// Whether the last request had a token of OAuth 2.
     pub sent_token: bool,
     /// Why the JSON body is not valid. Updated when the body changes.
-    pub json_problem: Option<String>,
+    pub json_problem: Option<json::Problem>,
 }
 
 impl Tab {

@@ -197,8 +197,7 @@ impl Viewer {
         let font = TextStyle::Monospace.resolve(ui.style());
         let (row_height, char_width) =
             ui.fonts_mut(|fonts| (fonts.row_height(&font), fonts.glyph_width(&font, '0')));
-        let digits = self.document.line_count().max(100).ilog10() + 1;
-        let gutter = digits as f32 * char_width + 2.0 * GUTTER_PADDING;
+        let gutter = gutter_width(self.document.line_count() as usize, char_width);
         let arrow_width = GUTTER_PADDING + ARROW_WIDTH;
         let arrows = if self.can_fold() { ARROW_WIDTH } else { 0.0 };
         let text_rect = Rect::from_min_max(
@@ -319,12 +318,13 @@ impl Viewer {
             }
             text_painter.galley(origin, shown.galley, ui.visuals().text_color());
             if let Some(line) = self.document.line_number(row) {
-                numbers.text(
-                    Pos2::new(text_rect.left() - GUTTER_PADDING - arrows, y),
-                    Align2::RIGHT_TOP,
+                let color = ui.visuals().weak_text_color();
+                paint_line_number(
+                    &numbers,
+                    Pos2::new(text_rect.left() - arrows, y),
                     line,
-                    font.clone(),
-                    ui.visuals().weak_text_color(),
+                    &font,
+                    color,
                 );
             }
             if let Some(part) = part_at(self.document.parts(), row) {
@@ -593,6 +593,24 @@ fn arrow_button(
         painter.rect_stroke(rect.shrink(1.0), 2, stroke, egui::StrokeKind::Inside);
     }
     response.clicked()
+}
+
+/// The space for line numbers, here and in the editor of a body.
+pub fn gutter_width(lines: usize, char_width: f32) -> f32 {
+    let digits = lines.max(100).ilog10() + 1;
+    digits as f32 * char_width + 2.0 * GUTTER_PADDING
+}
+
+/// `text` is the place where the text of the line starts.
+pub fn paint_line_number(
+    painter: &egui::Painter,
+    text: Pos2,
+    line: impl ToString,
+    font: &FontId,
+    color: Color32,
+) {
+    let end = text - Vec2::new(GUTTER_PADDING, 0.0);
+    painter.text(end, Align2::RIGHT_TOP, line, font.clone(), color);
 }
 
 fn paint_handle(ui: &Ui, response: &Response, rect: Rect) {

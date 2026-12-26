@@ -15,7 +15,7 @@ use eframe::egui::{
 use jiff::Zoned;
 
 use crate::{
-    fields::{Secrets, code_field, remove_button, secret_field, table, text_field},
+    fields::{Code, Secrets, code_field, remove_button, secret_field, table, text_field},
     history_window,
     tab::{Context, Tab},
     theme, token_panel,
@@ -548,13 +548,13 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     });
     let is_json = !message.binary && json::check_template(&message.text).is_ok();
     ui.push_id(tab.message, |ui| {
-        code_field(
-            ui,
-            "Message",
-            &mut message.text,
-            "{ \"type\": \"hello\" }",
+        let code = Code {
+            name: "Message",
+            hint: "{ \"type\": \"hello\" }",
             is_json,
-        )
+            problem: None,
+        };
+        code_field(ui, &mut message.text, code)
     });
     if remove {
         messages.remove(tab.message);
@@ -624,17 +624,28 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         }
         if let Some(problem) = &tab.json_problem {
             let color = theme::warning(ui.visuals().dark_mode);
-            ui.add(egui::Label::new(RichText::new(problem).color(color)).truncate());
+            ui.add(egui::Label::new(RichText::new(&problem.text).color(color)).truncate());
         }
     });
 
+    let problem = tab.json_problem.as_ref().and_then(|problem| problem.line);
     match &mut tab.request.body {
         Body::None | Body::WebSocket { .. } => {}
         Body::Json { text } => {
-            changed |= code_field(ui, "JSON body", text, "{ \"name\": \"value\" }", true).changed();
+            let code = Code {
+                name: "JSON body",
+                hint: "{ \"name\": \"value\" }",
+                is_json: true,
+                problem,
+            };
+            changed |= code_field(ui, text, code).changed();
         }
         Body::Text { text, .. } => {
-            changed |= code_field(ui, "Text body", text, "", false).changed();
+            let code = Code {
+                name: "Text body",
+                ..Code::default()
+            };
+            changed |= code_field(ui, text, code).changed();
         }
         Body::GraphQl { query, variables } => {
             egui::Panel::bottom("graphql-variables")
@@ -645,12 +656,20 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 .show(ui, |ui| {
                     ui.add_space(4.0);
                     ui.label("Variables");
-                    changed |=
-                        code_field(ui, "GraphQL variables", variables, "{ \"id\": 1 }", true)
-                            .changed();
+                    let code = Code {
+                        name: "GraphQL variables",
+                        hint: "{ \"id\": 1 }",
+                        is_json: true,
+                        problem,
+                    };
+                    changed |= code_field(ui, variables, code).changed();
                 });
-            changed |=
-                code_field(ui, "GraphQL query", query, "query { me { id } }", false).changed();
+            let code = Code {
+                name: "GraphQL query",
+                hint: "query { me { id } }",
+                ..Code::default()
+            };
+            changed |= code_field(ui, query, code).changed();
         }
         Body::Form { fields } => scrolled(ui, "form", |ui| {
             table(ui, "form", fields, "Value", Secrets::None);

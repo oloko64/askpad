@@ -11,13 +11,14 @@ use askpad_core::{
     local::{LocalStore, PREFERENCES_FILE},
     model::{
         ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, Environment, Grant,
-        KeyValue, OAuth2, Part, PartValue, Request, Variable,
+        KeyValue, Message, OAuth2, Part, PartValue, Request, Variable,
     },
     storage::Store,
     sync::repository,
 };
 use eframe::egui::{
-    Event, Id, Key, Modifiers, Vec2, ViewportEvent, ViewportId, accesskit::Role, pos2, vec2,
+    Color32, Event, Id, Key, Modifiers, Rect, Shape, Vec2, ViewportEvent, ViewportId,
+    accesskit::Role, pos2, vec2,
 };
 use egui_kittest::{
     Harness,
@@ -331,6 +332,159 @@ fn every_editor_is_accessible() {
         request(&mut harness).body = body;
         harness.run();
     }
+}
+
+/// The rectangle of an editor of the body, with the part that is scrolled away.
+fn editor(harness: &TestHarness, name: &str) -> Rect {
+    let node = harness.get_by(|node| {
+        node.label().as_deref() == Some(name) && node.role() == Role::MultilineTextInput
+    });
+    node.rect()
+}
+
+/// The numbers that are drawn next to the lines of an editor, with their place and color.
+fn line_numbers(harness: &TestHarness, name: &str) -> Vec<(usize, Rect, Color32)> {
+    let editor = editor(harness, name);
+    let shapes = harness.output().shapes.iter();
+    let numbers = shapes.filter_map(|clipped| match &clipped.shape {
+        Shape::Text(text) if editor.contains_rect(text.visual_bounding_rect()) => {
+            let number = text.galley.text().parse().ok()?;
+            let color = text.galley.job.sections[0].format.color;
+            let rect = Rect::from_min_size(text.pos, text.galley.size());
+            rect.intersects(clipped.clip_rect)
+                .then_some((number, rect, color))
+        }
+        _ => None,
+    });
+    numbers.collect()
+}
+
+fn show_body(harness: &mut TestHarness, body: Body) {
+    let request = request(harness);
+    let is_new = matches!(request.body, Body::None);
+    request.body = body;
+    if is_new {
+        harness.run();
+        harness.get_by_label_contains("Body").click();
+    }
+    harness.run();
+}
+
+#[test]
+fn every_text_body_has_line_numbers() {
+    let mut harness = harness();
+    let text = "a\n\nb".to_owned();
+    let numbers = |harness: &TestHarness, name: &str| -> Vec<_> {
+        let numbers = line_numbers(harness, name).into_iter();
+        numbers.map(|(number, ..)| number).collect()
+    };
+    for (names, body) in [
+        (vec!["JSON body"], Body::Json { text: text.clone() }),
+        (
+            vec!["Text body"],
+            Body::Text {
+                text: text.clone(),
+                content_type: String::new(),
+            },
+        ),
+        (
+            vec!["GraphQL query", "GraphQL variables"],
+            Body::GraphQl {
+                query: text.clone(),
+                variables: text.clone(),
+            },
+        ),
+    ] {
+        show_body(&mut harness, body);
+        for name in names {
+            assert_eq!(numbers(&harness, name), [1, 2, 3], "{name}");
+        }
+    }
+
+    request(&mut harness).body = Body::WebSocket {
+        messages: vec![Message {
+            text,
+            ..Message::default()
+        }],
+    };
+    harness.run();
+    assert_eq!(numbers(&harness, "Message"), [1, 2, 3]);
+}
+
+#[test]
+fn a_line_has_one_number_wherever_it_is() {
+    let mut harness = harness();
+    let mut show = |text: String| {
+        let content_type = String::new();
+        show_body(&mut harness, Body::Text { text, content_type });
+        line_numbers(&harness, "Text body")
+    };
+    assert_eq!(show(String::new()).len(), 1);
+    assert_eq!(show("one".into()).len(), 1);
+    assert_eq!(show("one\n".into()).len(), 2);
+
+    let numbers = show(format!("{}\nend", "long ".repeat(100)));
+    let [(1, first, _), (2, second, _)] = numbers[..] else {
+        panic!("{numbers:?}");
+    };
+    assert!(second.top() > first.top() + 3.0 * first.height());
+
+    // Only what is visible is drawn, and the space fits to the longest number.
+    let numbers = show(vec!["line"; 1_000].join("\n"));
+    assert!((20..100).contains(&numbers.len()), "{}", numbers.len());
+    assert_eq!(numbers[0].0, 1);
+    fill(&mut harness, "Text body", &vec!["line"; 1_000].join("\n"));
+    let numbers = line_numbers(&harness, "Text body");
+    let (last, rect, _) = numbers[numbers.len() - 1];
+    assert_eq!(last, 1_000);
+    assert!(numbers.len() < 100 && numbers[0].0 > 900);
+    let left = editor(&harness, "Text body").left();
+    assert!(rect.left() >= left + 5.0, "{rect:?} {left}");
+}
+
+#[test]
+fn line_numbers_are_not_a_part_of_the_text() {
+    let mut harness = harness();
+    let text = "{\n  \"a\": 1\n}";
+    show_body(&mut harness, Body::Json { text: text.into() });
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.step();
+    harness.event(Event::Copy);
+    harness.step();
+    assert_eq!(copied(&harness).as_deref(), Some(text));
+    assert_eq!(value_of(&harness, "JSON body"), text);
+}
+
+#[test]
+fn the_line_of_a_problem_is_marked() {
+    let mut harness = harness();
+    show_body(&mut harness, Body::Json { text: "{}".into() });
+    let colors = |harness: &TestHarness, name: &str| -> Vec<_> {
+        let numbers = line_numbers(harness, name).into_iter();
+        numbers.map(|(.., color)| color).collect()
+    };
+    let usual = colors(&harness, "JSON body")[0];
+    fill(&mut harness, "JSON body", "{\n  \"a\": 1,\n}\n");
+    harness.get_by_label_contains("Line 3: ");
+    let found = colors(&harness, "JSON body");
+    assert_eq!(found.len(), 4);
+    let marked: Vec<_> = (1..=4).filter(|line| found[line - 1] != usual).collect();
+    assert_eq!(marked, [3]);
+
+    fill(&mut harness, "JSON body", "{\n  \"a\": 1\n}\n");
+    assert_eq!(colors(&harness, "JSON body"), [usual; 4]);
+
+    let body = Body::GraphQl {
+        query: "{\n  me\n}".into(),
+        variables: String::new(),
+    };
+    show_body(&mut harness, body);
+    fill(&mut harness, "GraphQL variables", "{\n  1\n}");
+    assert_eq!(colors(&harness, "GraphQL query"), [usual; 3]);
+    let found = colors(&harness, "GraphQL variables");
+    assert!(found[0] == usual && found[1] != usual && found[2] == usual);
 }
 
 #[test]
@@ -947,6 +1101,28 @@ fn names_are_completed() {
     harness.event(Event::Text("e".into()));
     harness.run();
     assert_eq!(request(&mut harness).url, "https://{{host}}/{{host}}{{be");
+}
+
+/// Line numbers move the text to the right.
+#[test]
+fn names_are_completed_at_the_cursor_of_a_body() {
+    let mut harness = harness();
+    request(&mut harness).variables = vec![Variable::new("host", "y")];
+    let text = String::new();
+    show_body(&mut harness, Body::Json { text });
+    fill(&mut harness, "JSON body", "{\n  \"a\": ");
+    harness.event(Event::Text("{{ho".into()));
+    harness.run();
+    let numbers = line_numbers(&harness, "JSON body");
+    let (_, number, _) = numbers[1];
+    let name = harness.get_by_label_contains("host").rect();
+    assert!(name.top() > number.bottom() && name.top() < number.bottom() + 30.0);
+    // The name starts after nine characters.
+    let cursor = number.right() + 10.0 + 9.0 * number.width();
+    assert!((name.left() - cursor).abs() < 20.0, "{name:?} {cursor}");
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(value_of(&harness, "JSON body"), "{\n  \"a\": {{host}}");
 }
 
 #[test]
