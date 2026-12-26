@@ -424,10 +424,13 @@ impl App {
         if pressed(Key::K) {
             self.search_requests();
         }
-        if pressed(Key::F)
-            && let ResponseState::Done(shown) = &mut self.tabs[self.active].response
-        {
-            shown.open_search();
+        if pressed(Key::F) {
+            let tab = &mut self.tabs[self.active];
+            if !tab.body_search.open_at_cursor(ui.ctx())
+                && let ResponseState::Done(shown) = &mut tab.response
+            {
+                shown.open_search();
+            }
         }
         let step_tab = |modifiers| ui.input_mut(|input| input.consume_key(modifiers, Key::Tab));
         let count = self.tabs.len();

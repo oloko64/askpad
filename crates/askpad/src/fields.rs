@@ -10,12 +10,13 @@ use askpad_core::{
 };
 use eframe::egui::{
     self, Area, Button, Color32, Context, EventFilter, FontId, Frame, Galley, Id, Key, Margin,
-    Modifiers, Order, Pos2, Response, RichText, TextBuffer, TextEdit, TextFormat, TextStyle, Ui,
-    Vec2,
+    Modifiers, Order, Pos2, Response, RichText, Shape, TextBuffer, TextEdit, TextFormat, TextStyle,
+    Ui, Vec2,
     text::{CCursor, CCursorRange, LayoutJob},
 };
 
 use crate::{
+    body_search::{BodySearch, scroll_to},
     theme,
     viewer::{gutter_width, paint_line_number, token_color},
 };
@@ -116,8 +117,11 @@ pub struct Code<'a> {
     pub problem: Option<usize>,
 }
 
-/// A multi-line editor with line numbers that fills the available space.
-pub fn code_field(ui: &mut Ui, text: &mut String, code: Code) -> Response {
+/// A multi-line editor with line numbers and a search that fills the available space.
+pub fn code_field(ui: &mut Ui, text: &mut String, search: &mut BodySearch, code: Code) -> Response {
+    // The search bar moves the editor, and the usual ids depend on what is above.
+    let id = ui.make_persistent_id((code.name, "text"));
+    let got_focus = search.bar(ui, code.name, id, text);
     let coloring = if code.is_json {
         Coloring::Json
     } else {
@@ -135,22 +139,37 @@ pub fn code_field(ui: &mut Ui, text: &mut String, code: Code) -> Response {
                 gutter_width(breaks + 1, char_width).ceil() as i8
             };
             let left = gutter(text);
+            // The marks belong behind the text, but only the drawn text says where they are.
+            let background = ui.painter().add(Shape::Noop);
             let Edited {
                 response,
                 galley,
                 position,
-            } = edit_kind(ui, text, coloring, true, |edit| {
+            } = edit_kind(ui, id, text, coloring, true, |edit| {
                 edit.hint_text(RichText::new(code.hint).weak())
                     .margin(Margin {
                         left,
                         ..Margin::same(8)
                     })
+                    .background_color(Color32::TRANSPARENT)
                     .desired_width(f32::INFINITY)
                     .min_size(size)
             });
             if response.changed() && gutter(text) != left {
                 ui.request_repaint();
             }
+            if response.has_focus() {
+                search.remember(ui, code.name);
+            }
+            if got_focus && let Some(cursor) = cursor(ui.ctx(), id) {
+                scroll_to(ui, &galley, position, cursor.index.0);
+            }
+            let visuals = ui.visuals();
+            let corners = visuals.widgets.inactive.corner_radius;
+            let color = visuals.text_edit_bg_color();
+            let mut shapes = vec![Shape::rect_filled(response.rect, corners, color)];
+            shapes.extend(search.marks(ui, code.name, text, &galley, position));
+            ui.painter().set(background, shapes);
             line_numbers(ui, &galley, position, &font, code.problem);
             response.accessible_name(code.name)
         })
@@ -207,7 +226,8 @@ fn edit(
     coloring: Coloring,
     style: impl FnOnce(TextEdit) -> TextEdit,
 ) -> Response {
-    edit_kind(ui, text, coloring, false, style).response
+    let id = ui.next_auto_id().with("text");
+    edit_kind(ui, id, text, coloring, false, style).response
 }
 
 /// A field after it was drawn, with the place of its text.
@@ -219,13 +239,13 @@ struct Edited {
 
 fn edit_kind(
     ui: &mut Ui,
+    id: Id,
     text: &mut String,
     coloring: Coloring,
     multiline: bool,
     style: impl FnOnce(TextEdit) -> TextEdit,
 ) -> Edited {
     let scopes = scopes(ui.ctx());
-    let id = ui.next_auto_id().with("text");
     let list_id = id.with("suggestions");
     let mut list: Option<Suggestions> = ui.data(|data| data.get_temp(list_id));
     let mut inserted = false;
@@ -330,7 +350,14 @@ fn edit_kind(
     edited(response)
 }
 
-fn byte_index(text: &str, cursor: CCursor) -> usize {
+/// The start of what is selected in a field. `None` if it never had the focus.
+pub fn cursor(ctx: &Context, id: Id) -> Option<CCursor> {
+    let selected = TextEdit::load_state(ctx, id)?.cursor.char_range()?;
+    let [start, _] = selected.sorted_cursors();
+    Some(start)
+}
+
+pub fn byte_index(text: &str, cursor: CCursor) -> usize {
     text.char_indices()
         .nth(cursor.index.0)
         .map_or(text.len(), |(index, _)| index)

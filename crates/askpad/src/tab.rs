@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    request_panel::Section, response_panel::Shown, sent_panel::SentView, socket_panel::SocketView,
-    stream_panel::StreamView, token_panel::Pending,
+    body_search::BodySearch, request_panel::Section, response_panel::Shown, sent_panel::SentView,
+    socket_panel::SocketView, stream_panel::StreamView, token_panel::Pending,
 };
 
 pub enum ResponseState {
@@ -231,6 +231,8 @@ pub struct Tab {
     pub sent_token: bool,
     /// Why the JSON body is not valid. Updated when the body changes.
     pub json_problem: Option<json::Problem>,
+    /// The search in the text of the body.
+    pub body_search: BodySearch,
 }
 
 impl Tab {
@@ -253,6 +255,7 @@ impl Tab {
             sent_view: None,
             sent_token: false,
             json_problem: None,
+            body_search: BodySearch::default(),
         };
         tab.check_json();
         tab

@@ -24,7 +24,7 @@ const SHORTCUTS: [(&str, &str); 11] = [
     ("Close other tabs", "Shift+W"),
     ("Next tab", "Tab"),
     ("Open a request", "K"),
-    ("Find in the response", "F"),
+    ("Find in the body or the response", "F"),
     ("Larger", "+"),
     ("Smaller", "-"),
 ];

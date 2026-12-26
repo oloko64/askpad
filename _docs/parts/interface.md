@@ -4,6 +4,7 @@
 |---|---|
 | The editor of a request | [request_panel.rs](../../crates/askpad/src/request_panel.rs), [fields.rs](../../crates/askpad/src/fields.rs) (text fields and tables that know variables) |
 | The text of a body, with its line numbers | `code_field` and `line_numbers` in [fields.rs](../../crates/askpad/src/fields.rs), for every body that is text. `gutter_width` and `paint_line_number` in [viewer.rs](../../crates/askpad/src/viewer.rs) give it the look of the response. `Tab::json_problem` has the line that is marked |
+| The search in a body | [body_search.rs](../../crates/askpad/src/body_search.rs) (`BodySearch`, in `Tab::body_search`), drawn by `code_field`. See "Search" below |
 | The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images, [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) for events, [sent_panel.rs](../../crates/askpad/src/sent_panel.rs) for the request that was sent |
 | The filter of a JSON body, and the menu of a value | [json_filter.rs](../../crates/askpad/src/json_filter.rs). `Viewer::place` says which value was clicked or found |
 | Folding objects and lists | [folding.rs](../../crates/askpad-core/src/folding.rs) (`Part`, `Folds`), `arrow_button` in [viewer.rs](../../crates/askpad/src/viewer.rs), `fold_menu` in [response_panel.rs](../../crates/askpad/src/response_panel.rs). See "Folding" below |
@@ -60,6 +61,17 @@ Folding only changes what `Viewer` draws. `Document` always has the whole text, 
 - A click on the summary of a folded part, such as `… ] 128 items`, has the start of the part as its `Viewer::place`, but a selection that ends there has the hidden text too (`Viewer::offsets_at`).
 - The current match of a search opens the parts around it (`Folds::reveal`).
 - In a narrow panel, `fold_menu` gets a line of its own, or it would cover the tabs of the response.
+
+## Search
+
+`search_bar` in [response_panel.rs](../../crates/askpad/src/response_panel.rs) is the bar for everything that is `Searched`: a `Viewer`, or an editor of a body. `find` in [document.rs](../../crates/askpad-core/src/document.rs) searches for both.
+
+- `App::shortcuts` asks `BodySearch::open_at_cursor` first. It knows the editor that was used last, and what had the focus in it: the text or the search bar. Everywhere else, Ctrl+F searches the response.
+- A search gives bytes, and the text of egui counts characters. `Matches::search` finds both once for each new text. Never do this in every frame, because a body can have many MB.
+- `Matches::follow` compares the text in every frame, so everything that changes a body is noticed without telling the search.
+- `code_field` draws the marks behind the text: it reserves a shape before the `TextEdit`, which has no background of its own, and fills it when the places are known.
+- An editor has an id with its name. The usual ids of egui change when something appears above, and then the cursor and the focus are lost.
+- A closed bar gives the focus back one frame later, or the editor gets the key that closed it.
 
 ## Add a window
 

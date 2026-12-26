@@ -40,7 +40,7 @@
 | **Import and export** | OpenAPI, Swagger, Postman, Insomnia, Bruno and curl in, Postman out |
 | **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |
 | **Privacy** | Secrets, cookies, the history and open tabs are encrypted from the first start. A password on top is optional |
-| **Comfort** | Dark and light theme, line numbers in every text body, tabs that survive a restart, cookies per collection, and a history for each collection, each request, and requests outside of a collection |
+| **Comfort** | Dark and light theme, line numbers and a search in every text body, tabs that survive a restart, cookies per collection, and a history for each collection, each request, and requests outside of a collection |
 
 ## Install
 
@@ -212,7 +212,7 @@ Collections, folders and requests can be exported for askpad or for Postman (v2.
 | Ctrl+Shift+W | Close all other tabs |
 | Ctrl+Tab | Next tab |
 | Ctrl+K | Open a request by name, like the magnifying glass next to ⚙ |
-| Ctrl+F | Find in the response |
+| Ctrl+F | Find in the body of the request while the cursor is in it, otherwise in the response |
 | Ctrl++, Ctrl+- | Larger, smaller |
 
 On macOS, use Cmd instead of Ctrl, except for Ctrl+Tab.

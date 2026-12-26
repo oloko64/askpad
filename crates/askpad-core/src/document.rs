@@ -130,19 +130,9 @@ impl Document {
         &self.parts
     }
 
-    /// The places of a text, without regard to upper and lower case. Stops at the
-    /// limit.
+    /// See [`find`].
     pub fn find(&self, needle: &str, limit: usize) -> Vec<Range<usize>> {
-        let pattern = RegexBuilder::new(&regex::escape(needle))
-            .case_insensitive(true)
-            .build();
-        match pattern {
-            Ok(pattern) if !needle.is_empty() => {
-                let matches = pattern.find_iter(&self.text).take(limit);
-                matches.map(|found| found.range()).collect()
-            }
-            _ => Vec::new(),
-        }
+        find(&self.text, needle, limit)
     }
 
     /// Number of rows. Always at least one.
@@ -182,6 +172,21 @@ impl Document {
         self.rows
             .partition_point(|row| row.start <= offset)
             .saturating_sub(1)
+    }
+}
+
+/// The places of `needle` in a text, without regard to upper and lower case. Stops at the
+/// limit.
+pub fn find(text: &str, needle: &str, limit: usize) -> Vec<Range<usize>> {
+    let pattern = RegexBuilder::new(&regex::escape(needle))
+        .case_insensitive(true)
+        .build();
+    match pattern {
+        Ok(pattern) if !needle.is_empty() => {
+            let matches = pattern.find_iter(text).take(limit);
+            matches.map(|found| found.range()).collect()
+        }
+        _ => Vec::new(),
     }
 }
 

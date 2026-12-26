@@ -1,5 +1,6 @@
 mod about_window;
 pub mod app;
+mod body_search;
 mod certificate_panel;
 mod code_window;
 mod cookie_window;

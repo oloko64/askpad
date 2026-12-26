@@ -175,6 +175,7 @@ fn set_websocket(tab: &mut Tab, is_websocket: bool) {
     };
     tab.request.body = convert(&tab.request.body, new);
     tab.section = Section::Body;
+    tab.body_search.close();
     tab.check_json();
 }
 
@@ -519,6 +520,9 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             messages.push(Message::default());
             tab.message = messages.len() - 1;
         }
+        if find_button(ui) {
+            tab.body_search.open(&["Message"]);
+        }
     });
     tab.message = tab.message.min(messages.len().saturating_sub(1));
     let is_blank = messages.is_empty();
@@ -554,7 +558,7 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             is_json,
             problem: None,
         };
-        code_field(ui, &mut message.text, code)
+        code_field(ui, &mut message.text, &mut tab.body_search, code)
     });
     if remove {
         messages.remove(tab.message);
@@ -562,6 +566,13 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         messages.push(blank);
     }
     action
+}
+
+fn find_button(ui: &mut Ui) -> bool {
+    ui.button("Find")
+        .on_hover_text("Ctrl+F while the cursor is in the text")
+        .accessible_name("Search the body")
+        .clicked()
 }
 
 fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
@@ -598,6 +609,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                     let selected = std::mem::discriminant(body) == std::mem::discriminant(&choice);
                     if ui.selectable_label(selected, body_label(&choice)).clicked() && !selected {
                         *body = convert(body, choice);
+                        tab.body_search.close();
                         changed = true;
                     }
                 }
@@ -617,10 +629,19 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 }
             }
             Body::Text { content_type, .. } => {
-                let width = ui.available_width().min(260.0);
+                let width = (ui.available_width() - 60.0).min(260.0);
                 text_field(ui, content_type, "Content type", width);
             }
             _ => {}
+        }
+        let editors: &[_] = match body {
+            Body::Json { .. } => &["JSON body"],
+            Body::Text { .. } => &["Text body"],
+            Body::GraphQl { .. } => &["GraphQL query", "GraphQL variables"],
+            _ => &[],
+        };
+        if !editors.is_empty() && find_button(ui) {
+            tab.body_search.open(editors);
         }
         if let Some(problem) = &tab.json_problem {
             let color = theme::warning(ui.visuals().dark_mode);
@@ -629,6 +650,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     });
 
     let problem = tab.json_problem.as_ref().and_then(|problem| problem.line);
+    let search = &mut tab.body_search;
     match &mut tab.request.body {
         Body::None | Body::WebSocket { .. } => {}
         Body::Json { text } => {
@@ -638,14 +660,14 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 is_json: true,
                 problem,
             };
-            changed |= code_field(ui, text, code).changed();
+            changed |= code_field(ui, text, search, code).changed();
         }
         Body::Text { text, .. } => {
             let code = Code {
                 name: "Text body",
                 ..Code::default()
             };
-            changed |= code_field(ui, text, code).changed();
+            changed |= code_field(ui, text, search, code).changed();
         }
         Body::GraphQl { query, variables } => {
             egui::Panel::bottom("graphql-variables")
@@ -662,14 +684,14 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                         is_json: true,
                         problem,
                     };
-                    changed |= code_field(ui, variables, code).changed();
+                    changed |= code_field(ui, variables, search, code).changed();
                 });
             let code = Code {
                 name: "GraphQL query",
                 hint: "query { me { id } }",
                 ..Code::default()
             };
-            changed |= code_field(ui, query, code).changed();
+            changed |= code_field(ui, query, search, code).changed();
         }
         Body::Form { fields } => scrolled(ui, "form", |ui| {
             table(ui, "form", fields, "Value", Secrets::None);

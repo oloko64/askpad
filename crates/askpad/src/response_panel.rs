@@ -13,7 +13,7 @@ use askpad_core::{
     variables::Source,
 };
 use eframe::egui::{
-    self, Align, Color32, Key, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit,
+    self, Align, Color32, Id, Key, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit,
     TextStyle, Ui,
 };
 
@@ -503,7 +503,8 @@ fn done(
                     };
                     if let Some(text) = &mut shown.search {
                         let focus = std::mem::take(&mut shown.focus_search);
-                        close_search = !search_bar(ui, text, viewer, focus);
+                        let name = "Find in the response";
+                        close_search = !search_bar(ui, text, viewer, name, focus).is_open;
                     }
                     if matches.is_some_and(|matches| matches.total == 0) {
                         message(ui, |ui| {
@@ -587,21 +588,62 @@ fn fold_menu(ui: &mut Ui, shown: Option<&mut Viewer>) {
     .on_hover_text("Fold objects and lists");
 }
 
-/// Returns whether the bar stays open.
-fn search_bar(ui: &mut Ui, text: &mut String, viewer: &mut Viewer, focus: bool) -> bool {
-    let mut is_open = true;
+/// A view of a text that a search bar can search.
+pub trait Searched {
+    /// Called in every frame.
+    fn find(&mut self, needle: &str);
+    fn step(&mut self, forward: bool);
+    /// Such as "2 of 7".
+    fn position(&self) -> String;
+}
+
+impl Searched for Viewer {
+    fn find(&mut self, needle: &str) {
+        self.find(needle);
+    }
+
+    fn step(&mut self, forward: bool) {
+        self.step(forward);
+    }
+
+    fn position(&self) -> String {
+        self.position()
+    }
+}
+
+/// A search bar after it was drawn.
+pub struct Bar {
+    /// Whether it stays open.
+    pub is_open: bool,
+    /// Whether its field or one of its buttons has the focus.
+    pub has_focus: bool,
+    /// Whether one of its buttons was clicked.
+    pub clicked: bool,
+    pub field: Id,
+}
+
+/// `name` is the one of the field, for screen readers.
+pub fn search_bar(
+    ui: &mut Ui,
+    text: &mut String,
+    searched: &mut impl Searched,
+    name: &str,
+    focus: bool,
+) -> Bar {
     ui.horizontal(|ui| {
+        // The rest is for the buttons and the count.
+        let width = (ui.available_width() - 230.0).clamp(80.0, 200.0);
         let field = ui.add(
             TextEdit::singleline(text)
                 .hint_text("Find")
-                .desired_width(200.0)
+                .desired_width(width)
                 .return_key(None),
         );
-        let field = field.accessible_name("Find in the response");
+        let field = field.accessible_name(name);
         if focus {
             field.request_focus();
         }
-        viewer.find(text);
+        searched.find(text);
         let (enter, shift, escape) = ui.input(|input| {
             (
                 input.key_pressed(Key::Enter),
@@ -611,26 +653,35 @@ fn search_bar(ui: &mut Ui, text: &mut String, viewer: &mut Viewer, focus: bool) 
         });
         let has_focus = field.has_focus();
         if has_focus && enter {
-            viewer.step(!shift);
+            searched.step(!shift);
         }
-        let button = |ui: &mut Ui, text: &str, name: &str| {
+        let mut bar = Bar {
+            is_open: true,
+            has_focus: field.has_focus(),
+            clicked: false,
+            field: field.id,
+        };
+        let mut button = |ui: &mut Ui, text: &str, name: &str| {
             let button = ui.button(text).on_hover_text(name);
+            bar.has_focus |= button.has_focus();
+            bar.clicked |= button.clicked();
             button.accessible_name(name).clicked()
         };
         if button(ui, "⏶", "Previous") {
-            viewer.step(false);
+            searched.step(false);
         }
         if button(ui, "⏷", "Next") {
-            viewer.step(true);
+            searched.step(true);
         }
         if !text.is_empty() {
-            ui.weak(viewer.position());
+            ui.weak(searched.position());
         }
         if button(ui, "✖", "Close search") || escape && (has_focus || field.lost_focus()) {
-            is_open = false;
+            bar.is_open = false;
         }
-    });
-    is_open
+        bar
+    })
+    .inner
 }
 
 pub fn headers(ui: &mut Ui, response: &Response) {

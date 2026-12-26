@@ -1,4 +1,5 @@
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -18,7 +19,7 @@ use askpad_core::{
 };
 use eframe::egui::{
     Color32, Event, Id, Key, Modifiers, Rect, Shape, Vec2, ViewportEvent, ViewportId,
-    accesskit::Role, pos2, vec2,
+    accesskit::Role, pos2, text::CCursor, vec2,
 };
 use egui_kittest::{
     Harness,
@@ -362,10 +363,14 @@ fn line_numbers(harness: &TestHarness, name: &str) -> Vec<(usize, Rect, Color32)
 fn show_body(harness: &mut TestHarness, body: Body) {
     let request = request(harness);
     let is_new = matches!(request.body, Body::None);
+    let section = match body {
+        Body::WebSocket { .. } => "Messages",
+        _ => "Body",
+    };
     request.body = body;
     if is_new {
         harness.run();
-        harness.get_by_label_contains("Body").click();
+        harness.get_by_label_contains(section).click();
     }
     harness.run();
 }
@@ -2978,6 +2983,397 @@ fn the_response_can_be_searched() {
     harness.key_press(Key::Escape);
     harness.run();
     assert!(harness.query_by_label("Find in the response").is_none());
+}
+
+/// Checks that a search marks these places of an editor, given in bytes, and the current one
+/// more strongly.
+fn assert_marks(harness: &TestHarness, name: &str, current: Range<usize>, others: &[Range<usize>]) {
+    let editor = editor(harness, name);
+    let shapes = || harness.output().shapes.iter().map(|clipped| &clipped.shape);
+    let (position, galley) = shapes()
+        .filter_map(|shape| match shape {
+            Shape::Text(text) if editor.contains(text.pos) => Some((text.pos, &text.galley)),
+            _ => None,
+        })
+        .max_by_key(|(_, galley)| galley.text().len())
+        .unwrap();
+    let text = galley.text();
+    let rect_of = |found: &Range<usize>| {
+        let place = |offset: usize| {
+            let characters = text[..offset].chars().count();
+            let place = galley.pos_from_cursor(CCursor::new(characters));
+            place.translate(position.to_vec2())
+        };
+        place(found.start).union(place(found.end))
+    };
+    let mut marks = shapes()
+        .filter_map(|shape| match shape {
+            Shape::Vec(shapes) => Some(shapes),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|shape| match shape {
+            Shape::Rect(shape) if editor.contains_rect(shape.rect) && shape.rect != editor => {
+                Some((shape.rect, shape.fill))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let strongest = marks.iter().map(|(_, color)| color.a()).max().unwrap();
+    let at = marks.iter().position(|(_, color)| color.a() == strongest);
+    assert_eq!(marks.remove(at.unwrap()).0, rect_of(&current));
+    assert!(marks.iter().all(|(_, color)| color.a() < strongest));
+    let marks: Vec<_> = marks.into_iter().map(|(rect, _)| rect).collect();
+    assert_eq!(marks, others.iter().map(rect_of).collect::<Vec<_>>());
+}
+
+fn search_body(harness: &mut TestHarness, editor: &str, text: &str) {
+    harness.get_by_label(editor).focus();
+    harness.run();
+    shortcut(harness, Key::F);
+    fill(harness, "Find in the body", text);
+}
+
+#[test]
+fn the_body_can_be_searched_with_the_keyboard() {
+    let mut harness = harness();
+    let text = "{\n  \"a\": \"Needle\",\n  \"b\": \"needle\",\n  \"c\": \"NEEDLE\"\n}";
+    show_body(&mut harness, Body::Json { text: text.into() });
+    shortcut(&mut harness, Key::F);
+    assert!(harness.query_by_label("Find in the body").is_none());
+
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    shortcut(&mut harness, Key::F);
+    harness.event(Event::Text("needle".into()));
+    harness.run();
+    harness.get_by_label("1 of 3");
+    let places: Vec<_> = [10, 27, 44].map(|start| start..start + 6).into();
+    for place in &places {
+        assert!(text[place.clone()].eq_ignore_ascii_case("needle"));
+    }
+    assert_marks(&harness, "JSON body", places[0].clone(), &places[1..]);
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("2 of 3");
+    let others = [places[0].clone(), places[2].clone()];
+    assert_marks(&harness, "JSON body", places[1].clone(), &others);
+    for _ in 0..2 {
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+        harness.run();
+    }
+    harness.get_by_label("3 of 3");
+    click(&mut harness, "Next");
+    harness.get_by_label("1 of 3");
+    click(&mut harness, "Previous");
+    click(&mut harness, "Previous");
+    harness.get_by_label("2 of 3");
+
+    // The shortcut still belongs to the body, and the user goes on typing at the match.
+    shortcut(&mut harness, Key::F);
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Find in the body").is_none());
+    assert_eq!(value_of(&harness, "JSON body"), text);
+    harness.event(Event::Text("!".into()));
+    harness.run();
+    let expected = text.replace("needle", "needle!");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+}
+
+#[test]
+fn a_search_that_finds_nothing_leaves_the_cursor() {
+    let mut harness = harness();
+    let content_type = String::new();
+    let text = "one two".to_owned();
+    show_body(&mut harness, Body::Text { text, content_type });
+    harness.get_by_label("Text body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    click(&mut harness, "Search the body");
+    harness.event(Event::Text("three".into()));
+    harness.run();
+    harness.get_by_label("Not found");
+    // The key that presses the button must not reach the text.
+    harness.get_by_label("Close search").focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("Find in the body").is_none());
+    harness.event(Event::Text("0".into()));
+    harness.run();
+    assert_eq!(value_of(&harness, "Text body"), "0one two");
+}
+
+#[test]
+fn a_search_follows_changes_of_the_body() {
+    let mut harness = harness();
+    let text = r#"{"a":"x","b":"x"}"#.to_owned();
+    show_body(&mut harness, Body::Json { text });
+    search_body(&mut harness, "JSON body", "x");
+    harness.get_by_label("1 of 2");
+    click(&mut harness, "Next");
+    harness.get_by_label("2 of 2");
+    click(&mut harness, "Format");
+    harness.get_by_label("2 of 2");
+    let text = value_of(&harness, "JSON body");
+    let places: Vec<_> = text.match_indices('x').map(|(at, _)| at..at + 1).collect();
+    assert_marks(&harness, "JSON body", places[1].clone(), &places[..1]);
+
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    harness.event(Event::Text("xx".into()));
+    harness.run();
+    harness.get_by_label("4 of 4");
+    fill(&mut harness, "JSON body", "{}");
+    harness.get_by_label("Not found");
+
+    // Another type of body starts without a search.
+    request(&mut harness).body = Body::Json { text: "x".into() };
+    harness.run();
+    harness.get_by_label("1 of 1");
+    click(&mut harness, "Body type");
+    click(&mut harness, "Text");
+    assert!(harness.query_by_label("Find in the body").is_none());
+}
+
+#[test]
+fn every_text_body_can_be_searched() {
+    let mut harness = harness();
+    let text = "find me".to_owned();
+    let content_type = String::new();
+    let body = Body::Text {
+        text: text.clone(),
+        content_type,
+    };
+    show_body(&mut harness, body);
+    search_body(&mut harness, "Text body", "ME");
+    assert_marks(&harness, "Text body", 5..7, &[]);
+
+    let body = Body::GraphQl {
+        query: text.clone(),
+        variables: "me me".into(),
+    };
+    show_body(&mut harness, body);
+    search_body(&mut harness, "GraphQL query", "me");
+    harness.get_by_label("1 of 1");
+    assert_marks(&harness, "GraphQL query", 5..7, &[]);
+    // The field with the cursor is searched, also with the button.
+    harness.get_by_label("GraphQL variables").focus();
+    harness.run();
+    click(&mut harness, "Search the body");
+    harness.event(Event::Text("me".into()));
+    harness.run();
+    harness.get_by_label_contains(" of 2");
+    let bar = harness.get_by_label("Find in the body").rect();
+    assert!(bar.top() > editor(&harness, "GraphQL query").top());
+
+    request(&mut harness).body = Body::WebSocket {
+        messages: vec![Message {
+            text,
+            ..Message::default()
+        }],
+    };
+    harness.run();
+    search_body(&mut harness, "Message", "me");
+    assert_marks(&harness, "Message", 5..7, &[]);
+}
+
+#[test]
+fn matches_are_marked_after_characters_of_any_size() {
+    let mut harness = harness();
+    let text = format!("👩‍💻 äöü 日本 Über\n{} über\n🎉Ü", "é ".repeat(200));
+    let places: Vec<_> = text
+        .char_indices()
+        .filter(|(_, character)| "üÜ".contains(*character))
+        .map(|(at, character)| at..at + character.len_utf8())
+        .collect();
+    let content_type = String::new();
+    show_body(&mut harness, Body::Text { text, content_type });
+    harness.get_by_label("Text body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    search_body(&mut harness, "Text body", "ü");
+    harness.get_by_label("1 of 4");
+    assert_marks(&harness, "Text body", places[0].clone(), &places[1..]);
+    click(&mut harness, "Previous");
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.event(Event::Text("!".into()));
+    harness.run();
+    assert!(value_of(&harness, "Text body").ends_with("🎉Ü!"));
+}
+
+/// Texts of this size have no colors.
+#[test]
+fn a_match_far_away_is_scrolled_into_view() {
+    let mut harness = harness();
+    let mut lines = vec!["a line that is a bit longer"; 12_000];
+    lines[9_000] = "needle";
+    lines[11_000] = "Needle";
+    let content_type = String::new();
+    let text = lines.join("\n");
+    assert!(text.len() > 300_000);
+    show_body(&mut harness, Body::Text { text, content_type });
+    let is_visible = |harness: &TestHarness, line: usize| {
+        let numbers = line_numbers(harness, "Text body");
+        let numbers: Vec<_> = numbers.into_iter().map(|(number, ..)| number).collect();
+        numbers.first().is_some_and(|first| *first < line)
+            && numbers.last().is_some_and(|last| *last > line)
+    };
+    click(&mut harness, "Search the body");
+    harness.event(Event::Text("needle".into()));
+    harness.run();
+    harness.get_by_label("1 of 2");
+    assert!(is_visible(&harness, 9_001));
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(is_visible(&harness, 11_001));
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(is_visible(&harness, 9_001));
+}
+
+#[test]
+fn the_cursor_decides_what_is_searched() {
+    let (_runtime, server) =
+        server(ResponseTemplate::new(200).set_body_raw("needle", "text/plain"));
+    let mut harness = harness();
+    let url = server.uri();
+    let text = "needle needle".to_owned();
+    show_body(&mut harness, Body::Json { text });
+    request(&mut harness).url = url;
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    search_body(&mut harness, "JSON body", "needle");
+    harness.get_by_label_contains(" of 2");
+    assert!(harness.query_by_label("Find in the response").is_none());
+
+    // The focus is in the bar, and the mouse does not take it away.
+    click(&mut harness, "Next");
+    shortcut(&mut harness, Key::F);
+    assert!(harness.query_by_label("Find in the response").is_none());
+
+    harness.get_by_label("URL").focus();
+    harness.run();
+    shortcut(&mut harness, Key::F);
+    harness.event(Event::Text("needle".into()));
+    harness.run();
+    harness.get_by_label("1 of 1");
+    harness.get_by_label("Find in the body");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Find in the response").is_none());
+    harness.get_by_label("Find in the body");
+}
+
+#[test]
+fn the_search_of_the_body_fits_into_narrow_windows() {
+    let text = "a ".repeat(6_000);
+    for width in [720.0, 960.0, 1_100.0] {
+        for (name, body) in [
+            ("JSON body", Body::Json { text: text.clone() }),
+            (
+                "Text body",
+                Body::Text {
+                    text: text.clone(),
+                    content_type: "text/plain".into(),
+                },
+            ),
+            (
+                "Message",
+                Body::WebSocket {
+                    messages: vec![Message {
+                        text: text.clone(),
+                        ..Message::default()
+                    }],
+                },
+            ),
+        ] {
+            let mut harness = harness();
+            harness.set_size([width, 800.0].into());
+            show_body(&mut harness, body);
+            let usual = editor(&harness, name);
+            click(&mut harness, "Search the body");
+            harness.event(Event::Text("a".into()));
+            harness.run();
+            harness.get_by_label("1 of 6000");
+            let now = editor(&harness, name);
+            assert_eq!(now.x_range(), usual.x_range(), "{name} {width}");
+            for label in ["Search the body", "Find in the body", "Close search"] {
+                let rect = harness.get_by_label(label).rect();
+                assert!(rect.right() <= now.right(), "{name} {width} {label}");
+            }
+            assert!(harness.get_by_label("Find in the body").rect().width() > 60.0);
+            harness.set_size([240.0, 140.0].into());
+            harness.run();
+        }
+    }
+}
+
+/// Run with: `cargo test --release --test app -- --ignored --nocapture large_body`
+#[test]
+#[ignore = "measures time, needs a release build"]
+fn a_search_in_a_large_body_stays_usable() {
+    let mut harness = harness();
+    let lines = (0..).map(|id| format!("  {{ \"id\": {id}, \"name\": \"Üser {id} 日本\" }},\n"));
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&line);
+        if text.len() > 1_000_000 {
+            break;
+        }
+    }
+    show_body(&mut harness, Body::Json { text });
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    let median = |harness: &mut TestHarness, event: fn(&mut TestHarness)| {
+        let mut frames: Vec<_> = (0..40)
+            .map(|_| {
+                event(harness);
+                let start = Instant::now();
+                harness.step();
+                start.elapsed()
+            })
+            .collect();
+        frames.sort();
+        frames[frames.len() / 2]
+    };
+    let nothing = |_: &mut TestHarness| {};
+    let typing = |harness: &mut TestHarness| harness.event(Event::Text("x".into()));
+    let closed = [median(&mut harness, nothing), median(&mut harness, typing)];
+
+    shortcut(&mut harness, Key::F);
+    let start = Instant::now();
+    harness.event(Event::Text("üser".into()));
+    harness.step();
+    let first = start.elapsed();
+    harness.get_by_label_contains("of 10000+");
+    // Without the release of the key, which would be another frame.
+    let next = median(&mut harness, |harness| {
+        harness.event(Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+    });
+    let open = median(&mut harness, nothing);
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    let open = [open, median(&mut harness, typing)];
+    println!("closed {closed:?}, open {open:?}, first search {first:?}, next {next:?}");
+    for (closed, open) in closed.into_iter().zip(open) {
+        assert!(open < closed + Duration::from_millis(16));
+    }
+    assert!(next < closed[0] + Duration::from_millis(16));
 }
 
 #[test]
