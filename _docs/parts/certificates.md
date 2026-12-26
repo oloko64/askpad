@@ -4,6 +4,7 @@
 |---|---|
 | The list of a collection, and which row an address gets | [certificates/mod.rs](../../crates/askpad-core/src/certificates/mod.rs) (`Certificate`, `Host`, `Candidates`) |
 | Reading PEM, DER, PFX and P12 files | [certificates/read.rs](../../crates/askpad-core/src/certificates/read.rs) (`read`) |
+| The TLS options of every client | [certificates/tls.rs](../../crates/askpad-core/src/certificates/tls.rs) (`Tls`) |
 | Sending them, also after a redirect | [http.rs](../../crates/askpad-core/src/http.rs) (`Trip`, `Clients`) |
 | The section "Certificates" in the settings | [certificate_panel.rs](../../crates/askpad/src/certificate_panel.rs) (`CertificatePanel`) |
 | Tests against real servers | [tests/certificates.rs](../../crates/askpad-core/tests/certificates.rs) |
@@ -18,6 +19,15 @@
 
 **Kept connections.** `Clients` keeps one client for each certificate. The id of an `Identity` changes with its content. `Engine::forget_clients` drops them after a change in the settings.
 
+**Two setups.** `rustls` only parses certificates of version 3, and `reqwest` lets it compare the certificate with the key. `Tls::apply` therefore looks at the version of the first certificate, for `Clients::get` and for `check` in `read.rs`:
+
+- Version 3, or no certificate: the setup of `reqwest`.
+- Older: `Tls::config` builds a `rustls::ClientConfig`, which does not parse the certificate. `reqwest` then **ignores its own TLS options without a message**, so `Tls::config` sets them: the check of the server (`rustls-platform-verifier`, or `AcceptEverything` only if "Check certificates" is off) and the HTTP versions (ALPN). `certified_key` compares the key.
+
+A new TLS option must be set in both. `rustls` must have the version that `reqwest` uses, or no client with an old certificate can be built. Servers always need a certificate of version 3, unless the check is off.
+
 **Errors.** Servers answer with TLS alerts. `describe` turns those about certificates into `NEEDS_CERTIFICATE` or `REFUSES_CERTIFICATE`, and `response_panel::failure` says what to do. If the server closes the connection at once, Windows can lose the alert. `describe` then only says that the server may require one (`MAY_NEED_CERTIFICATE`). With TLS 1.2, a missing certificate is often only a `HandshakeFailure`.
+
+**Tests.** `Authority::old_client` makes certificates of version 1 and 2, because `rcgen` only writes version 3, and `AnyVersion` accepts them on the server. The helper `with` turns the check of the server off, `checked` leaves it on.
 
 **Not possible yet.** An own certificate authority, keys on a smart card or in the key store of the system, and importing certificates from other programs.

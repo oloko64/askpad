@@ -62,6 +62,8 @@ pub enum Problem {
     TooLong,
     /// The body was valid JSON until the values were inserted.
     BrokenJson,
+    /// The body is not valid JSON as it was typed. Says why, without any values.
+    InvalidJson(String),
     /// A file that was named by an imported request.
     ImportedFile(String),
 }
@@ -83,6 +85,7 @@ impl fmt::Display for Problem {
             Self::ImportedFile(path) => {
                 write!(f, "This request was imported and sends the file {path}")
             }
+            Self::InvalidJson(reason) => write!(f, "The JSON body is not valid. {reason}"),
             Self::BrokenJson => {
                 f.write_str("The JSON body is not valid once the values are filled in")
             }

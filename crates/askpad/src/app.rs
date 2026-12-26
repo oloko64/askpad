@@ -57,6 +57,7 @@ use crate::{
     tab_bar, theme,
     toasts::Toasts,
     token_panel::{self, Pending},
+    window_size::{self, WindowSize},
     workspace::{Entry, Workspace},
 };
 
@@ -107,6 +108,7 @@ impl Default for Session {
 #[serde(default)]
 struct Basics {
     preferences: Preferences,
+    window: WindowSize,
     collections: Vec<PathBuf>,
     /// The folder that holds all collections.
     collections_dir: PathBuf,
@@ -119,6 +121,7 @@ impl Default for Basics {
     fn default() -> Self {
         Self {
             preferences: Preferences::default(),
+            window: WindowSize::default(),
             collections: Vec::new(),
             collections_dir: default_collections_dir(),
             closed: BTreeSet::new(),
@@ -162,6 +165,7 @@ pub struct App {
     basics: Basics,
     /// `None` if they are not on disk yet.
     saved_basics: Option<Basics>,
+    window: window_size::Watcher,
     dialogs: Dialogs<Purpose>,
     transfers: Vec<transfer::Transfer>,
     toasts: Toasts,
@@ -230,6 +234,7 @@ impl App {
             active: 0,
             basics,
             saved_basics: None,
+            window: window_size::Watcher::default(),
             saved_session: Session::default(),
             session: Session::default(),
             tabs: vec![Self::first_tab()],
@@ -243,6 +248,7 @@ impl App {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        self.window.watch(ui.ctx(), &mut self.basics.window);
         if self.is_waiting_for_password(ui) {
             return;
         }
@@ -418,10 +424,13 @@ impl App {
         if pressed(Key::K) {
             self.search_requests();
         }
-        if pressed(Key::F)
-            && let ResponseState::Done(shown) = &mut self.tabs[self.active].response
-        {
-            shown.open_search();
+        if pressed(Key::F) {
+            let tab = &mut self.tabs[self.active];
+            if !tab.body_search.open_at_cursor(ui.ctx())
+                && let ResponseState::Done(shown) = &mut tab.response
+            {
+                shown.open_search();
+            }
         }
         let step_tab = |modifiers| ui.input_mut(|input| input.consume_key(modifiers, Key::Tab));
         let count = self.tabs.len();
@@ -784,7 +793,9 @@ impl App {
             entry.certificates = Arc::new(rows.to_vec());
             self.engine.forget_clients();
         }
-        match settings.save(store, &mut entry.state, &trash) {
+        let saved = settings.save(store, &mut entry.state, &trash);
+        self.workspace.sort();
+        match saved {
             Ok(()) => {
                 self.save_state(&settings.root);
                 self.show_hidden(&hidden);
@@ -1044,7 +1055,10 @@ impl App {
         change: impl FnOnce(&mut Store) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.sync.check();
-        self.workspace.store_mut(root).and_then(change)
+        let result = self.workspace.store_mut(root).and_then(change);
+        // Many changes read the collection again, so even its name can be another one now.
+        self.workspace.sort();
+        result
     }
 
     /// Saves a tab, or asks for a place if it has none.
@@ -1161,6 +1175,10 @@ impl App {
         if !entry.reload(&self.local) {
             return;
         }
+        self.workspace.sort();
+        let Some(entry) = self.workspace.entry(root) else {
+            return;
+        };
         let Ok(store) = &entry.store else { return };
         let mut gone = Vec::new();
         for tab in &mut self.tabs {
@@ -1180,7 +1198,9 @@ impl App {
 
     /// Saves open tabs and drafts, so that a crash loses at most a few seconds.
     fn keep_session(&mut self, ui: &Ui) {
-        if ui.input(|input| !input.events.is_empty()) {
+        let saved = self.saved_basics.as_ref().map(|basics| basics.window);
+        // A new size of the window is not an event.
+        if saved != Some(self.basics.window) || ui.input(|input| !input.events.is_empty()) {
             ui.ctx().request_repaint_after(SESSION_INTERVAL);
         }
         if self.session_checked.elapsed() >= SESSION_INTERVAL {
@@ -1285,24 +1305,23 @@ impl App {
 
     fn save_session(&mut self) {
         self.session_checked = Instant::now();
-        if !self.is_started
-            || self
-                .password
-                .as_ref()
-                .is_some_and(PasswordWindow::is_running)
+        if self
+            .password
+            .as_ref()
+            .is_some_and(PasswordWindow::is_running)
         {
+            return;
+        }
+        if !self.is_started {
+            // The collections are not loaded yet, so nothing else can have changed.
+            if self.window.is_changed() {
+                self.save_basics();
+            }
             return;
         }
         let entries = self.workspace.entries.iter();
         self.basics.collections = entries.map(|entry| entry.root.clone()).collect();
-        // Remembered even if this fails, so that the message does not repeat all the time.
-        if self.saved_basics.as_ref() != Some(&self.basics) {
-            self.saved_basics = Some(self.basics.clone());
-            if let Err(error) = self.local.save_plain(PREFERENCES_FILE, &self.basics) {
-                self.toasts
-                    .error(format!("Could not save the preferences: {error}"));
-            }
-        }
+        self.save_basics();
         if self.local.is_locked() {
             return;
         }
@@ -1317,6 +1336,18 @@ impl App {
         if let Err(error) = self.local.save(SESSION_FILE, &self.session) {
             self.toasts
                 .error(format!("Could not save the session: {error}"));
+        }
+    }
+
+    fn save_basics(&mut self) {
+        if self.saved_basics.as_ref() == Some(&self.basics) {
+            return;
+        }
+        // Remembered even if this fails, so that the message does not repeat all the time.
+        self.saved_basics = Some(self.basics.clone());
+        if let Err(error) = self.local.save_plain(PREFERENCES_FILE, &self.basics) {
+            self.toasts
+                .error(format!("Could not save the preferences: {error}"));
         }
     }
 
@@ -1580,7 +1611,11 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // On macOS, egui only learns this when the window is created.
+        if cfg!(target_os = "macos") {
+            self.window.is_maximized = frame.winit_window().map(|window| window.is_maximized());
+        }
         App::ui(self, ui);
     }
 

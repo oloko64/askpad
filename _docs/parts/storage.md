@@ -23,11 +23,13 @@
 
 **The trash.** `Store::delete` first saves the item in the [Trash](../../crates/askpad-core/src/trash.rs) and then removes its files. Without the key this fails and nothing is deleted. [app/deleted.rs](../../crates/askpad/src/app/deleted.rs) and [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) restore items.
 
-**Changing a collection.** Go through `App::change`. It shows errors and tells the sync bar to check again.
+**Changing a collection.** Go through `App::change`. It shows errors, tells the sync bar to check again, and sorts the collections. Code that changes `Workspace::entries` or reads a collection again without it must call `Workspace::sort`.
 
 **Broken files.** A file that cannot be read, for example with a conflict marker, is shown with the reason and never replaced. `Node` keeps the error for requests and for the `folder.json` of folders. The requests in such a folder can be opened and saved, but nothing can be added, moved or renamed there, because that writes the order. `Store::check_folders` refuses it before the first step, so every new function that writes an order must call it. A missing `folder.json` is fine, since folders can be made by hand.
 
 **Changes of other programs.** When the window gets the focus, `App::reload_collections` reads the files again and looks for new collections.
+
+**The size of the window.** `main` reads it with `WindowSize::read` before the window exists, and before `App::new` reads the rest of `Basics`. `App::save_session` saves it, also before the secrets are open, because then the collections in `Basics` are still those from the disk. A damaged size is corrected on its own and never makes the rest of the file unreadable. See [interface.md](interface.md#the-size-of-the-window).
 
 **The collections folder.** `App::scan_folder` lists every collection in the folder, except the ones in `Basics::closed`, and removes those whose files are gone. `move_collection` also works between disks and keeps hidden files such as `.git`. `check_folder` refuses the folder in which askpad keeps its own data.
 
@@ -47,7 +49,7 @@ In the user data folder (`LocalStore::for_user`), never shared:
 
 | File | What | On the disk |
 |---|---|---|
-| `preferences.json` | Theme, size, whether built-in variables are suggested, list of collections, collections folder, proxy without its login (`Basics`) | Readable, because it is needed before the key. It never holds a secret |
+| `preferences.json` | Theme, size, size of the window (`WindowSize`), whether built-in variables are suggested, list of collections, collections folder, proxy without its login (`Basics`) | Readable, because it is needed before the key. It never holds a secret |
 | `vault.json` | The encrypted key, and what opens it | Readable, but worth nothing alone |
 | `session.json` | Open tabs and drafts (`Session`) | Encrypted |
 | `collections/<id>.json` | Secrets, captured values, selected environment | Encrypted |

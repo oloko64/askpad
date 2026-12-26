@@ -291,6 +291,7 @@ impl App {
         let last = store.nodes().last().map(|node| node.path().to_owned());
         let paths = store.nodes().iter().map(|node| node.path().to_owned());
         let new: Vec<_> = paths.filter(|path| !old.contains(path)).collect();
+        self.workspace.sort();
         self.save_state(root);
         for path in new {
             self.forget_history(root, &path);

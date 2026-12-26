@@ -10,7 +10,10 @@ use uuid::Uuid;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zeroize::Zeroizing;
 
-use super::Identity;
+use super::{
+    Identity, Tls,
+    tls::{WRONG_KEY, unusable},
+};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -259,13 +262,17 @@ fn write_pem(pem: &mut String, label: &str, der: &[u8]) {
 
 /// Builds a client, which is what checks the key against the certificate.
 fn check(identity: &Identity) -> Result<(), String> {
-    let client = identity
-        .tls()
-        .and_then(|tls| reqwest::Client::builder().identity(tls).build());
-    let Err(error) = client else { return Ok(()) };
+    let tls = Tls {
+        verify_certificates: true,
+        http1_only: false,
+    };
+    let builder = tls.apply(reqwest::Client::builder(), Some(identity))?;
+    let Err(error) = builder.build() else {
+        return Ok(());
+    };
     let cause = crate::http::cause(&error);
     if cause.contains("KeyMismatch") {
-        return Err("The key does not belong to the first certificate in the file".into());
+        return Err(WRONG_KEY.into());
     }
-    Err(format!("askpad cannot use this certificate: {cause}"))
+    Err(unusable(cause))
 }

@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    request_panel::Section, response_panel::Shown, sent_panel::SentView, socket_panel::SocketView,
+    body_search::BodySearch, folded_body::FoldedBody, request_panel::Section,
+    response_panel::Shown, sent_panel::SentView, socket_panel::SocketView,
     stream_panel::StreamView, token_panel::Pending,
 };
 
@@ -40,7 +41,7 @@ pub enum ResponseState {
         since: Instant,
     },
     Failed(String),
-    /// Not sent, because of its variables.
+    /// Not sent until the user agrees, for example because a variable has no value.
     Blocked(Vec<Problem>),
     Done(Box<Shown>),
     Socket(Box<SocketView>),
@@ -230,7 +231,10 @@ pub struct Tab {
     /// Whether the last request had a token of OAuth 2.
     pub sent_token: bool,
     /// Why the JSON body is not valid. Updated when the body changes.
-    pub json_problem: Option<String>,
+    pub json_problem: Option<json::Problem>,
+    /// The search in the text of the body.
+    pub body_search: BodySearch,
+    pub folded_body: FoldedBody,
 }
 
 impl Tab {
@@ -253,6 +257,8 @@ impl Tab {
             sent_view: None,
             sent_token: false,
             json_problem: None,
+            body_search: BodySearch::default(),
+            folded_body: FoldedBody::default(),
         };
         tab.check_json();
         tab
@@ -449,12 +455,11 @@ impl Tab {
 
     pub fn check_json(&mut self) {
         self.json_problem = match &self.request.body {
-            Body::Json { text } if !text.trim().is_empty() => json::check_template(text).err(),
-            Body::GraphQl { variables, .. } if !variables.trim().is_empty() => {
-                json::check_template(variables).err()
-            }
-            _ => None,
-        };
+            Body::GraphQl { variables, .. } => Some(variables.as_str()),
+            body => body.json(),
+        }
+        .filter(|text| !text.trim().is_empty())
+        .and_then(|text| json::check_template(text).err());
     }
 }
 

@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     VERSION,
-    certificates::{Candidates, Identity},
+    certificates::{Candidates, Identity, Tls},
     cookies::Jar,
     decode,
     document::{Document, Syntax},
@@ -264,21 +264,17 @@ impl Clients {
             // `Trip::follow` does it.
             .redirect(Policy::none())
             .referer(false)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tls_danger_accept_invalid_certs(!options.verify_certificates);
-        if options.http1_only {
-            builder = builder.http1_only();
-        }
+            .connect_timeout(CONNECT_TIMEOUT);
         if let Some(jar) = jar {
             builder = builder.cookie_provider(Arc::clone(jar));
         }
-        if let Some(certificate) = certificate {
-            let tls = certificate.tls().map_err(|error| describe(&error))?;
-            builder = builder.identity(tls);
-        }
+        let tls = Tls {
+            verify_certificates: options.verify_certificates,
+            http1_only: options.http1_only,
+        };
         let client = self
             .proxy
-            .apply(builder)?
+            .apply(tls.apply(builder, certificate)?)?
             .build()
             .map_err(|error| describe(&error))?;
         self.lock().insert(options, client.clone());
@@ -888,7 +884,7 @@ fn read_body(bytes: Vec<u8>, mut truncated: bool, headers: &HeaderMap) -> Respon
     let text = if problem.is_some() || matches!(image, Some(Ok(_))) {
         None
     } else {
-        decode::text(&bytes, content_type, truncated).map(body_text)
+        decode::text(&bytes, content_type, truncated).map(|text| body_text(text, content_type))
     };
     if text.is_some() {
         image = None;
@@ -913,14 +909,15 @@ pub(crate) fn header_list(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn body_text(text: String) -> BodyText {
+pub fn body_text(text: String, content_type: Option<&str>) -> BodyText {
     if let Some(formatted) = crate::json::format(&text) {
         return BodyText {
             raw: Arc::new(Document::new(text, Syntax::Json)),
-            pretty: Arc::new(Document::new(formatted, Syntax::Json)),
+            pretty: Arc::new(Document::foldable(formatted, Syntax::Json)),
         };
     }
-    let raw = Arc::new(Document::new(text, Syntax::Plain));
+    let syntax = Syntax::of_content_type(content_type.unwrap_or_default());
+    let raw = Arc::new(Document::foldable(text, syntax));
     BodyText {
         pretty: Arc::clone(&raw),
         raw,

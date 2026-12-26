@@ -1,22 +1,26 @@
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use askpad::app::App;
+use askpad::{app::App, window_size::WindowSize};
 use askpad_core::{
     bundle::{Bundle, Encrypted, Item, Settings},
     key_store::{Failure, MemoryKeyStore},
     local::{LocalStore, PREFERENCES_FILE},
     model::{
         ApiKeyPlacement, Auth, Body, Capture, CaptureSource, Collection, Environment, Grant,
-        KeyValue, OAuth2, Part, PartValue, Request, Variable,
+        KeyValue, Message, OAuth2, Part, PartValue, Request, Variable,
     },
     storage::Store,
     sync::repository,
 };
-use eframe::egui::{Event, Key, Modifiers, ViewportEvent, ViewportId, accesskit::Role, pos2};
+use eframe::egui::{
+    Color32, Event, Id, Key, Modifiers, Rect, Shape, Vec2, ViewportEvent, ViewportId,
+    accesskit::Role, pos2, text::CCursor, vec2,
+};
 use egui_kittest::{
     Harness,
     kittest::{AccessKitNode, By, NodeT, Queryable},
@@ -97,9 +101,13 @@ fn harness_with_keys(dir: TempDir, keys: Arc<MemoryKeyStore>) -> TestHarness {
     harness
 }
 
+fn quit(harness: &mut TestHarness) {
+    eframe::App::on_exit(harness.state_mut().app.as_mut().unwrap(), None);
+}
+
 fn restart(mut harness: TestHarness) -> TestHarness {
+    quit(&mut harness);
     let state = harness.state_mut();
-    eframe::App::on_exit(state.app.as_mut().unwrap(), None);
     let dir = std::mem::replace(&mut state.dir, tempfile::tempdir().unwrap());
     let keys = Arc::clone(&state.keys);
     harness_with_keys(dir, keys)
@@ -325,6 +333,163 @@ fn every_editor_is_accessible() {
         request(&mut harness).body = body;
         harness.run();
     }
+}
+
+/// The rectangle of an editor of the body, with the part that is scrolled away.
+fn editor(harness: &TestHarness, name: &str) -> Rect {
+    let node = harness.get_by(|node| {
+        node.label().as_deref() == Some(name) && node.role() == Role::MultilineTextInput
+    });
+    node.rect()
+}
+
+/// The numbers that are drawn next to the lines of an editor, with their place and color.
+fn line_numbers(harness: &TestHarness, name: &str) -> Vec<(usize, Rect, Color32)> {
+    let editor = editor(harness, name);
+    let shapes = harness.output().shapes.iter();
+    let numbers = shapes.filter_map(|clipped| match &clipped.shape {
+        Shape::Text(text) if editor.contains_rect(text.visual_bounding_rect()) => {
+            let number = text.galley.text().parse().ok()?;
+            let color = text.galley.job.sections[0].format.color;
+            let rect = Rect::from_min_size(text.pos, text.galley.size());
+            rect.intersects(clipped.clip_rect)
+                .then_some((number, rect, color))
+        }
+        _ => None,
+    });
+    numbers.collect()
+}
+
+fn show_body(harness: &mut TestHarness, body: Body) {
+    let request = request(harness);
+    let is_new = matches!(request.body, Body::None);
+    let section = match body {
+        Body::WebSocket { .. } => "Messages",
+        _ => "Body",
+    };
+    request.body = body;
+    if is_new {
+        harness.run();
+        harness.get_by_label_contains(section).click();
+    }
+    harness.run();
+}
+
+#[test]
+fn every_text_body_has_line_numbers() {
+    let mut harness = harness();
+    let text = "a\n\nb".to_owned();
+    let numbers = |harness: &TestHarness, name: &str| -> Vec<_> {
+        let numbers = line_numbers(harness, name).into_iter();
+        numbers.map(|(number, ..)| number).collect()
+    };
+    for (names, body) in [
+        (vec!["JSON body"], Body::Json { text: text.clone() }),
+        (
+            vec!["Text body"],
+            Body::Text {
+                text: text.clone(),
+                content_type: String::new(),
+            },
+        ),
+        (
+            vec!["GraphQL query", "GraphQL variables"],
+            Body::GraphQl {
+                query: text.clone(),
+                variables: text.clone(),
+            },
+        ),
+    ] {
+        show_body(&mut harness, body);
+        for name in names {
+            assert_eq!(numbers(&harness, name), [1, 2, 3], "{name}");
+        }
+    }
+
+    request(&mut harness).body = Body::WebSocket {
+        messages: vec![Message {
+            text,
+            ..Message::default()
+        }],
+    };
+    harness.run();
+    assert_eq!(numbers(&harness, "Message"), [1, 2, 3]);
+}
+
+#[test]
+fn a_line_has_one_number_wherever_it_is() {
+    let mut harness = harness();
+    let mut show = |text: String| {
+        let content_type = String::new();
+        show_body(&mut harness, Body::Text { text, content_type });
+        line_numbers(&harness, "Text body")
+    };
+    assert_eq!(show(String::new()).len(), 1);
+    assert_eq!(show("one".into()).len(), 1);
+    assert_eq!(show("one\n".into()).len(), 2);
+
+    let numbers = show(format!("{}\nend", "long ".repeat(100)));
+    let [(1, first, _), (2, second, _)] = numbers[..] else {
+        panic!("{numbers:?}");
+    };
+    assert!(second.top() > first.top() + 3.0 * first.height());
+
+    // Only what is visible is drawn, and the space fits to the longest number.
+    let numbers = show(vec!["line"; 1_000].join("\n"));
+    assert!((20..100).contains(&numbers.len()), "{}", numbers.len());
+    assert_eq!(numbers[0].0, 1);
+    fill(&mut harness, "Text body", &vec!["line"; 1_000].join("\n"));
+    let numbers = line_numbers(&harness, "Text body");
+    let (last, rect, _) = numbers[numbers.len() - 1];
+    assert_eq!(last, 1_000);
+    assert!(numbers.len() < 100 && numbers[0].0 > 900);
+    let left = editor(&harness, "Text body").left();
+    assert!(rect.left() >= left + 5.0, "{rect:?} {left}");
+}
+
+#[test]
+fn line_numbers_are_not_a_part_of_the_text() {
+    let mut harness = harness();
+    let text = "{\n  \"a\": 1\n}";
+    show_body(&mut harness, Body::Json { text: text.into() });
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.step();
+    harness.event(Event::Copy);
+    harness.step();
+    assert_eq!(copied(&harness).as_deref(), Some(text));
+    assert_eq!(value_of(&harness, "JSON body"), text);
+}
+
+#[test]
+fn the_line_of_a_problem_is_marked() {
+    let mut harness = harness();
+    show_body(&mut harness, Body::Json { text: "{}".into() });
+    let colors = |harness: &TestHarness, name: &str| -> Vec<_> {
+        let numbers = line_numbers(harness, name).into_iter();
+        numbers.map(|(.., color)| color).collect()
+    };
+    let usual = colors(&harness, "JSON body")[0];
+    fill(&mut harness, "JSON body", "{\n  \"a\": 1,\n}\n");
+    harness.get_by_label_contains("Line 3: ");
+    let found = colors(&harness, "JSON body");
+    assert_eq!(found.len(), 4);
+    let marked: Vec<_> = (1..=4).filter(|line| found[line - 1] != usual).collect();
+    assert_eq!(marked, [3]);
+
+    fill(&mut harness, "JSON body", "{\n  \"a\": 1\n}\n");
+    assert_eq!(colors(&harness, "JSON body"), [usual; 4]);
+
+    let body = Body::GraphQl {
+        query: "{\n  me\n}".into(),
+        variables: String::new(),
+    };
+    show_body(&mut harness, body);
+    fill(&mut harness, "GraphQL variables", "{\n  1\n}");
+    assert_eq!(colors(&harness, "GraphQL query"), [usual; 3]);
+    let found = colors(&harness, "GraphQL variables");
+    assert!(found[0] == usual && found[1] != usual && found[2] == usual);
 }
 
 #[test]
@@ -879,6 +1044,62 @@ fn an_empty_variable_stops_the_request() {
 }
 
 #[test]
+fn malformed_json_is_only_sent_after_a_question() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let received = || {
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        let bodies = requests.into_iter().map(|request| request.body);
+        let bodies = bodies.map(|body| String::from_utf8(body).unwrap());
+        bodies.collect::<Vec<_>>()
+    };
+    let wrong = "[\n  1,,\n  2\n]";
+    *request(&mut harness) = Request {
+        method: "POST".into(),
+        url: server.uri(),
+        ..Request::default()
+    };
+    show_body(&mut harness, Body::Json { text: wrong.into() });
+    let warning = "The JSON body is not valid. Line 2: expected value";
+    for count in 0..2 {
+        click(&mut harness, "Send");
+        wait_for(&mut harness, warning);
+        assert_eq!(received(), vec![wrong; count]);
+        click(&mut harness, "Send anyway");
+        wait_for(&mut harness, "200 OK");
+        assert_eq!(received(), vec![wrong; count + 1]);
+    }
+    shortcut(&mut harness, Key::Enter);
+    wait_for(&mut harness, warning);
+    fill(&mut harness, "JSON body", "[1]");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(received()[2..], ["[1]"]);
+
+    // The note above the editor follows the content type.
+    let content_type = "text/plain".into();
+    let text = wrong.into();
+    show_body(&mut harness, Body::Text { text, content_type });
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(received()[3..], [wrong]);
+    assert!(harness.query_by_label("Line 2: expected value").is_none());
+    harness
+        .get_by(|node| {
+            node.role() == Role::TextInput && node.value().as_deref() == Some("text/plain")
+        })
+        .focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(Event::Paste("application/problem+json".into()));
+    harness.run();
+    harness.get_by_label("Line 2: expected value");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, warning);
+    assert_eq!(received().len(), 4);
+}
+
+#[test]
 fn variables_are_used_and_can_differ_per_environment() {
     let (runtime, server) = server(ResponseTemplate::new(200));
     let mut harness = harness();
@@ -941,6 +1162,28 @@ fn names_are_completed() {
     harness.event(Event::Text("e".into()));
     harness.run();
     assert_eq!(request(&mut harness).url, "https://{{host}}/{{host}}{{be");
+}
+
+/// Line numbers move the text to the right.
+#[test]
+fn names_are_completed_at_the_cursor_of_a_body() {
+    let mut harness = harness();
+    request(&mut harness).variables = vec![Variable::new("host", "y")];
+    let text = String::new();
+    show_body(&mut harness, Body::Json { text });
+    fill(&mut harness, "JSON body", "{\n  \"a\": ");
+    harness.event(Event::Text("{{ho".into()));
+    harness.run();
+    let numbers = line_numbers(&harness, "JSON body");
+    let (_, number, _) = numbers[1];
+    let name = harness.get_by_label_contains("host").rect();
+    assert!(name.top() > number.bottom() && name.top() < number.bottom() + 30.0);
+    // The name starts after nine characters.
+    let cursor = number.right() + 10.0 + 9.0 * number.width();
+    assert!((name.left() - cursor).abs() < 20.0, "{name:?} {cursor}");
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(value_of(&harness, "JSON body"), "{\n  \"a\": {{host}}");
 }
 
 #[test]
@@ -1266,6 +1509,94 @@ fn a_filter_shows_a_part_of_the_response() {
 
     click(&mut harness, "Raw");
     assert!(harness.query_by_label("Filter").is_none());
+}
+
+#[test]
+fn parts_of_a_response_can_be_folded() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string(ORDERS));
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+    click(&mut harness, "Fold ⏷");
+    click(&mut harness, "Fold all");
+    harness.get_by_label("{\n  \"orders\": [ … ] 2 items\n}");
+
+    // The value is still the one that was clicked.
+    let pos = point_in_body(&harness, "\"orders\"", 1);
+    press_secondary(&mut harness, pos + eframe::egui::Vec2::new(110.0, 0.0));
+    harness.get_by_label("$.orders");
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("Copy").click();
+    harness.step();
+    assert!(copied(&harness).unwrap().contains("123456789012345678901"));
+    harness.run();
+
+    shortcut(&mut harness, Key::F);
+    fill(&mut harness, "Find in the response", "ab");
+    harness.run();
+    harness.get_by_label_contains(
+        "    { … } 2 items\n    {\n      \"id\": 7,\n      \"note\": \"ab\"",
+    );
+    click(&mut harness, "Close search");
+    click(&mut harness, "Fold ⏷");
+    click(&mut harness, "Unfold all");
+    harness.get_by_label_contains("\"id\": 123456789012345678901");
+
+    click(&mut harness, "Filter");
+    fill(&mut harness, "Filter with a JSONPath", "$.orders[0]");
+    wait_for(&mut harness, "1 match");
+    click(&mut harness, "Fold line 1");
+    harness.get_by_label("{ … } 2 items");
+    click(&mut harness, "Close filter");
+
+    click(&mut harness, "Raw");
+    assert!(harness.query_by_label("Fold ⏷").is_none());
+    assert!(harness.query_by_label_contains("Fold line").is_none());
+}
+
+#[test]
+fn the_buttons_of_a_response_never_overlap() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string(ORDERS));
+    for (width, height) in [(720.0, 420.0), (1000.0, 760.0), (1200.0, 760.0)] {
+        let mut harness = harness();
+        harness.set_size(eframe::egui::Vec2::new(width, height));
+        harness.run();
+        request(&mut harness).url = server.uri();
+        click(&mut harness, "Send");
+        wait_for(&mut harness, "200 OK");
+        harness.run();
+        let names = ["Request", "Fold ⏷", "Value ⏷", "Filter", "Pretty", "Raw"];
+        let buttons = names.map(|name| harness.get_by_label(name).rect());
+        let body = harness.get_by_label_contains("\"orders\"").rect();
+        for (index, button) in buttons.iter().enumerate() {
+            let mut others = buttons[index + 1..].iter().chain([&body]);
+            assert!(
+                !others.any(|other| other.intersects(*button)),
+                "{width}: {buttons:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_yaml_response_can_be_folded() {
+    let body = "servers:\n- host: a.io\n  port: 80\nnotes: |\n  one\n\n  two\n";
+    let answer = ResponseTemplate::new(200).set_body_raw(body, "application/yaml");
+    let (_runtime, server) = server(answer);
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+    assert!(harness.query_by_label("Filter").is_none());
+    click(&mut harness, "Fold line 4");
+    harness.get_by_label("servers:\n- host: a.io\n  port: 80\nnotes: | … 3 lines\n");
+    click(&mut harness, "Fold ⏷");
+    click(&mut harness, "Fold all");
+    harness.get_by_label("servers: … 1 item\nnotes: | … 3 lines\n");
 }
 
 #[test]
@@ -1814,6 +2145,8 @@ fn the_sent_body_is_shown_in_every_window_size() {
     };
     harness.run();
     click(&mut harness, "Send");
+    // A string cannot have a line break.
+    click(&mut harness, "Send anyway");
     wait_for(&mut harness, "200 OK");
     click(&mut harness, "Request");
     let text = copy_with(&mut harness, "Copy the sent body");
@@ -2710,6 +3043,930 @@ fn the_response_can_be_searched() {
     assert!(harness.query_by_label("Find in the response").is_none());
 }
 
+/// Checks that a search marks these places of an editor, given in bytes, and the current one
+/// more strongly.
+fn assert_marks(harness: &TestHarness, name: &str, current: Range<usize>, others: &[Range<usize>]) {
+    let editor = editor(harness, name);
+    let shapes = || harness.output().shapes.iter().map(|clipped| &clipped.shape);
+    let (position, galley) = shapes()
+        .filter_map(|shape| match shape {
+            Shape::Text(text) if editor.contains(text.pos) => Some((text.pos, &text.galley)),
+            _ => None,
+        })
+        .max_by_key(|(_, galley)| galley.text().len())
+        .unwrap();
+    let text = galley.text();
+    let rect_of = |found: &Range<usize>| {
+        let place = |offset: usize| {
+            let characters = text[..offset].chars().count();
+            let place = galley.pos_from_cursor(CCursor::new(characters));
+            place.translate(position.to_vec2())
+        };
+        place(found.start).union(place(found.end))
+    };
+    let mut marks = shapes()
+        .filter_map(|shape| match shape {
+            Shape::Vec(shapes) => Some(shapes),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|shape| match shape {
+            Shape::Rect(shape) if editor.contains_rect(shape.rect) && shape.rect != editor => {
+                Some((shape.rect, shape.fill))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let strongest = marks.iter().map(|(_, color)| color.a()).max().unwrap();
+    let at = marks.iter().position(|(_, color)| color.a() == strongest);
+    assert_eq!(marks.remove(at.unwrap()).0, rect_of(&current));
+    assert!(marks.iter().all(|(_, color)| color.a() < strongest));
+    let marks: Vec<_> = marks.into_iter().map(|(rect, _)| rect).collect();
+    assert_eq!(marks, others.iter().map(rect_of).collect::<Vec<_>>());
+}
+
+fn search_body(harness: &mut TestHarness, editor: &str, text: &str) {
+    harness.get_by_label(editor).focus();
+    harness.run();
+    shortcut(harness, Key::F);
+    fill(harness, "Find in the body", text);
+}
+
+#[test]
+fn the_body_can_be_searched_with_the_keyboard() {
+    let mut harness = harness();
+    let text = "{\n  \"a\": \"Needle\",\n  \"b\": \"needle\",\n  \"c\": \"NEEDLE\"\n}";
+    show_body(&mut harness, Body::Json { text: text.into() });
+    shortcut(&mut harness, Key::F);
+    assert!(harness.query_by_label("Find in the body").is_none());
+
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    shortcut(&mut harness, Key::F);
+    harness.event(Event::Text("needle".into()));
+    harness.run();
+    harness.get_by_label("1 of 3");
+    let places: Vec<_> = [10, 27, 44].map(|start| start..start + 6).into();
+    for place in &places {
+        assert!(text[place.clone()].eq_ignore_ascii_case("needle"));
+    }
+    assert_marks(&harness, "JSON body", places[0].clone(), &places[1..]);
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("2 of 3");
+    let others = [places[0].clone(), places[2].clone()];
+    assert_marks(&harness, "JSON body", places[1].clone(), &others);
+    for _ in 0..2 {
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+        harness.run();
+    }
+    harness.get_by_label("3 of 3");
+    click(&mut harness, "Next");
+    harness.get_by_label("1 of 3");
+    click(&mut harness, "Previous");
+    click(&mut harness, "Previous");
+    harness.get_by_label("2 of 3");
+
+    // The shortcut still belongs to the body, and the user goes on typing at the match.
+    shortcut(&mut harness, Key::F);
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Find in the body").is_none());
+    assert_eq!(value_of(&harness, "JSON body"), text);
+    harness.event(Event::Text("!".into()));
+    harness.run();
+    let expected = text.replace("needle", "needle!");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+}
+
+#[test]
+fn a_search_that_finds_nothing_leaves_the_cursor() {
+    let mut harness = harness();
+    let content_type = String::new();
+    let text = "one two".to_owned();
+    show_body(&mut harness, Body::Text { text, content_type });
+    harness.get_by_label("Text body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    click(&mut harness, "Search the body");
+    harness.event(Event::Text("three".into()));
+    harness.run();
+    harness.get_by_label("Not found");
+    // The key that presses the button must not reach the text.
+    harness.get_by_label("Close search").focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("Find in the body").is_none());
+    harness.event(Event::Text("0".into()));
+    harness.run();
+    assert_eq!(value_of(&harness, "Text body"), "0one two");
+}
+
+#[test]
+fn a_search_follows_changes_of_the_body() {
+    let mut harness = harness();
+    let text = r#"{"a":"x","b":"x"}"#.to_owned();
+    show_body(&mut harness, Body::Json { text });
+    search_body(&mut harness, "JSON body", "x");
+    harness.get_by_label("1 of 2");
+    click(&mut harness, "Next");
+    harness.get_by_label("2 of 2");
+    click(&mut harness, "Format");
+    harness.get_by_label("2 of 2");
+    let text = value_of(&harness, "JSON body");
+    let places: Vec<_> = text.match_indices('x').map(|(at, _)| at..at + 1).collect();
+    assert_marks(&harness, "JSON body", places[1].clone(), &places[..1]);
+
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    harness.event(Event::Text("xx".into()));
+    harness.run();
+    harness.get_by_label("4 of 4");
+    fill(&mut harness, "JSON body", "{}");
+    harness.get_by_label("Not found");
+
+    // Another type of body starts without a search.
+    request(&mut harness).body = Body::Json { text: "x".into() };
+    harness.run();
+    harness.get_by_label("1 of 1");
+    click(&mut harness, "Body type");
+    click(&mut harness, "Text");
+    assert!(harness.query_by_label("Find in the body").is_none());
+}
+
+#[test]
+fn every_text_body_can_be_searched() {
+    let mut harness = harness();
+    let text = "find me".to_owned();
+    let content_type = String::new();
+    let body = Body::Text {
+        text: text.clone(),
+        content_type,
+    };
+    show_body(&mut harness, body);
+    search_body(&mut harness, "Text body", "ME");
+    assert_marks(&harness, "Text body", 5..7, &[]);
+
+    let body = Body::GraphQl {
+        query: text.clone(),
+        variables: "me me".into(),
+    };
+    show_body(&mut harness, body);
+    search_body(&mut harness, "GraphQL query", "me");
+    harness.get_by_label("1 of 1");
+    assert_marks(&harness, "GraphQL query", 5..7, &[]);
+    // The field with the cursor is searched, also with the button.
+    harness.get_by_label("GraphQL variables").focus();
+    harness.run();
+    click(&mut harness, "Search the body");
+    harness.event(Event::Text("me".into()));
+    harness.run();
+    harness.get_by_label_contains(" of 2");
+    let bar = harness.get_by_label("Find in the body").rect();
+    assert!(bar.top() > editor(&harness, "GraphQL query").top());
+
+    request(&mut harness).body = Body::WebSocket {
+        messages: vec![Message {
+            text,
+            ..Message::default()
+        }],
+    };
+    harness.run();
+    search_body(&mut harness, "Message", "me");
+    assert_marks(&harness, "Message", 5..7, &[]);
+}
+
+#[test]
+fn matches_are_marked_after_characters_of_any_size() {
+    let mut harness = harness();
+    let text = format!("👩‍💻 äöü 日本 Über\n{} über\n🎉Ü", "é ".repeat(200));
+    let places: Vec<_> = text
+        .char_indices()
+        .filter(|(_, character)| "üÜ".contains(*character))
+        .map(|(at, character)| at..at + character.len_utf8())
+        .collect();
+    let content_type = String::new();
+    show_body(&mut harness, Body::Text { text, content_type });
+    harness.get_by_label("Text body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    search_body(&mut harness, "Text body", "ü");
+    harness.get_by_label("1 of 4");
+    assert_marks(&harness, "Text body", places[0].clone(), &places[1..]);
+    click(&mut harness, "Previous");
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.event(Event::Text("!".into()));
+    harness.run();
+    assert!(value_of(&harness, "Text body").ends_with("🎉Ü!"));
+}
+
+/// Texts of this size have no colors.
+#[test]
+fn a_match_far_away_is_scrolled_into_view() {
+    let mut harness = harness();
+    let mut lines = vec!["a line that is a bit longer"; 12_000];
+    lines[9_000] = "needle";
+    lines[11_000] = "Needle";
+    let content_type = String::new();
+    let text = lines.join("\n");
+    assert!(text.len() > 300_000);
+    show_body(&mut harness, Body::Text { text, content_type });
+    let is_visible = |harness: &TestHarness, line: usize| {
+        let numbers = line_numbers(harness, "Text body");
+        let numbers: Vec<_> = numbers.into_iter().map(|(number, ..)| number).collect();
+        numbers.first().is_some_and(|first| *first < line)
+            && numbers.last().is_some_and(|last| *last > line)
+    };
+    click(&mut harness, "Search the body");
+    harness.event(Event::Text("needle".into()));
+    harness.run();
+    harness.get_by_label("1 of 2");
+    assert!(is_visible(&harness, 9_001));
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(is_visible(&harness, 11_001));
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(is_visible(&harness, 9_001));
+}
+
+#[test]
+fn the_cursor_decides_what_is_searched() {
+    let (_runtime, server) =
+        server(ResponseTemplate::new(200).set_body_raw("needle", "text/plain"));
+    let mut harness = harness();
+    let url = server.uri();
+    let text = "\"needle needle\"".to_owned();
+    show_body(&mut harness, Body::Json { text });
+    request(&mut harness).url = url;
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    search_body(&mut harness, "JSON body", "needle");
+    harness.get_by_label_contains(" of 2");
+    assert!(harness.query_by_label("Find in the response").is_none());
+
+    // The focus is in the bar, and the mouse does not take it away.
+    click(&mut harness, "Next");
+    shortcut(&mut harness, Key::F);
+    assert!(harness.query_by_label("Find in the response").is_none());
+
+    harness.get_by_label("URL").focus();
+    harness.run();
+    shortcut(&mut harness, Key::F);
+    harness.event(Event::Text("needle".into()));
+    harness.run();
+    harness.get_by_label("1 of 1");
+    harness.get_by_label("Find in the body");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Find in the response").is_none());
+    harness.get_by_label("Find in the body");
+}
+
+#[test]
+fn the_search_of_the_body_fits_into_narrow_windows() {
+    let text = "a ".repeat(6_000);
+    for width in [720.0, 960.0, 1_100.0] {
+        for (name, body) in [
+            ("JSON body", Body::Json { text: text.clone() }),
+            (
+                "Text body",
+                Body::Text {
+                    text: text.clone(),
+                    content_type: "text/plain".into(),
+                },
+            ),
+            (
+                "Message",
+                Body::WebSocket {
+                    messages: vec![Message {
+                        text: text.clone(),
+                        ..Message::default()
+                    }],
+                },
+            ),
+        ] {
+            let mut harness = harness();
+            harness.set_size([width, 800.0].into());
+            show_body(&mut harness, body);
+            let usual = editor(&harness, name);
+            click(&mut harness, "Search the body");
+            harness.event(Event::Text("a".into()));
+            harness.run();
+            harness.get_by_label("1 of 6000");
+            let now = editor(&harness, name);
+            assert_eq!(now.x_range(), usual.x_range(), "{name} {width}");
+            for label in ["Search the body", "Find in the body", "Close search"] {
+                let rect = harness.get_by_label(label).rect();
+                assert!(rect.right() <= now.right(), "{name} {width} {label}");
+            }
+            assert!(harness.get_by_label("Find in the body").rect().width() > 60.0);
+            harness.set_size([240.0, 140.0].into());
+            harness.run();
+        }
+    }
+}
+
+fn json_text() -> String {
+    let text = r#"{"first":{"name":"👩‍💻 Zoë","ids":[1,2]},"last":[{"id":"{{id}}"}]}"#;
+    askpad_core::json::format(text).unwrap()
+}
+
+/// What an editor shows, with the summaries of the folded parts.
+fn shown_in(harness: &TestHarness, name: &str) -> String {
+    let editor = editor(harness, name);
+    let shapes = harness.output().shapes.iter();
+    let texts: Vec<_> = shapes
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if editor.intersects(text.visual_bounding_rect()) => Some(text),
+            _ => None,
+        })
+        .collect();
+    let whole = value_of(harness, name);
+    let body = texts.iter().find(|text| text.galley.text() == whole);
+    let body = body.expect("the editor draws its text");
+    let mut shown = String::new();
+    let mut characters = whole.chars();
+    for row in &body.galley.rows {
+        let count = row.char_count_including_newline().0;
+        let text: String = characters.by_ref().take(count).collect();
+        if row.height() == 0.0 {
+            continue;
+        }
+        shown.push_str(text.trim_end_matches('\n'));
+        let place = body.pos + row.rect().right_top().to_vec2();
+        let summary = texts
+            .iter()
+            .find(|text| text.galley.text().starts_with(" … ") && text.pos.distance(place) < 1.0);
+        if let Some(summary) = summary {
+            shown.push_str(summary.galley.text());
+        }
+        if row.ends_with_newline {
+            shown.push('\n');
+        }
+    }
+    let ends_hidden = body.galley.rows.last().unwrap().height() == 0.0;
+    shown.truncate(shown.len() - usize::from(ends_hidden && shown.ends_with('\n')));
+    shown
+}
+
+fn fold_all(harness: &mut TestHarness, editor: &str) {
+    click(harness, &format!("Fold: {editor}"));
+    click(harness, "Fold all");
+}
+
+fn press(harness: &mut TestHarness, key: Key) {
+    harness.key_press(key);
+    harness.run();
+}
+
+fn type_text(harness: &mut TestHarness, text: &str) {
+    harness.event(Event::Text(text.into()));
+    harness.run();
+}
+
+const FOLDED: &str = "{\n  \"first\": { … } 2 items\n  \"last\": [ … ] 1 item\n}";
+
+#[test]
+fn a_folded_body_is_sent_saved_and_copied_as_a_whole() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness_with_tabs(&["Users"]);
+    request(&mut harness).url = server.uri();
+    request(&mut harness).method = "POST".into();
+    let text = json_text().replace("{{id}}", "7");
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    assert_eq!(shown_in(&harness, "JSON body"), text);
+    fold_all(&mut harness, "JSON body");
+    assert_eq!(shown_in(&harness, "JSON body"), FOLDED);
+    assert_eq!(value_of(&harness, "JSON body"), text);
+    let numbers = line_numbers(&harness, "JSON body").into_iter();
+    let numbers: Vec<_> = numbers.map(|(number, ..)| number).collect();
+    assert_eq!(numbers, [1, 2, 9, 14]);
+
+    shortcut(&mut harness, Key::S);
+    let saved = collection(&harness, "api");
+    let saved = saved.request("users.json".as_ref()).unwrap();
+    assert_eq!(saved.value.body, Body::Json { text: text.clone() });
+    shortcut(&mut harness, Key::Enter);
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(String::from_utf8_lossy(&received[0].body), text);
+    assert_eq!(shown_in(&harness, "JSON body"), FOLDED);
+
+    // Also if the end of the text is hidden.
+    for is_root_folded in [false, true] {
+        if is_root_folded {
+            click(&mut harness, "Fold line 1 of the body");
+            assert_eq!(shown_in(&harness, "JSON body"), "{ … } 2 items");
+        }
+        harness.get_by_label("JSON body").focus();
+        harness.run();
+        shortcut(&mut harness, Key::A);
+        harness.event(Event::Copy);
+        harness.step();
+        assert_eq!(copied(&harness).as_deref(), Some(text.as_str()));
+    }
+}
+
+#[test]
+fn a_body_can_be_edited_while_parts_are_folded() {
+    let mut harness = harness();
+    let text = json_text();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    fold_all(&mut harness, "JSON body");
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+
+    // The arrow keys jump over what is hidden, and keep their column.
+    press(&mut harness, Key::ArrowDown);
+    press(&mut harness, Key::ArrowRight);
+    press(&mut harness, Key::ArrowRight);
+    press(&mut harness, Key::ArrowDown);
+    type_text(&mut harness, "|");
+    let expected = text.replace("  \"last\"", "  |\"last\"");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+    press(&mut harness, Key::Backspace);
+    press(&mut harness, Key::ArrowUp);
+    type_text(&mut harness, "|");
+    let expected = text.replace("  \"first\"", "  |\"first\"");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+    press(&mut harness, Key::Backspace);
+    press(&mut harness, Key::End);
+    press(&mut harness, Key::ArrowRight);
+    type_text(&mut harness, "|");
+    let expected = text.replace("  \"last\"", "|  \"last\"");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+    press(&mut harness, Key::Backspace);
+    press(&mut harness, Key::ArrowLeft);
+    type_text(&mut harness, " ");
+    let expected = text.replace("\"first\": {", "\"first\": { ");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+    press(&mut harness, Key::Backspace);
+    assert_eq!(value_of(&harness, "JSON body"), text);
+    assert_eq!(shown_in(&harness, "JSON body"), FOLDED);
+
+    // New lines above keep both parts folded.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    press(&mut harness, Key::End);
+    harness.event(Event::Paste("\n\n  \"new\": 1,".into()));
+    harness.run();
+    let shown = FOLDED.replacen("{\n", "{\n\n  \"new\": 1,\n", 1);
+    assert_eq!(shown_in(&harness, "JSON body"), shown);
+    let with_new = text.replacen("{\n", "{\n\n  \"new\": 1,\n", 1);
+    assert_eq!(value_of(&harness, "JSON body"), with_new);
+
+    // Undoing brings back the whole text, also after a selection over a folded part.
+    shortcut(&mut harness, Key::A);
+    press(&mut harness, Key::Delete);
+    assert_eq!(value_of(&harness, "JSON body"), "");
+    shortcut(&mut harness, Key::Z);
+    assert_eq!(value_of(&harness, "JSON body"), with_new);
+}
+
+#[test]
+fn a_change_next_to_hidden_lines_is_shown() {
+    let text = json_text();
+    let first_open = text.split("\"last\"").next().unwrap().to_owned();
+    for (keys, change, expected) in [
+        // At the end of the line that is left of the part.
+        (
+            &[Key::ArrowDown, Key::End][..],
+            Key::Enter,
+            first_open.replace("\"first\": {", "\"first\": {\n"),
+        ),
+        (
+            &[Key::ArrowDown, Key::End],
+            Key::Delete,
+            first_open.replace("\"first\": {\n", "\"first\": {"),
+        ),
+    ] {
+        let mut harness = harness();
+        show_body(&mut harness, Body::Json { text: text.clone() });
+        fold_all(&mut harness, "JSON body");
+        harness.get_by_label("JSON body").focus();
+        harness.run();
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+        harness.run();
+        for key in keys {
+            press(&mut harness, *key);
+        }
+        press(&mut harness, change);
+        assert!(value_of(&harness, "JSON body").starts_with(&expected));
+        // The list inside is still folded.
+        let ids = expected.find("[\n").unwrap()..=expected.find(']').unwrap();
+        let mut expected = expected;
+        expected.replace_range(ids, "[ … ] 2 items");
+        let shown = shown_in(&harness, "JSON body");
+        assert!(shown.starts_with(&expected), "{change:?}: {shown}");
+        assert!(shown.ends_with("\"last\": [ … ] 1 item\n}"), "{shown}");
+    }
+}
+
+/// The end of the part moves into a line that has more, so it cannot be hidden any longer.
+#[test]
+fn a_line_below_hidden_lines_can_be_joined_with_them() {
+    let mut harness = harness();
+    let text = json_text();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    fold_all(&mut harness, "JSON body");
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    for key in [Key::ArrowDown, Key::ArrowDown, Key::Home, Key::Backspace] {
+        press(&mut harness, key);
+    }
+    let shown = "{\n  \"first\": { … 2 items\n  },  \"last\": [ … ] 1 item\n}";
+    assert_eq!(shown_in(&harness, "JSON body"), shown);
+    let joined = text.replace("  },\n", "  },");
+    assert_eq!(value_of(&harness, "JSON body"), joined);
+}
+
+/// Goes to random places of a text with random folded parts.
+#[test]
+fn the_cursor_is_never_in_a_hidden_line() {
+    let mut harness = harness();
+    let text = json_text();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    let mut seed = 7_u32;
+    let mut random = |count: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % count
+    };
+    let keys = [
+        Key::ArrowDown,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+        Key::Home,
+        Key::End,
+    ];
+    for step in 0..80 {
+        let line = [1, 2, 4, 9, 10][random(5)];
+        let arrow = format!("line {line} of the body");
+        let arrow = harness.query_by_label_contains(&arrow);
+        if let Some(arrow) = arrow.filter(|_| step % 3 == 0) {
+            arrow.click();
+            harness.run();
+        }
+        let modifiers = [Modifiers::NONE, Modifiers::NONE, Modifiers::COMMAND][random(3)];
+        harness.key_press_modifiers(modifiers, keys[random(keys.len())]);
+        harness.run();
+        let before = shown_in(&harness, "JSON body");
+        type_text(&mut harness, "|");
+        assert_eq!(value_of(&harness, "JSON body").replace('|', ""), text);
+        let shown = shown_in(&harness, "JSON body");
+        assert!(shown.contains('|'), "{step}: {shown}");
+        press(&mut harness, Key::Backspace);
+        assert_eq!(shown_in(&harness, "JSON body"), before, "{step}");
+        assert_eq!(value_of(&harness, "JSON body"), text);
+    }
+}
+
+#[test]
+fn a_body_is_folded_with_the_keyboard_only() {
+    let mut harness = harness();
+    let text = json_text();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    press(&mut harness, Key::Escape);
+    let arrow = "Fold line 4 of the body";
+    for _ in 0..3 {
+        if harness.get_by_label(arrow).is_focused() {
+            break;
+        }
+        press(&mut harness, Key::Tab);
+    }
+    press(&mut harness, Key::Space);
+    let shown = shown_in(&harness, "JSON body");
+    assert!(shown.contains("\"ids\": [ … ] 2 items\n  },"), "{shown}");
+    assert!(
+        harness
+            .get_by_label("Unfold line 4 of the body")
+            .is_focused()
+    );
+    press(&mut harness, Key::Enter);
+    assert_eq!(shown_in(&harness, "JSON body"), text);
+}
+
+#[test]
+fn a_selection_can_go_over_a_folded_part() {
+    let mut harness = harness();
+    let text = json_text();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    fold_all(&mut harness, "JSON body");
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    press(&mut harness, Key::ArrowDown);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    harness.run();
+    harness.event(Event::Copy);
+    harness.step();
+    let start = text.find("  \"first\"").unwrap();
+    let end = text.find("  \"last\"").unwrap();
+    assert_eq!(copied(&harness).as_deref(), Some(&text[start..end]));
+    harness.event(Event::Cut);
+    harness.run();
+    let rest = format!("{}{}", &text[..start], &text[end..]);
+    assert_eq!(value_of(&harness, "JSON body"), rest);
+    assert_eq!(
+        shown_in(&harness, "JSON body"),
+        "{\n  \"last\": [ … ] 1 item\n}"
+    );
+}
+
+#[test]
+fn a_search_opens_the_folded_parts_of_a_body() {
+    let mut harness = harness();
+    let text = "{\n  \"a\": [\n    \"me me\"\n  ],\n  \"b\": \"me\"\n}".to_owned();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    fold_all(&mut harness, "JSON body");
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowDown);
+    harness.run();
+    press(&mut harness, Key::ArrowUp);
+    press(&mut harness, Key::Home);
+    shortcut(&mut harness, Key::F);
+    type_text(&mut harness, "me");
+    harness.get_by_label("3 of 3");
+    let folded = "{\n  \"a\": [ … ] 1 item\n  \"b\": \"me\"\n}";
+    assert_eq!(shown_in(&harness, "JSON body"), folded);
+    click(&mut harness, "Previous");
+    harness.get_by_label("2 of 3");
+    assert_eq!(shown_in(&harness, "JSON body"), text);
+    let place = |number: usize| {
+        let (start, found) = text.match_indices("me").nth(number).unwrap();
+        start..start + found.len()
+    };
+    assert_marks(&harness, "JSON body", place(1), &[place(0), place(2)]);
+    press(&mut harness, Key::Escape);
+    type_text(&mut harness, "|");
+    assert!(value_of(&harness, "JSON body").contains("\"me me|\""));
+}
+
+#[test]
+fn a_folded_body_follows_every_change() {
+    let mut harness = harness_with_tabs(&["One", "Two"]);
+    let json = |text: &str| Body::Json { text: text.into() };
+    show_body(&mut harness, json("{\n\"two\": 2}"));
+    click(&mut harness, "Fold line 1 of the body");
+    click(&mut harness, "Tab One");
+    show_body(&mut harness, json("{\n\"one\": 1\n}"));
+    assert_eq!(shown_in(&harness, "JSON body"), "{\n\"one\": 1\n}");
+    click(&mut harness, "Tab Two");
+    assert_eq!(shown_in(&harness, "JSON body"), "{ … } 1 item");
+
+    click(&mut harness, "Format");
+    assert_eq!(shown_in(&harness, "JSON body"), "{\n  \"two\": 2\n}");
+    click(&mut harness, "Fold line 1 of the body");
+    show_body(&mut harness, json("[\né]"));
+    assert_eq!(shown_in(&harness, "JSON body"), "[\né]");
+    show_body(&mut harness, json("{\n\"two\": 2\n}"));
+    click(&mut harness, "Fold line 1 of the body");
+    click(&mut harness, "Body type");
+    click(&mut harness, "Text");
+    assert_eq!(shown_in(&harness, "Text body"), "{\n\"two\": 2\n}");
+    click(&mut harness, "Body type");
+    click(&mut harness, "JSON");
+    assert_eq!(shown_in(&harness, "JSON body"), "{\n\"two\": 2\n}");
+}
+
+#[test]
+fn a_yaml_text_can_be_folded() {
+    let mut harness = harness();
+    let text = "a:\n  - b\n  - ü\nc: |\n  one\n".to_owned();
+    let show = |harness: &mut TestHarness, content_type: &str| {
+        let content_type = content_type.to_owned();
+        let text = text.clone();
+        show_body(harness, Body::Text { text, content_type });
+    };
+    show(&mut harness, "text/plain");
+    assert!(harness.query_by_label("Fold: Text body").is_none());
+    show(&mut harness, "application/yaml");
+    fold_all(&mut harness, "Text body");
+    assert_eq!(
+        shown_in(&harness, "Text body"),
+        "a: … 2 items\nc: | … 1 line\n"
+    );
+    click(&mut harness, "Fold: Text body");
+    click(&mut harness, "Unfold all");
+    assert_eq!(shown_in(&harness, "Text body"), text);
+    fold_all(&mut harness, "Text body");
+    show(&mut harness, "text/plain");
+    assert_eq!(shown_in(&harness, "Text body"), text);
+}
+
+#[test]
+fn messages_and_variables_of_graphql_can_be_folded() {
+    let mut harness = harness();
+    let message = |text: &str| Message {
+        text: text.into(),
+        ..Message::default()
+    };
+    let messages = ["{\n\"a\": 1\n}", "[\n2\n]", "no\n"].map(message).into();
+    show_body(&mut harness, Body::WebSocket { messages });
+    click(&mut harness, "Fold line 1 of the body");
+    assert_eq!(shown_in(&harness, "Message"), "{ … } 1 item");
+    click(&mut harness, "Message 2");
+    assert_eq!(shown_in(&harness, "Message"), "[\n2\n]");
+    click(&mut harness, "Fold line 1 of the body");
+    click(&mut harness, "Remove message");
+    assert_eq!(shown_in(&harness, "Message"), "no\n");
+    assert!(harness.query_by_label("Fold: Message").is_none());
+
+    show_body(
+        &mut harness,
+        Body::GraphQl {
+            query: "{\n  me\n}".into(),
+            variables: "{\n  \"id\": 1\n}".into(),
+        },
+    );
+    click(&mut harness, "Fold line 1 of the body");
+    assert_eq!(shown_in(&harness, "GraphQL variables"), "{ … } 1 item");
+    assert_eq!(shown_in(&harness, "GraphQL query"), "{\n  me\n}");
+}
+
+#[test]
+fn damaged_json_is_folded_and_its_problem_stays_marked() {
+    let mut harness = harness();
+    show_body(&mut harness, Body::Json { text: "x".into() });
+    let button = harness.get_by_label("Fold: JSON body");
+    assert!(button.accesskit_node().is_disabled());
+    let text = "[\n  [\n    1,\n  ],\n  {{id}}\n";
+    fill(&mut harness, "JSON body", text);
+    harness.get_by_label_contains("Line 4: ");
+    let color_of = |harness: &TestHarness, line: usize| {
+        let mut numbers = line_numbers(harness, "JSON body").into_iter();
+        numbers.find(|(number, ..)| *number == line).unwrap().2
+    };
+    let usual = color_of(&harness, 1);
+    assert_ne!(color_of(&harness, 4), usual);
+    assert_eq!(color_of(&harness, 2), usual);
+    click(&mut harness, "Fold line 2 of the body");
+    assert_ne!(color_of(&harness, 2), usual);
+    assert_eq!(color_of(&harness, 5), usual);
+}
+
+#[test]
+fn folding_all_keeps_the_top_of_a_long_body() {
+    let mut harness = harness();
+    let item = |id: usize| {
+        format!(
+            "  {{\n    \"id\": {id},\n    \"long\": \"{}\"\n  }}",
+            "x ".repeat(100)
+        )
+    };
+    let items: Vec<_> = (0..120).map(item).collect();
+    let text = format!("[\n{}\n]", items.join(",\n"));
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    for _ in 0..90 {
+        harness.key_press(Key::ArrowDown);
+        harness.step();
+    }
+    harness.run();
+    let first = |harness: &TestHarness| line_numbers(harness, "JSON body")[0].0;
+    let top = first(&harness);
+    assert!(top > 10, "{top}");
+    fold_all(&mut harness, "JSON body");
+    let folded = first(&harness);
+    // An item has four lines, and a line that ends at the edge counts too.
+    assert!((top - 8..=top + 1).contains(&folded), "{top} {folded}");
+    click(&mut harness, "Fold: JSON body");
+    click(&mut harness, "Unfold all");
+    let opened = first(&harness);
+    assert!(folded.abs_diff(opened) <= 1, "{folded} {opened}");
+    assert_eq!(value_of(&harness, "JSON body"), text);
+}
+
+/// Run with: `cargo test --release --test app -- --ignored --nocapture folded_body`
+#[test]
+#[ignore = "measures time, needs a release build"]
+fn a_large_folded_body_is_not_slower() {
+    let frames = |harness: &mut TestHarness, action: &dyn Fn(&mut TestHarness)| {
+        let mut frames: Vec<_> = (0..30)
+            .map(|_| {
+                action(harness);
+                let start = Instant::now();
+                harness.step();
+                start.elapsed()
+            })
+            .collect();
+        frames.sort();
+        frames[15]
+    };
+    let still = |_: &mut TestHarness| {};
+    let typing = |harness: &mut TestHarness| harness.event(Event::Text("x".into()));
+    for count in [6_000, 20_000] {
+        let item = |id: usize| format!("  {{\n    \"id\": {id},\n    \"name\": \"Üser\"\n  }}");
+        let items: Vec<_> = (0..count).map(item).collect();
+        let text = format!("[\n{}\n]", items.join(",\n"));
+        let bytes = text.len();
+        let mut harness = harness();
+        // Without folding.
+        let content_type = "text/plain".to_owned();
+        let plain = Body::Text {
+            text: text.clone(),
+            content_type,
+        };
+        show_body(&mut harness, plain);
+        harness.get_by_label("Text body").focus();
+        harness.run();
+        let plain = [frames(&mut harness, &still), frames(&mut harness, &typing)];
+        show_body(&mut harness, Body::Json { text });
+        harness.get_by_label("JSON body").focus();
+        harness.run();
+        let open = [frames(&mut harness, &still), frames(&mut harness, &typing)];
+        fold_all(&mut harness, "JSON body");
+        harness.get_by_label("JSON body").focus();
+        harness.run();
+        let folded = [frames(&mut harness, &still), frames(&mut harness, &typing)];
+        println!("{bytes} bytes, still and typing: {plain:?}, {open:?}, folded {folded:?}");
+        for (folded, plain) in folded.into_iter().zip(plain) {
+            assert!(folded < plain * 2 + Duration::from_millis(16));
+        }
+    }
+}
+
+/// Run with: `cargo test --release --test app -- --ignored --nocapture large_body`
+#[test]
+#[ignore = "measures time, needs a release build"]
+fn a_search_in_a_large_body_stays_usable() {
+    let mut harness = harness();
+    let lines = (0..).map(|id| format!("  {{ \"id\": {id}, \"name\": \"Üser {id} 日本\" }},\n"));
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&line);
+        if text.len() > 1_000_000 {
+            break;
+        }
+    }
+    show_body(&mut harness, Body::Json { text });
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    let median = |harness: &mut TestHarness, event: fn(&mut TestHarness)| {
+        let mut frames: Vec<_> = (0..40)
+            .map(|_| {
+                event(harness);
+                let start = Instant::now();
+                harness.step();
+                start.elapsed()
+            })
+            .collect();
+        frames.sort();
+        frames[frames.len() / 2]
+    };
+    let nothing = |_: &mut TestHarness| {};
+    let typing = |harness: &mut TestHarness| harness.event(Event::Text("x".into()));
+    let closed = [median(&mut harness, nothing), median(&mut harness, typing)];
+
+    shortcut(&mut harness, Key::F);
+    let start = Instant::now();
+    harness.event(Event::Text("üser".into()));
+    harness.step();
+    let first = start.elapsed();
+    harness.get_by_label_contains("of 10000+");
+    // Without the release of the key, which would be another frame.
+    let next = median(&mut harness, |harness| {
+        harness.event(Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+    });
+    let open = median(&mut harness, nothing);
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    let open = [open, median(&mut harness, typing)];
+    println!("closed {closed:?}, open {open:?}, first search {first:?}, next {next:?}");
+    for (closed, open) in closed.into_iter().zip(open) {
+        assert!(open < closed + Duration::from_millis(16));
+    }
+    assert!(next < closed[0] + Duration::from_millis(16));
+}
+
 #[test]
 fn a_request_is_found_by_its_name() {
     let mut harness = harness();
@@ -2736,6 +3993,72 @@ fn a_request_is_found_by_its_name() {
     harness.run();
     assert!(harness.query_by_label("Find a request").is_none());
     assert_eq!(request(&mut harness).name, "Ping");
+}
+
+fn height_of_window(harness: &TestHarness, name: &str) -> f32 {
+    let rect = harness
+        .ctx
+        .memory(|memory| memory.area_rect(Id::unique(name)));
+    rect.unwrap().height()
+}
+
+#[test]
+fn the_search_for_requests_keeps_its_size() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Shop");
+    let mut store = collection(&harness, "shop");
+    for number in 0..30 {
+        let request = Request {
+            name: format!("Order {number}"),
+            ..Request::default()
+        };
+        store.create_request(Path::new(""), &request).unwrap();
+    }
+    harness.event(Event::WindowFocused(true));
+    harness.run();
+
+    shortcut(&mut harness, Key::K);
+    let height = height_of_window(&harness, "quick-open");
+    assert!(height > 440.0, "{height}");
+    let assert_same = |harness: &TestHarness| {
+        let current = height_of_window(harness, "quick-open");
+        assert!((current - height).abs() < 1.0, "{current} after {height}");
+    };
+    fill(&mut harness, "Find a request", "zzz");
+    harness.get_by_label("Nothing found");
+    assert_same(&harness);
+    fill(&mut harness, "Find a request", "order");
+    assert_same(&harness);
+
+    fill(&mut harness, "Find a request", "zzz");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Find a request").is_none());
+    shortcut(&mut harness, Key::K);
+    assert_same(&harness);
+}
+
+#[test]
+fn the_search_for_requests_fits_into_the_smallest_window() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Shop");
+    for _ in 0..4 {
+        for name in ["List orders", "Create order", "Ping", "Pong"] {
+            create_request(&mut harness, "Shop", name);
+        }
+    }
+    // With a size of 200%, only half of the points are left.
+    for size in [vec2(720.0, 420.0), vec2(360.0, 210.0)] {
+        harness.set_size(size);
+        shortcut(&mut harness, Key::K);
+        let id = Id::unique("quick-open");
+        let rect = harness.ctx.memory(|memory| memory.area_rect(id)).unwrap();
+        let screen = harness.ctx.content_rect();
+        assert!(screen.contains_rect(rect), "{rect} in {screen}");
+        assert!(rect.height() > size.y / 2.0, "{rect}");
+        harness.key_press(Key::Escape);
+        harness.run();
+    }
 }
 
 #[test]
@@ -2779,6 +4102,91 @@ fn the_theme_and_the_size_are_kept() {
 }
 
 /// Starts the app again with the server in the place of GitHub, and opens "About…".
+fn preferences(harness: &TestHarness) -> serde_json::Value {
+    let path = harness.state().dir.path().join("local/preferences.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The size with which the next window is created. The one of the tests does not use it.
+fn next_size(harness: &TestHarness) -> Vec2 {
+    let dir = harness.state().dir.path().join("local");
+    let local = LocalStore::new(&dir, harness.state().keys.clone()).unwrap();
+    WindowSize::read(&local).builder().inner_size.unwrap()
+}
+
+#[test]
+fn the_size_of_the_window_is_kept() {
+    let mut harness = harness();
+    assert_eq!(next_size(&harness), vec2(1200.0, 760.0));
+    harness.set_size(vec2(900.0, 600.0));
+    let start = Instant::now();
+    while next_size(&harness) != vec2(900.0, 600.0) {
+        assert!(start.elapsed() < Duration::from_secs(15), "not saved");
+        harness.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Size");
+    click(&mut harness, "150%");
+    harness.set_size(vec2(640.0, 440.0));
+    harness.run_steps(5);
+    quit(&mut harness);
+    assert_eq!(next_size(&harness), vec2(960.0, 660.0));
+
+    let root = harness.input_mut().viewports.get_mut(&ViewportId::ROOT);
+    root.unwrap().maximized = Some(true);
+    harness.set_size(vec2(1280.0, 720.0));
+    harness.run_steps(5);
+    quit(&mut harness);
+    assert_eq!(next_size(&harness), vec2(960.0, 660.0));
+    assert_eq!(preferences(&harness)["window"]["is_maximized"], true);
+}
+
+#[test]
+fn a_damaged_size_of_the_window_loses_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = LocalStore::new(&dir.path().join("local"), Arc::<MemoryKeyStore>::default());
+    let basics = serde_json::json!({
+        "preferences": { "theme": "light", "size": 125, "built_ins": false },
+        "window": "large",
+        "collections": [],
+        "collections_dir": dir.path().join("collections"),
+        "closed": [dir.path().join("collections/old")],
+    });
+    local
+        .unwrap()
+        .save_plain(PREFERENCES_FILE, &basics)
+        .unwrap();
+
+    let mut harness = harness_in(dir);
+    assert!(!harness.ctx.global_style().visuals.dark_mode);
+    harness.set_size(vec2(800.0, 500.0));
+    harness.run_steps(5);
+    quit(&mut harness);
+    assert_eq!(next_size(&harness), vec2(1000.0, 625.0));
+    let saved = preferences(&harness);
+    for name in ["preferences", "collections", "collections_dir", "closed"] {
+        assert_eq!(saved[name], basics[name], "{name}");
+    }
+}
+
+#[test]
+fn the_size_of_the_window_is_kept_without_the_password() {
+    let mut harness = harness();
+    create_collection(&mut harness, "Shop");
+    set_password(&mut harness);
+    let mut harness = restart(harness);
+    harness.get_by_label("Quit");
+    let before = preferences(&harness);
+    assert_eq!(before["collections"].as_array().unwrap().len(), 1);
+    harness.set_size(vec2(900.0, 600.0));
+    harness.run_steps(5);
+    quit(&mut harness);
+    assert_eq!(next_size(&harness), vec2(900.0, 600.0));
+    assert_eq!(preferences(&harness)["collections"], before["collections"]);
+}
+
 fn open_about(harness: &mut TestHarness, server: &MockServer) {
     let state = harness.state_mut();
     state.releases = server.uri();
@@ -3679,6 +5087,195 @@ fn the_folder_decides_which_collections_are_listed() {
     harness.event(Event::WindowFocused(true));
     harness.run();
     assert!(harness.query_by_label("first").is_none());
+}
+
+/// The names of these rows from top to bottom.
+fn in_order(harness: &TestHarness, names: &[&str]) -> Vec<String> {
+    let mut names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+    names.sort_by_key(|name| harness.get_by_label(name).rect().top() as i32);
+    names
+}
+
+#[test]
+fn collections_are_sorted_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("collections");
+    let create = |folder: &Path, name| {
+        let store = Store::create(folder, &Collection::new(name)).unwrap();
+        store.root().to_owned()
+    };
+    let zeta = create(&folder, "Zeta");
+    let old = [
+        zeta.clone(),
+        create(&folder, "alpha"),
+        create(&folder, "Beta"),
+    ];
+    let keys = Arc::new(MemoryKeyStore::default());
+    let local = LocalStore::new(&dir.path().join("local"), keys).unwrap();
+    let basics = serde_json::json!({ "collections_dir": folder, "collections": old });
+    local.save_plain(PREFERENCES_FILE, &basics).unwrap();
+    let mut harness = harness_in(dir);
+    let names = ["Zeta", "Beta", "alpha"];
+    assert_eq!(in_order(&harness, &names), ["alpha", "Beta", "Zeta"]);
+
+    // New, opened from another place, and found in the folder.
+    create_second(&mut harness);
+    let outside = create(&harness.state().dir.path().join("outside"), "Gamma");
+    let app = harness.state_mut().app.as_mut().unwrap();
+    app.import(&outside);
+    create(&folder, "delta");
+    focus_window(&mut harness);
+    let names = ["second", "Zeta", "Gamma", "delta", "Beta", "alpha"];
+    let sorted = ["alpha", "Beta", "delta", "Gamma", "second", "Zeta"];
+    assert_eq!(in_order(&harness, &names), sorted);
+
+    // Another program changes a name.
+    let mut store = Store::load(&zeta).unwrap();
+    store
+        .update_collection(|collection| collection.name = "able".into())
+        .unwrap();
+    focus_window(&mut harness);
+    let names = ["second", "alpha", "able"];
+    assert_eq!(in_order(&harness, &names), ["able", "alpha", "second"]);
+
+    let harness = restart(harness);
+    assert_eq!(in_order(&harness, &names), ["able", "alpha", "second"]);
+}
+
+#[test]
+fn a_renamed_collection_moves_and_keeps_its_requests() {
+    let mut harness = harness();
+    create_collection(&mut harness, "alpha");
+    create_request(&mut harness, "alpha", "One");
+    create_second(&mut harness);
+    choose(&mut harness, "alpha", "Rename…");
+    fill(&mut harness, "Name", "Zulu");
+    click(&mut harness, "Rename");
+    let order = in_order(&harness, &["Zulu", "second"]);
+    assert_eq!(order, ["second", "Zulu"]);
+
+    // The open request and the menus still belong to the same collection.
+    edit(&mut harness, "Tab One", "https://one");
+    shortcut(&mut harness, Key::S);
+    let url = |harness: &TestHarness| {
+        let store = collection(harness, "alpha");
+        let one = store.request("one.json".as_ref()).unwrap();
+        one.value.url.clone()
+    };
+    assert_eq!(url(&harness), "https://one");
+    create_request(&mut harness, "Zulu", "Two");
+    assert_eq!(names(&harness, "alpha"), ["One", "Two"]);
+    assert_eq!(names(&harness, "second"), [""; 0]);
+    choose(&mut harness, "second", "Close");
+    assert!(harness.query_by_label("second").is_none());
+    harness.get_by_label("Zulu");
+}
+
+fn is_listed(harness: &TestHarness, row: &str) -> bool {
+    harness.query_by_role_and_label(Role::Button, row).is_some()
+}
+
+#[test]
+fn more_than_one_collection_starts_closed() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    choose(&mut harness, "api", "New folder…");
+    fill(&mut harness, "Name", "Users");
+    click(&mut harness, "Create");
+    create_request(&mut harness, "Users", "Nested");
+    create_request(&mut harness, "api", "One");
+
+    // The only one is open, but its folders are not.
+    let mut harness = restart(harness);
+    assert!(is_listed(&harness, "One") && is_listed(&harness, "Users"));
+    assert!(!is_listed(&harness, "Nested"));
+
+    create_second(&mut harness);
+    create_request(&mut harness, "second", "Two");
+    assert!(is_listed(&harness, "One") && is_listed(&harness, "Two"));
+
+    // Also the one of the active tab is closed.
+    let mut harness = restart(harness);
+    assert_eq!(request(&mut harness).name, "Two");
+    for hidden in ["One", "Users", "Two"] {
+        assert!(!is_listed(&harness, hidden), "{hidden}");
+    }
+
+    // What the user opens stays open when the files are read again.
+    click(&mut harness, "api");
+    click(&mut harness, "Users");
+    change_on_disk(&harness, "one.json", "https://theirs");
+    focus_window(&mut harness);
+    assert!(is_listed(&harness, "One") && is_listed(&harness, "Nested"));
+    assert!(!is_listed(&harness, "Two"));
+}
+
+#[test]
+fn a_closed_collection_opens_when_it_is_used() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "One");
+    create_second(&mut harness);
+    create_request(&mut harness, "second", "Two");
+
+    let mut harness = restart(harness);
+    create_request(&mut harness, "api", "New");
+    assert!(is_listed(&harness, "One") && is_listed(&harness, "New"));
+    assert!(!is_listed(&harness, "Two"));
+
+    shortcut(&mut harness, Key::K);
+    harness.event(Event::Text("two".into()));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(is_listed(&harness, "Two"));
+
+    // One that is in the list already can be opened again.
+    let mut harness = restart(harness);
+    assert!(!is_listed(&harness, "One"));
+    let root = harness.state().dir.path().join("collections/api");
+    harness.state_mut().app.as_mut().unwrap().import(&root);
+    harness.run();
+    assert!(is_listed(&harness, "One") && !is_listed(&harness, "Two"));
+}
+
+#[test]
+fn a_collection_that_appears_is_closed_if_there_are_others() {
+    let mut harness = harness();
+    let folder = harness.state().dir.path().join("collections");
+    for (collection, request) in [("first", "One"), ("second", "Two")] {
+        let mut store = Store::create(&folder, &Collection::new(collection)).unwrap();
+        let request = Request {
+            name: request.into(),
+            ..Request::default()
+        };
+        store.create_request(Path::new(""), &request).unwrap();
+        focus_window(&mut harness);
+    }
+    assert!(is_listed(&harness, "second"));
+    assert!(is_listed(&harness, "One") && !is_listed(&harness, "Two"));
+}
+
+#[test]
+fn collections_stay_closed_after_unlocking() {
+    let (_runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness_with_secrets(&server);
+    create_second(&mut harness);
+    set_password(&mut harness);
+
+    let mut harness = restart(harness);
+    unlock(&mut harness, PASSWORD, "Collections");
+    assert!(is_listed(&harness, "api") && !is_listed(&harness, "login"));
+
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    assert!(!is_listed(&harness, "login"));
+    click(&mut harness, "second");
+    harness.get_by_label("No requests yet");
+    click(&mut harness, "Unlock…");
+    unlock(&mut harness, PASSWORD, "Collections");
+    assert!(!is_listed(&harness, "login"));
+    harness.get_by_label("No requests yet");
 }
 
 #[test]

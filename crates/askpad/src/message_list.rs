@@ -286,7 +286,7 @@ fn preview(content: &Content) -> String {
 fn details(content: &Content) -> Document {
     match content {
         Content::Text(text) => match json::format(text) {
-            Some(formatted) => Document::new(formatted, Syntax::Json),
+            Some(formatted) => Document::foldable(formatted, Syntax::Json),
             None => Document::new(text.to_string(), Syntax::Plain),
         },
         Content::Binary(bytes) => Document::new(hex(bytes), Syntax::Plain),

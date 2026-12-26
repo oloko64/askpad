@@ -1,15 +1,18 @@
 mod about_window;
 pub mod app;
+mod body_search;
 mod certificate_panel;
 mod code_window;
 mod cookie_window;
 mod deleted_window;
 mod dialogs;
 mod fields;
+mod folded_body;
 mod folder_settings;
 mod folder_window;
 mod history_window;
 mod json_filter;
+mod matches;
 mod message_list;
 mod modals;
 mod password;
@@ -32,6 +35,7 @@ mod theme;
 mod toasts;
 mod token_panel;
 pub mod viewer;
+pub mod window_size;
 mod workspace;
 
 /// A PNG file.

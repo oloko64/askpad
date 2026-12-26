@@ -187,6 +187,11 @@ impl SavedResponse {
     fn restore(self) -> Response {
         let is_kept = self.body.is_some() || self.received == 0;
         let text = self.body.unwrap_or_default();
+        let is_type = |(name, _): &&(String, String)| name.eq_ignore_ascii_case("content-type");
+        let content_type = self.headers.iter().find(is_type);
+        let content_type = content_type.map(|(_, value)| value.as_str());
+        let bytes = Arc::new(text.clone().into_bytes());
+        let body_text = is_kept.then(|| body_text(text, content_type));
         Response {
             status: self.status,
             reason: self.reason,
@@ -196,13 +201,13 @@ impl SavedResponse {
             first_byte: Duration::from_millis(self.first_byte),
             total: Duration::from_millis(self.total),
             body: ResponseBody {
-                bytes: Arc::new(text.clone().into_bytes()),
+                bytes,
                 received: self.received,
                 truncated: false,
                 image: None,
                 problem: (!is_kept)
                     .then(|| "The history keeps only text bodies up to 256 KB".to_owned()),
-                text: is_kept.then(|| body_text(text)),
+                text: body_text,
             },
         }
     }
@@ -280,6 +285,20 @@ mod tests {
         history.clear().unwrap();
         assert_eq!(history.list(), []);
         assert!(history.load(list[3].id).is_none());
+    }
+
+    #[test]
+    fn yaml_can_still_be_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalStore::for_tests(dir.path());
+        let history = History::new(&local, None);
+        let mut yaml = response("a:\n  b: 1");
+        yaml.headers = vec![("Content-Type".into(), "application/yaml".into())];
+        let request = Request::default();
+        history.add(&request, None, 1, Ok(&yaml)).unwrap();
+        let (_, result) = history.load(history.list()[0].id).unwrap();
+        let text = result.unwrap().body.text.unwrap();
+        assert_eq!(text.pretty.parts().len(), 1);
     }
 
     fn paths(history: &History) -> Vec<Option<String>> {

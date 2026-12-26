@@ -27,6 +27,7 @@
 | | |
 |---|---|
 | **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth, images are shown, and server-sent events appear while they arrive |
+| **Folding** | Fold objects and lists of JSON and YAML with the arrows next to the line numbers, or all at once, in responses and while you write the body of a request. Copying, saving and sending always use the whole text |
 | **Sent request** | See the address, headers and body that were really sent, also when a request fails, and what each redirect changed. Secrets stay hidden until you click |
 | **Safe redirects** | Another server does not get your tokens, keys and passwords, unless you allow it in the options of the request |
 | **Variables** | `{{name}}` in the address, parameters, headers, auth and body, with environments |
@@ -39,7 +40,7 @@
 | **Import and export** | OpenAPI, Swagger, Postman, Insomnia, Bruno and curl in, Postman out |
 | **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |
 | **Privacy** | Secrets, cookies, the history and open tabs are encrypted from the first start. A password on top is optional |
-| **Comfort** | Dark and light theme, tabs that survive a restart, cookies per collection, and a history for each collection, each request, and requests outside of a collection |
+| **Comfort** | Dark and light theme, line numbers and a search in every text body, tabs that survive a restart, cookies per collection, and a history for each collection, each request, and requests outside of a collection |
 
 ## Install
 
@@ -101,7 +102,7 @@ Write `{{name}}` anywhere in a request. If a name is defined more than once, the
 
 Folders have no variables, but they have headers and auth of their own: right-click a folder and choose "Settings…". For its requests, they win over the ones of the collection, and the innermost folder wins. The "Auth" of a request shows where it comes from.
 
-If a variable is not defined or has no value, askpad says so and does not send the request. Otherwise, an empty `{{id}}` would turn `DELETE /users/{{id}}` into `DELETE /users/`.
+If a variable is not defined or has no value, askpad says so and does not send the request. Otherwise, an empty `{{id}}` would turn `DELETE /users/{{id}}` into `DELETE /users/`. It does the same if a JSON body has a mistake, and names the line. "Send anyway" sends the request as it is.
 
 The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. A token or password that you type into the auth or a header becomes a secret variable when you save. Click the lock to share the value of one, or to make it secret again.
 
@@ -145,7 +146,7 @@ Before askpad sends your login to a server for the first time, it asks you. It a
 Some servers only accept clients that show a certificate (mutual TLS). Add yours in the settings of the collection, under "Certificates":
 
 1. Enter the host, such as `api.example.com`, `api.example.com:8443` or `*.example.com`. Variables work too, but a fixed host is safer in a collection that you share, because others can change a variable.
-2. Choose the certificate: PEM or DER with its key, or one PFX or P12 file. Enter the passphrase if the file has one.
+2. Choose the certificate: PEM or DER with its key, or one PFX or P12 file. Enter the passphrase if the file has one. Old certificates (X.509 version 1) work too.
 3. If two environments use the same host, limit each certificate to its environment.
 
 askpad keeps its own encrypted copy, so you can delete the files after saving. Certificates are never part of the collection or an export: everybody adds their own. After a renewal, click "Replace…".
@@ -211,7 +212,7 @@ Collections, folders and requests can be exported for askpad or for Postman (v2.
 | Ctrl+Shift+W | Close all other tabs |
 | Ctrl+Tab | Next tab |
 | Ctrl+K | Open a request by name, like the magnifying glass next to ⚙ |
-| Ctrl+F | Find in the response |
+| Ctrl+F | Find in the body of the request while the cursor is in it, otherwise in the response |
 | Ctrl++, Ctrl+- | Larger, smaller |
 
 On macOS, use Cmd instead of Ctrl, except for Ctrl+Tab.

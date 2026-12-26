@@ -1,6 +1,7 @@
 //! Client certificates of a collection, and which one an address gets.
 
 mod read;
+mod tls;
 
 use std::{fmt, io, sync::Arc};
 
@@ -15,6 +16,7 @@ use crate::{
 };
 
 pub use read::{Files, read};
+pub(crate) use tls::Tls;
 
 /// A certificate with its private key. It has no way to show the key.
 #[derive(Clone, PartialEq, Eq)]
@@ -40,10 +42,6 @@ impl fmt::Debug for Identity {
 impl Identity {
     pub(crate) fn id(&self) -> Uuid {
         self.id
-    }
-
-    pub(crate) fn tls(&self) -> reqwest::Result<reqwest::Identity> {
-        reqwest::Identity::from_pem(self.pem.as_bytes())
     }
 
     pub fn is_expired(&self) -> bool {
