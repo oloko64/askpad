@@ -4,21 +4,22 @@ use std::{ops::Range, sync::Arc};
 
 use askpad_core::{
     built_ins,
+    document::Syntax,
     json::{self, Token},
     model::{KeyValue, Variable},
     variables::{Scopes, Source, references},
 };
 use eframe::egui::{
-    self, Area, Button, Color32, Context, EventFilter, FontId, Frame, Galley, Id, Key, Margin,
-    Modifiers, Order, Pos2, Response, RichText, Shape, TextBuffer, TextEdit, TextFormat, TextStyle,
-    Ui, Vec2,
+    self, Area, Button, Color32, Context, EventFilter, Frame, Galley, Id, Key, Margin, Modifiers,
+    Order, Pos2, Response, RichText, Shape, TextBuffer, TextEdit, TextFormat, TextStyle, Ui, Vec2,
     text::{CCursor, CCursorRange, LayoutJob},
 };
 
 use crate::{
     body_search::{BodySearch, scroll_to},
+    folded_body::{Drawn, Editor, FoldedBody},
     theme,
-    viewer::{gutter_width, paint_line_number, token_color},
+    viewer::{ARROW_WIDTH, gutter_width, paint_line_number, token_color},
 };
 
 /// Highlighting runs over the whole text on every change, so it stops here.
@@ -113,6 +114,8 @@ pub struct Code<'a> {
     pub name: &'static str,
     pub hint: &'a str,
     pub is_json: bool,
+    /// How the text can be folded, if it can.
+    pub folds: Option<Syntax>,
     /// The line that has a problem, starting at 1.
     pub problem: Option<usize>,
 }
@@ -122,10 +125,19 @@ pub fn editor_id(ui: &Ui, name: &str) -> Id {
     ui.make_persistent_id((name, "text"))
 }
 
-/// A multi-line editor with line numbers and a search that fills the available space.
-pub fn code_field(ui: &mut Ui, text: &mut String, search: &mut BodySearch, code: Code) -> Response {
+/// A multi-line editor with line numbers, folding and a search that fills the available space.
+pub fn code_field(
+    ui: &mut Ui,
+    text: &mut String,
+    search: &mut BodySearch,
+    folded: &mut FoldedBody,
+    code: Code,
+) -> Response {
     let id = editor_id(ui, code.name);
     let got_focus = search.bar(ui, code.name, id, text);
+    let mut folds = code
+        .folds
+        .map(|syntax| folded.editor(code.name, text, syntax));
     let coloring = if code.is_json {
         Coloring::Json
     } else {
@@ -138,9 +150,10 @@ pub fn code_field(ui: &mut Ui, text: &mut String, search: &mut BodySearch, code:
             let size = ui.available_size();
             let font = TextStyle::Monospace.resolve(ui.style());
             let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+            let arrows = if folds.is_some() { ARROW_WIDTH } else { 0.0 };
             let gutter = |text: &str| {
                 let breaks = text.bytes().filter(|byte| *byte == b'\n').count();
-                gutter_width(breaks + 1, char_width).ceil() as i8
+                (gutter_width(breaks + 1, char_width) + arrows).ceil() as i8
             };
             let left = gutter(text);
             // The marks belong behind the text, but only the drawn text says where they are.
@@ -149,7 +162,7 @@ pub fn code_field(ui: &mut Ui, text: &mut String, search: &mut BodySearch, code:
                 response,
                 galley,
                 position,
-            } = edit_kind(ui, id, text, coloring, true, |edit| {
+            } = edit_kind(ui, id, text, coloring, true, folds.as_deref_mut(), |edit| {
                 edit.hint_text(RichText::new(code.hint).weak())
                     .margin(Margin {
                         left,
@@ -168,42 +181,89 @@ pub fn code_field(ui: &mut Ui, text: &mut String, search: &mut BodySearch, code:
             if got_focus && let Some(cursor) = cursor(ui.ctx(), id) {
                 scroll_to(ui, &galley, position, cursor.index.0);
             }
+            let drawn = Drawn {
+                galley: &galley,
+                position,
+            };
+            if let Some(folds) = &mut folds {
+                folds.keep_top(ui, drawn);
+                folds.follow_cursor(ui, &response, text, drawn);
+            }
             let visuals = ui.visuals();
             let corners = visuals.widgets.inactive.corner_radius;
             let color = visuals.text_edit_bg_color();
             let mut shapes = vec![Shape::rect_filled(response.rect, corners, color)];
-            shapes.extend(search.marks(ui, code.name, text, &galley, position));
+            shapes.extend(search.marks(ui, code.name, text, drawn, folds.as_deref_mut()));
             ui.painter().set(background, shapes);
-            line_numbers(ui, &galley, position, &font, code.problem);
+
+            let lines = visible_lines(ui, drawn);
+            let problem = code.problem.map(|line| line - 1);
+            for line in lines.iter().filter(|line| line.has_start) {
+                let has_problem = problem.is_some_and(|problem| match &folds {
+                    Some(folds) => folds.has_line(line.index, problem),
+                    None => line.index == problem,
+                });
+                let color = if has_problem {
+                    theme::warning(ui.visuals().dark_mode)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                let place = Pos2::new(line.left - arrows, line.top);
+                paint_line_number(ui.painter(), place, line.index + 1, &font, color);
+            }
+            if let Some(folds) = folds {
+                folds.arrows(ui, &response, &lines, &font);
+            }
             response.accessible_name(code.name)
         })
         .inner
 }
 
-/// Draws a number next to the first row of each line that is visible.
-fn line_numbers(ui: &Ui, galley: &Galley, position: Pos2, font: &FontId, problem: Option<usize>) {
+/// A line of an editor that is on the screen. A long line has several rows.
+pub struct VisibleLine {
+    /// Starts at 0.
+    pub index: usize,
+    /// Whether its first row is on the screen too.
+    has_start: bool,
+    pub left: f32,
+    pub top: f32,
+    /// Of one row.
+    pub height: f32,
+    /// Behind its last character, at the top of that row.
+    pub end: Pos2,
+}
+
+fn visible_lines(ui: &Ui, drawn: Drawn) -> Vec<VisibleLine> {
+    let Drawn { galley, position } = drawn;
     let visible = ui.clip_rect().y_range();
     let rows = &galley.rows;
     let first = rows.partition_point(|row| position.y + row.max_y() < visible.min);
     let breaks = rows[..first].iter().filter(|row| row.ends_with_newline);
-    let mut line = breaks.count() + 1;
-    for index in first..rows.len() {
-        let y = position.y + rows[index].min_y();
-        if y > visible.max {
+    let mut index = breaks.count();
+    let mut lines: Vec<VisibleLine> = Vec::new();
+    for (at, row) in rows.iter().enumerate().skip(first) {
+        let place = position + row.pos.to_vec2();
+        if place.y > visible.max {
             break;
         }
-        if index == 0 || rows[index - 1].ends_with_newline {
-            let color = if problem == Some(line) {
-                theme::warning(ui.visuals().dark_mode)
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            paint_line_number(ui.painter(), Pos2::new(position.x, y), line, font, color);
+        // Folded lines have no height, and neither has an empty text.
+        if row.height() > 0.0 || rows.len() == 1 {
+            let end = place + Vec2::new(row.size.x, 0.0);
+            match lines.last_mut().filter(|line| line.index == index) {
+                Some(line) => line.end = end,
+                None => lines.push(VisibleLine {
+                    index,
+                    has_start: at == 0 || rows[at - 1].ends_with_newline,
+                    left: position.x,
+                    top: place.y,
+                    height: row.height(),
+                    end,
+                }),
+            }
         }
-        if rows[index].ends_with_newline {
-            line += 1;
-        }
+        index += usize::from(row.ends_with_newline);
     }
+    lines
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,7 +291,7 @@ fn edit(
     style: impl FnOnce(TextEdit) -> TextEdit,
 ) -> Response {
     let id = ui.next_auto_id().with("text");
-    edit_kind(ui, id, text, coloring, false, style).response
+    edit_kind(ui, id, text, coloring, false, None, style).response
 }
 
 /// A field after it was drawn, with the place of its text.
@@ -247,6 +307,7 @@ fn edit_kind(
     text: &mut String,
     coloring: Coloring,
     multiline: bool,
+    mut folds: Option<&mut Editor>,
     style: impl FnOnce(TextEdit) -> TextEdit,
 ) -> Edited {
     let scopes = scopes(ui.ctx());
@@ -261,7 +322,11 @@ fn edit_kind(
     let mut layouter = |ui: &Ui, text: &dyn TextBuffer, wrap_width: f32| {
         let mut job = highlight(ui, text.as_str(), coloring, &scopes);
         job.wrap.max_width = if multiline { wrap_width } else { f32::INFINITY };
-        ui.fonts_mut(|fonts| fonts.layout_job(job))
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        match &mut folds {
+            Some(folds) => folds.layout(text.as_str(), galley),
+            None => galley,
+        }
     };
     let field = if multiline {
         TextEdit::multiline(text)

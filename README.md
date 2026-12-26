@@ -27,7 +27,7 @@
 | | |
 |---|---|
 | **Requests** | HTTP, GraphQL and WebSocket. Large responses stay smooth, images are shown, and server-sent events appear while they arrive |
-| **Folding** | Fold objects and lists of JSON and YAML with the arrows next to the line numbers, or all at once. In the body of a request, "Fold" opens a view for reading, and a click on a line leads back to the editor. Copying, saving and sending always use the whole text |
+| **Folding** | Fold objects and lists of JSON and YAML with the arrows next to the line numbers, or all at once, in responses and while you write the body of a request. Copying, saving and sending always use the whole text |
 | **Sent request** | See the address, headers and body that were really sent, also when a request fails, and what each redirect changed. Secrets stay hidden until you click |
 | **Safe redirects** | Another server does not get your tokens, keys and passwords, unless you allow it in the options of the request |
 | **Variables** | `{{name}}` in the address, parameters, headers, auth and body, with environments |

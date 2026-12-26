@@ -16,10 +16,10 @@ use eframe::egui::{
 use jiff::Zoned;
 
 use crate::{
-    body_search::BodySearch,
     fields::{Code, Secrets, code_field, remove_button, secret_field, table, text_field},
     folded_body::FoldedBody,
     history_window,
+    response_panel::{Folding, fold_menu},
     tab::{Context, Tab},
     theme, token_panel,
 };
@@ -530,7 +530,8 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
         }
         if let Some(message) = messages.get(tab.message) {
             let folded = &mut tab.folded_body;
-            fold_button(ui, folded, "Message", &message.text, syntax_of(message));
+            let syntax = looks_like_json(message).then_some(Syntax::Json);
+            fold_button(ui, folded, "Message", &message.text, syntax);
         }
     });
     tab.message = tab.message.min(messages.len().saturating_sub(1));
@@ -562,16 +563,16 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             }
         });
     });
-    let syntax = syntax_of(message);
     ui.push_id(tab.message, |ui| {
         let code = Code {
             name: "Message",
             hint: "{ \"type\": \"hello\" }",
-            is_json: syntax.is_some(),
+            is_json: !message.binary && json::check_template(&message.text).is_ok(),
+            folds: looks_like_json(message).then_some(Syntax::Json),
             problem: None,
         };
-        let views = (&mut tab.body_search, &mut tab.folded_body);
-        body_field(ui, &mut message.text, views, code, syntax);
+        let (search, folded) = (&mut tab.body_search, &mut tab.folded_body);
+        code_field(ui, &mut message.text, search, folded, code);
     });
     if remove {
         messages.remove(tab.message);
@@ -582,23 +583,7 @@ fn message_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
     action
 }
 
-/// The syntax of a message if it can be folded.
-fn syntax_of(message: &Message) -> Option<Syntax> {
-    let is_json = !message.binary && json::check_template(&message.text).is_ok();
-    is_json.then_some(Syntax::Json)
-}
-
-/// Shows an editor or its folded view. Returns whether the text was changed.
-fn body_field(
-    ui: &mut Ui,
-    text: &mut String,
-    (search, folded): (&mut BodySearch, &mut FoldedBody),
-    code: Code,
-    syntax: Option<Syntax>,
-) -> bool {
-    !folded.show(ui, text, search, code, syntax) && code_field(ui, text, search, code).changed()
-}
-
+/// The menu above an editor. It is off while there is nothing to fold.
 fn fold_button(
     ui: &mut Ui,
     folded: &mut FoldedBody,
@@ -606,19 +591,26 @@ fn fold_button(
     text: &str,
     syntax: Option<Syntax>,
 ) {
-    if syntax.is_none() {
+    let Some(syntax) = syntax else {
         return;
-    }
-    let is_open = folded.is_open(editor);
-    let button = Button::new("Fold").selected(is_open);
-    let button = ui
-        .add_enabled(is_open || text.contains('\n'), button)
-        .on_hover_text("Fold objects and lists. You can only read the text there.")
-        .on_disabled_hover_text("Only a text with several lines can be folded")
-        .accessible_name(format!("Fold: {editor}"));
-    if button.clicked() {
-        folded.toggle(editor);
-    }
+    };
+    let folds = folded.editor(editor, text, syntax);
+    ui.add_enabled_ui(folds.can_fold(), |ui| {
+        let (button, chosen) = fold_menu(ui);
+        button
+            .on_disabled_hover_text("There are no objects or lists with several lines")
+            .accessible_name(format!("Fold: {editor}"));
+        match chosen {
+            Some(Folding::All) => folds.fold_all(),
+            Some(Folding::None) => folds.unfold_all(),
+            None => {}
+        }
+    });
+}
+
+/// Whether a message is JSON, also while it is typed.
+fn looks_like_json(message: &Message) -> bool {
+    !message.binary && message.text.trim_start().starts_with(['{', '['])
 }
 
 fn find_button(ui: &mut Ui) -> bool {
@@ -703,7 +695,6 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             tab.body_search.open(editors);
         }
         let folded = &mut tab.folded_body;
-        folded.keep_only(editors);
         match body {
             Body::Json { text } => fold_button(ui, folded, "JSON body", text, Some(Syntax::Json)),
             Body::Text { text, content_type } => {
@@ -726,17 +717,18 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                 name: "JSON body",
                 hint: "{ \"name\": \"value\" }",
                 is_json: true,
+                folds: Some(Syntax::Json),
                 problem,
             };
-            changed |= body_field(ui, text, (search, folded), code, Some(Syntax::Json));
+            changed |= code_field(ui, text, search, folded, code).changed();
         }
         Body::Text { text, content_type } => {
             let code = Code {
                 name: "Text body",
+                folds: yaml(content_type),
                 ..Code::default()
             };
-            let syntax = yaml(content_type);
-            changed |= body_field(ui, text, (search, folded), code, syntax);
+            changed |= code_field(ui, text, search, folded, code).changed();
         }
         Body::GraphQl { query, variables } => {
             egui::Panel::bottom("graphql-variables")
@@ -755,16 +747,17 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
                         name: "GraphQL variables",
                         hint: "{ \"id\": 1 }",
                         is_json: true,
+                        folds: syntax,
                         problem,
                     };
-                    changed |= body_field(ui, variables, (&mut *search, folded), code, syntax);
+                    changed |= code_field(ui, variables, search, folded, code).changed();
                 });
             let code = Code {
                 name: "GraphQL query",
                 hint: "query { me { id } }",
                 ..Code::default()
             };
-            changed |= code_field(ui, query, search, code).changed();
+            changed |= code_field(ui, query, search, folded, code).changed();
         }
         Body::Form { fields } => scrolled(ui, "form", |ui| {
             table(ui, "form", fields, "Value", Secrets::None);

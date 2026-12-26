@@ -68,11 +68,7 @@ impl Document {
     /// Also finds the parts that can be folded.
     pub fn foldable(text: String, syntax: Syntax) -> Self {
         let mut document = Self::new(text, syntax);
-        document.parts = match syntax {
-            Syntax::Plain => Vec::new(),
-            Syntax::Json => folding::json_parts(&document.text, &document.rows),
-            Syntax::Yaml => folding::yaml_parts(&document.text, &document.rows),
-        };
+        document.parts = folding::parts_of(&document.text, &document.rows, syntax);
         document
     }
 
@@ -168,6 +164,23 @@ impl Document {
             .partition_point(|row| row.start <= offset)
             .saturating_sub(1)
     }
+}
+
+/// One row for each line.
+pub(crate) fn lines(text: &str) -> Vec<Row> {
+    let mut start = 0;
+    let lines = text.split('\n').zip(1..);
+    let rows = lines.map(|(text, line)| {
+        let row = Row {
+            start,
+            end: start + text.strip_suffix('\r').unwrap_or(text).len(),
+            line,
+            in_string: false,
+        };
+        start += text.len() + 1;
+        row
+    });
+    rows.collect()
 }
 
 /// The places of `needle` in a text, without regard to upper and lower case. Stops at the

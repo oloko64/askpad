@@ -18,13 +18,13 @@ use eframe::egui::{
     text::{CCursor, LayoutJob},
 };
 
-use crate::{matches::Matches, theme};
+use crate::matches::Matches;
 
 const BAR_SIZE: f32 = 10.0;
 const MIN_HANDLE: f32 = 24.0;
-const GUTTER_PADDING: f32 = 10.0;
+pub const GUTTER_PADDING: f32 = 10.0;
 /// Next to the padding of the numbers, which also belongs to the arrow.
-const ARROW_WIDTH: f32 = 8.0;
+pub const ARROW_WIDTH: f32 = 8.0;
 /// Room for the summary of a folded part, in characters.
 const MAX_SUMMARY: usize = 24;
 
@@ -40,13 +40,6 @@ pub struct Viewer {
     /// Byte offset of the last click or of the last match of a search.
     place: Option<usize>,
     matches: Matches,
-    /// A place that is moved into view when the size is known.
-    shows: Option<usize>,
-    /// A line with a problem, starting at 1.
-    problem: Option<usize>,
-    take_focus: bool,
-    has_focus: bool,
-    visible_rows: f64,
 }
 
 /// A visible row.
@@ -68,11 +61,6 @@ impl Viewer {
             selection: None,
             place: None,
             matches: Matches::default(),
-            shows: None,
-            problem: None,
-            take_focus: false,
-            has_focus: false,
-            visible_rows: 0.0,
         }
     }
 
@@ -106,15 +94,13 @@ impl Viewer {
         self.document.row_count() - self.folds.hidden_rows()
     }
 
-    /// Marks a text and shows the first place after the top of the view, or after the place of
-    /// [`Self::show`].
+    /// Marks a text and shows the first place after the top of the view.
     pub fn find(&mut self, needle: &str) {
         if self.matches.needle() == needle {
             return;
         }
-        let top = || self.document.row_range(self.top_row()).start;
-        let from = self.shows.unwrap_or_else(top);
-        self.matches.find(needle, self.document.text(), from);
+        let top = self.document.row_range(self.top_row()).start;
+        self.matches.find(needle, self.document.text(), top);
         self.mark_match();
     }
 
@@ -130,41 +116,9 @@ impl Viewer {
         }
     }
 
-    /// Goes to a place, which can be from an older text.
-    pub fn show(&mut self, place: usize) {
-        let place = self.document.text().floor_char_boundary(place);
-        self.place = Some(place);
-        self.shows = Some(place);
-    }
-
-    /// Gives the focus to the text in the next frame.
-    pub fn take_focus(&mut self) {
-        self.take_focus = true;
-    }
-
-    /// Whether the text or one of its arrows has the focus.
-    pub fn has_focus(&self) -> bool {
-        self.has_focus
-    }
-
-    /// The number of this line gets another color, starting at 1.
-    pub fn mark_line(&mut self, line: Option<usize>) {
-        self.problem = line;
-    }
-
     /// Where the user is in the text, if they clicked or searched.
     pub fn place(&self) -> Option<usize> {
         self.place
-    }
-
-    /// The same if it is on the screen, and otherwise the start of the first row there.
-    pub fn visible_place(&self) -> usize {
-        let is_visible = |place: &usize| {
-            let row = self.folds.screen_row(self.document.row_at(*place)) as f64;
-            (self.top - 1.0..self.top + self.visible_rows).contains(&row)
-        };
-        let first = || self.document.row_range(self.top_row()).start;
-        self.place.filter(is_visible).unwrap_or_else(first)
     }
 
     /// Such as "2 of 7".
@@ -175,9 +129,7 @@ impl Viewer {
     /// Opens the parts around a place and moves it into view.
     fn reveal(&mut self, found: &Range<usize>, visible_rows: f64, char_width: f32, width: f32) {
         let row = self.document.row_at(found.start);
-        let last_row = self
-            .document
-            .row_at(found.start.max(found.end.saturating_sub(1)));
+        let last_row = self.document.row_at(found.end.saturating_sub(1));
         self.change_folds(|folds, document| {
             folds.reveal(document.parts(), row);
             folds.reveal(document.parts(), last_row);
@@ -249,20 +201,14 @@ impl Viewer {
         if response.clicked() || response.secondary_clicked() || response.drag_started() {
             response.request_focus();
         }
-        if std::mem::take(&mut self.take_focus) {
-            response.request_focus();
-        }
-        self.has_focus = response.has_focus();
-        if self.has_focus {
+        if response.has_focus() {
             self.handle_keys(ui, id, visible_rows);
         }
 
-        self.visible_rows = visible_rows;
-        let start = self.shows.take().map(|place| place..place);
-        let is_match_new = std::mem::take(&mut self.matches.reveal);
-        let found = self.matches.current().filter(|_| is_match_new);
-        for place in [start, found].into_iter().flatten() {
-            self.reveal(&place, visible_rows, char_width, text_rect.width());
+        if std::mem::take(&mut self.matches.reveal)
+            && let Some(found) = self.matches.current()
+        {
+            self.reveal(&found, visible_rows, char_width, text_rect.width());
         }
         let max_top = (self.screen_rows() as f64 - visible_rows + 1.0).max(0.0);
         let summary = if self.folds.is_empty() {
@@ -349,17 +295,7 @@ impl Viewer {
             text_painter.galley(origin, shown.galley, ui.visuals().text_color());
             let part = part_at(self.document.parts(), row);
             if let Some(line) = self.document.line_number(row) {
-                let folded = part.filter(|part| self.folds.is_folded(*part));
-                let last = folded.map_or(row, |part| self.document.parts()[part].last_row());
-                let lines = line..=self.line_of(last);
-                let color = if self
-                    .problem
-                    .is_some_and(|line| lines.contains(&(line as u32)))
-                {
-                    theme::warning(ui.visuals().dark_mode)
-                } else {
-                    ui.visuals().weak_text_color()
-                };
+                let color = ui.visuals().weak_text_color();
                 paint_line_number(
                     &numbers,
                     Pos2::new(text_rect.left() - arrows, y),
@@ -375,9 +311,8 @@ impl Viewer {
                 );
                 let line = self.line_of(row);
                 let is_folded = self.folds.is_folded(part);
-                let button = arrow_button(ui, &numbers, id, arrow, line, is_folded);
-                self.has_focus |= button.has_focus();
-                if button.clicked() {
+                let name = format!("line {line}");
+                if arrow_button(ui, &numbers, id, arrow, &name, is_folded).clicked() {
                     toggled = Some(part);
                 }
             }
@@ -387,7 +322,6 @@ impl Viewer {
             // A click with the mouse takes the focus away, and with it the keys.
             if ui.memory(|memory| memory.focused().is_none()) {
                 response.request_focus();
-                self.has_focus = true;
             }
             ui.request_repaint();
         }
@@ -614,19 +548,19 @@ impl Viewer {
     }
 }
 
-fn arrow_button(
+/// The arrow of a folded or open part, here and in the editor of a body.
+pub fn arrow_button(
     ui: &Ui,
     painter: &egui::Painter,
     id: Id,
     rect: Rect,
-    line: u32,
+    name: &str,
     is_folded: bool,
 ) -> Response {
     // It also takes drags, or they would select text.
-    let response = ui.interact(rect, id.with(("fold", line)), Sense::click_and_drag());
+    let response = ui.interact(rect, id.with(("fold", name)), Sense::click_and_drag());
     let action = if is_folded { "Unfold" } else { "Fold" };
-    response
-        .widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{action} line {line}")));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{action} {name}")));
     let visuals = ui.visuals();
     let color = if response.hovered() || response.has_focus() {
         visuals.strong_text_color()

@@ -18,7 +18,7 @@ use askpad_core::{
     sync::repository,
 };
 use eframe::egui::{
-    Color32, Event, Id, Key, Modifiers, Rect, Shape, TextStyle, Vec2, ViewportEvent, ViewportId,
+    Color32, Event, Id, Key, Modifiers, Rect, Shape, Vec2, ViewportEvent, ViewportId,
     accesskit::Role, pos2, text::CCursor, vec2,
 };
 use egui_kittest::{
@@ -3322,49 +3322,76 @@ fn json_text() -> String {
     askpad_core::json::format(text).unwrap()
 }
 
-/// The view for reading that has a certain text on the screen.
-fn folded_view<'a>(harness: &'a TestHarness, part: &'a str) -> egui_kittest::Node<'a> {
-    let has_part = move |text: String| text.contains(part);
-    harness.get_by(move |node| node.role() == Role::Label && node.value().is_some_and(has_part))
-}
-
-fn folded_text(harness: &TestHarness, part: &str) -> String {
-    folded_view(harness, part).value().unwrap()
-}
-
-/// Clicks on a character of the folded view, by its row on the screen.
-fn click_in_folded(harness: &mut TestHarness, row: usize, column: usize) {
-    let first = harness.get_by_label("Fold line 1").rect();
-    let font = TextStyle::Monospace.resolve(&harness.ctx.global_style());
-    let width = harness.ctx.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
-    let offset = Vec2::new((column as f32 + 0.3) * width, row as f32 * first.height());
-    let pos = first.right_center() + offset;
-    harness.hover_at(pos);
-    harness.step();
-    for pressed in [true, false] {
-        harness.event(Event::PointerButton {
-            pos,
-            button: eframe::egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
-        harness.step();
+/// What an editor shows, with the summaries of the folded parts.
+fn shown_in(harness: &TestHarness, name: &str) -> String {
+    let editor = editor(harness, name);
+    let shapes = harness.output().shapes.iter();
+    let texts: Vec<_> = shapes
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if editor.intersects(text.visual_bounding_rect()) => Some(text),
+            _ => None,
+        })
+        .collect();
+    let whole = value_of(harness, name);
+    let body = texts.iter().find(|text| text.galley.text() == whole);
+    let body = body.expect("the editor draws its text");
+    let mut shown = String::new();
+    let mut characters = whole.chars();
+    for row in &body.galley.rows {
+        let count = row.char_count_including_newline().0;
+        let text: String = characters.by_ref().take(count).collect();
+        if row.height() == 0.0 {
+            continue;
+        }
+        shown.push_str(text.trim_end_matches('\n'));
+        let place = body.pos + row.rect().right_top().to_vec2();
+        let summary = texts
+            .iter()
+            .find(|text| text.galley.text().starts_with(" … ") && text.pos.distance(place) < 1.0);
+        if let Some(summary) = summary {
+            shown.push_str(summary.galley.text());
+        }
+        if row.ends_with_newline {
+            shown.push('\n');
+        }
     }
+    let ends_hidden = body.galley.rows.last().unwrap().height() == 0.0;
+    shown.truncate(shown.len() - usize::from(ends_hidden && shown.ends_with('\n')));
+    shown
+}
+
+fn fold_all(harness: &mut TestHarness, editor: &str) {
+    click(harness, &format!("Fold: {editor}"));
+    click(harness, "Fold all");
+}
+
+fn press(harness: &mut TestHarness, key: Key) {
+    harness.key_press(key);
     harness.run();
 }
 
+fn type_text(harness: &mut TestHarness, text: &str) {
+    harness.event(Event::Text(text.into()));
+    harness.run();
+}
+
+const FOLDED: &str = "{\n  \"first\": { … } 2 items\n  \"last\": [ … ] 1 item\n}";
+
 #[test]
-fn a_folded_body_is_sent_and_saved_as_a_whole() {
+fn a_folded_body_is_sent_saved_and_copied_as_a_whole() {
     let (runtime, server) = server(ResponseTemplate::new(200));
     let mut harness = harness_with_tabs(&["Users"]);
     request(&mut harness).url = server.uri();
     request(&mut harness).method = "POST".into();
     let text = json_text().replace("{{id}}", "7");
     show_body(&mut harness, Body::Json { text: text.clone() });
-    click(&mut harness, "Fold: JSON body");
-    click(&mut harness, "Fold all of the body");
-    let folded = "{\n  \"first\": { … } 2 items\n  \"last\": [ … ] 1 item\n}";
-    assert_eq!(folded_text(&harness, "first"), folded);
+    assert_eq!(shown_in(&harness, "JSON body"), text);
+    fold_all(&mut harness, "JSON body");
+    assert_eq!(shown_in(&harness, "JSON body"), FOLDED);
+    assert_eq!(value_of(&harness, "JSON body"), text);
+    let numbers = line_numbers(&harness, "JSON body").into_iter();
+    let numbers: Vec<_> = numbers.map(|(number, ..)| number).collect();
+    assert_eq!(numbers, [1, 2, 9, 14]);
 
     shortcut(&mut harness, Key::S);
     let saved = collection(&harness, "api");
@@ -3374,49 +3401,180 @@ fn a_folded_body_is_sent_and_saved_as_a_whole() {
     wait_for(&mut harness, "200 OK");
     let received = runtime.block_on(server.received_requests()).unwrap();
     assert_eq!(String::from_utf8_lossy(&received[0].body), text);
-    assert_eq!(folded_text(&harness, "first"), folded);
+    assert_eq!(shown_in(&harness, "JSON body"), FOLDED);
 
-    // Copying has the hidden text too.
-    folded_view(&harness, "first").focus();
-    harness.run();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    harness.step();
-    harness.event(Event::Copy);
-    harness.step();
-    assert_eq!(copied(&harness).as_deref(), Some(text.as_str()));
+    // Also if the end of the text is hidden.
+    for is_root_folded in [false, true] {
+        if is_root_folded {
+            click(&mut harness, "Fold line 1 of the body");
+            assert_eq!(shown_in(&harness, "JSON body"), "{ … } 2 items");
+        }
+        harness.get_by_label("JSON body").focus();
+        harness.run();
+        shortcut(&mut harness, Key::A);
+        harness.event(Event::Copy);
+        harness.step();
+        assert_eq!(copied(&harness).as_deref(), Some(text.as_str()));
+    }
 }
 
 #[test]
-fn a_click_in_a_folded_body_leads_to_the_editor() {
+fn a_body_can_be_edited_while_parts_are_folded() {
+    let mut harness = harness();
     let text = json_text();
-    // Rows are those on the screen, where line 6 is folded or not.
-    for (is_folded, row, column, before) in [
-        (false, 2, 17, "{\n  \"first\": {\n    \"name\": \"👩‍💻 Zo"),
-        (true, 2, 6, "{\n  \"first\": {\n    \"n"),
-        (true, 3, 60, "\"ids\": "),
-        (true, 5, 4, "\n  },\n  \"l"),
-        (false, 8, 5, "\n  },\n  \"la"),
-        (false, 3, 60, "\"ids\": ["),
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    fold_all(&mut harness, "JSON body");
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+
+    // The arrow keys jump over what is hidden, and keep their column.
+    press(&mut harness, Key::ArrowDown);
+    press(&mut harness, Key::ArrowRight);
+    press(&mut harness, Key::ArrowRight);
+    press(&mut harness, Key::ArrowDown);
+    type_text(&mut harness, "|");
+    let expected = text.replace("  \"last\"", "  |\"last\"");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+    press(&mut harness, Key::Backspace);
+    press(&mut harness, Key::ArrowUp);
+    type_text(&mut harness, "|");
+    let expected = text.replace("  \"first\"", "  |\"first\"");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+    press(&mut harness, Key::Backspace);
+    press(&mut harness, Key::End);
+    press(&mut harness, Key::ArrowRight);
+    type_text(&mut harness, "|");
+    let expected = text.replace("  \"last\"", "|  \"last\"");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+    press(&mut harness, Key::Backspace);
+    press(&mut harness, Key::ArrowLeft);
+    type_text(&mut harness, " ");
+    let expected = text.replace("\"first\": {", "\"first\": { ");
+    assert_eq!(value_of(&harness, "JSON body"), expected);
+    press(&mut harness, Key::Backspace);
+    assert_eq!(value_of(&harness, "JSON body"), text);
+    assert_eq!(shown_in(&harness, "JSON body"), FOLDED);
+
+    // New lines above keep both parts folded.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    press(&mut harness, Key::End);
+    harness.event(Event::Paste("\n\n  \"new\": 1,".into()));
+    harness.run();
+    let shown = FOLDED.replacen("{\n", "{\n\n  \"new\": 1,\n", 1);
+    assert_eq!(shown_in(&harness, "JSON body"), shown);
+    let with_new = text.replacen("{\n", "{\n\n  \"new\": 1,\n", 1);
+    assert_eq!(value_of(&harness, "JSON body"), with_new);
+
+    // Undoing brings back the whole text, also after a selection over a folded part.
+    shortcut(&mut harness, Key::A);
+    press(&mut harness, Key::Delete);
+    assert_eq!(value_of(&harness, "JSON body"), "");
+    shortcut(&mut harness, Key::Z);
+    assert_eq!(value_of(&harness, "JSON body"), with_new);
+}
+
+#[test]
+fn a_change_next_to_hidden_lines_is_shown() {
+    let text = json_text();
+    let first_open = text.split("\"last\"").next().unwrap().to_owned();
+    for (keys, change, expected) in [
+        // At the end of the line that is left of the part.
+        (
+            &[Key::ArrowDown, Key::End][..],
+            Key::Enter,
+            first_open.replace("\"first\": {", "\"first\": {\n"),
+        ),
+        (
+            &[Key::ArrowDown, Key::End],
+            Key::Delete,
+            first_open.replace("\"first\": {\n", "\"first\": {"),
+        ),
     ] {
         let mut harness = harness();
         show_body(&mut harness, Body::Json { text: text.clone() });
-        click(&mut harness, "Fold: JSON body");
-        harness.get_by_label_contains("Read-only.");
-        assert!(harness.query_by_label("JSON body").is_none());
-        harness.event(Event::Text("x".into()));
+        fold_all(&mut harness, "JSON body");
+        harness.get_by_label("JSON body").focus();
         harness.run();
-        if is_folded {
-            click(&mut harness, "Fold line 4");
-            harness.get_by_label_contains("Read-only.");
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+        harness.run();
+        for key in keys {
+            press(&mut harness, *key);
         }
-        click_in_folded(&mut harness, row, column);
-        assert!(harness.query_by_label_contains("Read-only.").is_none());
-        harness.event(Event::Text("|".into()));
+        press(&mut harness, change);
+        assert!(value_of(&harness, "JSON body").starts_with(&expected));
+        // The list inside is still folded.
+        let ids = expected.find("[\n").unwrap()..=expected.find(']').unwrap();
+        let mut expected = expected;
+        expected.replace_range(ids, "[ … ] 2 items");
+        let shown = shown_in(&harness, "JSON body");
+        assert!(shown.starts_with(&expected), "{change:?}: {shown}");
+        assert!(shown.ends_with("\"last\": [ … ] 1 item\n}"), "{shown}");
+    }
+}
+
+/// The end of the part moves into a line that has more, so it cannot be hidden any longer.
+#[test]
+fn a_line_below_hidden_lines_can_be_joined_with_them() {
+    let mut harness = harness();
+    let text = json_text();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    fold_all(&mut harness, "JSON body");
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    for key in [Key::ArrowDown, Key::ArrowDown, Key::Home, Key::Backspace] {
+        press(&mut harness, key);
+    }
+    let shown = "{\n  \"first\": { … 2 items\n  },  \"last\": [ … ] 1 item\n}";
+    assert_eq!(shown_in(&harness, "JSON body"), shown);
+    let joined = text.replace("  },\n", "  },");
+    assert_eq!(value_of(&harness, "JSON body"), joined);
+}
+
+/// Goes to random places of a text with random folded parts.
+#[test]
+fn the_cursor_is_never_in_a_hidden_line() {
+    let mut harness = harness();
+    let text = json_text();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    let mut seed = 7_u32;
+    let mut random = |count: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % count
+    };
+    let keys = [
+        Key::ArrowDown,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+        Key::Home,
+        Key::End,
+    ];
+    for step in 0..80 {
+        let line = [1, 2, 4, 9, 10][random(5)];
+        let arrow = format!("line {line} of the body");
+        let arrow = harness.query_by_label_contains(&arrow);
+        if let Some(arrow) = arrow.filter(|_| step % 3 == 0) {
+            arrow.click();
+            harness.run();
+        }
+        let modifiers = [Modifiers::NONE, Modifiers::NONE, Modifiers::COMMAND][random(3)];
+        harness.key_press_modifiers(modifiers, keys[random(keys.len())]);
         harness.run();
-        let edited = value_of(&harness, "JSON body");
-        let (start, end) = edited.split_once('|').unwrap();
-        assert!(start.ends_with(before), "{row} {column}: {edited}");
-        assert_eq!(format!("{start}{end}"), text);
+        let before = shown_in(&harness, "JSON body");
+        type_text(&mut harness, "|");
+        assert_eq!(value_of(&harness, "JSON body").replace('|', ""), text);
+        let shown = shown_in(&harness, "JSON body");
+        assert!(shown.contains('|'), "{step}: {shown}");
+        press(&mut harness, Key::Backspace);
+        assert_eq!(shown_in(&harness, "JSON body"), before, "{step}");
+        assert_eq!(value_of(&harness, "JSON body"), text);
     }
 }
 
@@ -3427,127 +3585,109 @@ fn a_body_is_folded_with_the_keyboard_only() {
     show_body(&mut harness, Body::Json { text: text.clone() });
     harness.get_by_label("JSON body").focus();
     harness.run();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowDown);
-    harness.run();
-    let press = |harness: &mut TestHarness, key: Key| {
-        harness.key_press(key);
-        harness.run();
-    };
-    let tab_to = |harness: &mut TestHarness, name: &str| {
-        for _ in 0..80 {
-            if harness.get_by_label(name).is_focused() {
-                return;
-            }
-            press(harness, Key::Tab);
+    press(&mut harness, Key::Escape);
+    let arrow = "Fold line 4 of the body";
+    for _ in 0..3 {
+        if harness.get_by_label(arrow).is_focused() {
+            break;
         }
-        panic!("{name} cannot be reached");
-    };
-    press(&mut harness, Key::Escape);
-    tab_to(&mut harness, "Fold: JSON body");
-    press(&mut harness, Key::Enter);
-    harness.get_by_label_contains("Read-only.");
-
-    // Leaving at once keeps the cursor.
-    press(&mut harness, Key::Enter);
-    harness.event(Event::Text("|".into()));
-    harness.run();
-    assert_eq!(value_of(&harness, "JSON body"), format!("{text}|"));
-    press(&mut harness, Key::Backspace);
-    press(&mut harness, Key::Escape);
-    tab_to(&mut harness, "Fold: JSON body");
+        press(&mut harness, Key::Tab);
+    }
     press(&mut harness, Key::Space);
-
-    tab_to(&mut harness, "Fold line 4");
-    press(&mut harness, Key::Space);
-    assert!(folded_text(&harness, "first").contains("\"ids\": [ … ] 2 items"));
-    shortcut(&mut harness, Key::F);
-    harness.event(Event::Text("2".into()));
-    harness.run();
-    harness.get_by_label("1 of 1");
-    assert!(folded_text(&harness, "first").contains("      1,\n      2\n"));
-    press(&mut harness, Key::Escape);
-    assert!(harness.query_by_label("Find in the body").is_none());
-    harness.get_by_label_contains("Read-only.");
-    press(&mut harness, Key::Escape);
-    harness.event(Event::Text("4".into()));
-    harness.run();
-    let expected = text.replace("      2\n", "      42\n");
-    assert_eq!(value_of(&harness, "JSON body"), expected);
+    let shown = shown_in(&harness, "JSON body");
+    assert!(shown.contains("\"ids\": [ … ] 2 items\n  },"), "{shown}");
+    assert!(
+        harness
+            .get_by_label("Unfold line 4 of the body")
+            .is_focused()
+    );
+    press(&mut harness, Key::Enter);
+    assert_eq!(shown_in(&harness, "JSON body"), text);
 }
 
 #[test]
-fn a_search_goes_on_in_the_folded_body_and_back() {
+fn a_selection_can_go_over_a_folded_part() {
+    let mut harness = harness();
+    let text = json_text();
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    fold_all(&mut harness, "JSON body");
+    harness.get_by_label("JSON body").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    press(&mut harness, Key::ArrowDown);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    harness.run();
+    harness.event(Event::Copy);
+    harness.step();
+    let start = text.find("  \"first\"").unwrap();
+    let end = text.find("  \"last\"").unwrap();
+    assert_eq!(copied(&harness).as_deref(), Some(&text[start..end]));
+    harness.event(Event::Cut);
+    harness.run();
+    let rest = format!("{}{}", &text[..start], &text[end..]);
+    assert_eq!(value_of(&harness, "JSON body"), rest);
+    assert_eq!(
+        shown_in(&harness, "JSON body"),
+        "{\n  \"last\": [ … ] 1 item\n}"
+    );
+}
+
+#[test]
+fn a_search_opens_the_folded_parts_of_a_body() {
     let mut harness = harness();
     let text = "{\n  \"a\": [\n    \"me me\"\n  ],\n  \"b\": \"me\"\n}".to_owned();
-    show_body(&mut harness, Body::Json { text });
-    search_body(&mut harness, "JSON body", "me");
-    for _ in 0..3 {
-        if harness.query_by_label("2 of 3").is_none() {
-            click(&mut harness, "Next");
-        }
-    }
-    click(&mut harness, "Fold: JSON body");
-    harness.get_by_label("2 of 3");
-    click(&mut harness, "Fold all of the body");
-    assert!(!folded_text(&harness, "\"a\"").contains("me me"));
-    click(&mut harness, "Next");
-    harness.get_by_label("3 of 3");
-    assert!(!folded_text(&harness, "\"a\"").contains("me me"));
-    click(&mut harness, "Previous");
-    assert!(folded_text(&harness, "\"a\"").contains("me me"));
-    click(&mut harness, "Edit the body");
-    harness.get_by_label("2 of 3");
-    harness.event(Event::Text("|".into()));
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    fold_all(&mut harness, "JSON body");
+    harness.get_by_label("JSON body").focus();
     harness.run();
-    assert!(value_of(&harness, "JSON body").contains("\"me |me\""));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowDown);
+    harness.run();
+    press(&mut harness, Key::ArrowUp);
+    press(&mut harness, Key::Home);
+    shortcut(&mut harness, Key::F);
+    type_text(&mut harness, "me");
+    harness.get_by_label("3 of 3");
+    let folded = "{\n  \"a\": [ … ] 1 item\n  \"b\": \"me\"\n}";
+    assert_eq!(shown_in(&harness, "JSON body"), folded);
+    click(&mut harness, "Previous");
+    harness.get_by_label("2 of 3");
+    assert_eq!(shown_in(&harness, "JSON body"), text);
+    let place = |number: usize| {
+        let (start, found) = text.match_indices("me").nth(number).unwrap();
+        start..start + found.len()
+    };
+    assert_marks(&harness, "JSON body", place(1), &[place(0), place(2)]);
+    press(&mut harness, Key::Escape);
+    type_text(&mut harness, "|");
+    assert!(value_of(&harness, "JSON body").contains("\"me me|\""));
 }
 
 #[test]
-fn a_folded_body_never_shows_an_old_text() {
+fn a_folded_body_follows_every_change() {
     let mut harness = harness_with_tabs(&["One", "Two"]);
     let json = |text: &str| Body::Json { text: text.into() };
     show_body(&mut harness, json("{\n\"two\": 2}"));
-    click(&mut harness, "Fold: JSON body");
-    folded_text(&harness, "two");
+    click(&mut harness, "Fold line 1 of the body");
     click(&mut harness, "Tab One");
-    show_body(&mut harness, json("{\n\"one\": 1}"));
-    assert_eq!(value_of(&harness, "JSON body"), "{\n\"one\": 1}");
-    click(&mut harness, "Fold: JSON body");
-    folded_text(&harness, "one");
+    show_body(&mut harness, json("{\n\"one\": 1\n}"));
+    assert_eq!(shown_in(&harness, "JSON body"), "{\n\"one\": 1\n}");
     click(&mut harness, "Tab Two");
-    assert!(folded_text(&harness, "two").contains("\"two\": 2"));
+    assert_eq!(shown_in(&harness, "JSON body"), "{ … } 1 item");
 
     click(&mut harness, "Format");
-    assert_eq!(folded_text(&harness, "two"), "{\n  \"two\": 2\n}");
-    // A shorter text, while the place is behind its end.
-    request(&mut harness).body = json("[\né]");
-    harness.run();
-    assert_eq!(folded_text(&harness, "é"), "[\né]");
-    shortcut(&mut harness, Key::S);
-    let file = harness
-        .state()
-        .dir
-        .path()
-        .join("collections/api/requests/two.json");
-    let saved = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(&file, saved.replace('é', "from the disk")).unwrap();
-    harness.event(Event::WindowFocused(true));
-    wait_for(&mut harness, "from the disk");
-    harness.get_by_label_contains("Read-only.");
-
+    assert_eq!(shown_in(&harness, "JSON body"), "{\n  \"two\": 2\n}");
+    click(&mut harness, "Fold line 1 of the body");
+    show_body(&mut harness, json("[\né]"));
+    assert_eq!(shown_in(&harness, "JSON body"), "[\né]");
+    show_body(&mut harness, json("{\n\"two\": 2\n}"));
+    click(&mut harness, "Fold line 1 of the body");
     click(&mut harness, "Body type");
     click(&mut harness, "Text");
-    assert!(value_of(&harness, "Text body").contains("from the disk"));
+    assert_eq!(shown_in(&harness, "Text body"), "{\n\"two\": 2\n}");
     click(&mut harness, "Body type");
     click(&mut harness, "JSON");
-    assert!(value_of(&harness, "JSON body").contains("from the disk"));
-    // Also if something else changes the type.
-    click(&mut harness, "Fold: JSON body");
-    request(&mut harness).body = Body::None;
-    harness.run();
-    request(&mut harness).body = json("{}");
-    harness.run();
-    assert_eq!(value_of(&harness, "JSON body"), "{}");
+    assert_eq!(shown_in(&harness, "JSON body"), "{\n\"two\": 2\n}");
 }
 
 #[test]
@@ -3562,13 +3702,17 @@ fn a_yaml_text_can_be_folded() {
     show(&mut harness, "text/plain");
     assert!(harness.query_by_label("Fold: Text body").is_none());
     show(&mut harness, "application/yaml");
+    fold_all(&mut harness, "Text body");
+    assert_eq!(
+        shown_in(&harness, "Text body"),
+        "a: … 2 items\nc: | … 1 line\n"
+    );
     click(&mut harness, "Fold: Text body");
-    click(&mut harness, "Fold all of the body");
-    assert_eq!(folded_text(&harness, "a:"), "a: … 2 items\nc: | … 1 line\n");
+    click(&mut harness, "Unfold all");
+    assert_eq!(shown_in(&harness, "Text body"), text);
+    fold_all(&mut harness, "Text body");
     show(&mut harness, "text/plain");
-    assert!(value_of(&harness, "Text body").starts_with("a:\n  - b"));
-    show(&mut harness, "application/yaml");
-    assert!(value_of(&harness, "Text body").starts_with("a:\n  - b"));
+    assert_eq!(shown_in(&harness, "Text body"), text);
 }
 
 #[test]
@@ -3578,24 +3722,15 @@ fn messages_and_variables_of_graphql_can_be_folded() {
         text: text.into(),
         ..Message::default()
     };
-    show_body(
-        &mut harness,
-        Body::WebSocket {
-            messages: vec![
-                message("{\n\"a\": 1\n}"),
-                message("[\n2\n]"),
-                message("no\n"),
-            ],
-        },
-    );
-    click(&mut harness, "Fold: Message");
-    click(&mut harness, "Fold line 1");
-    folded_text(&harness, "{ … } 1 item");
+    let messages = ["{\n\"a\": 1\n}", "[\n2\n]", "no\n"].map(message).into();
+    show_body(&mut harness, Body::WebSocket { messages });
+    click(&mut harness, "Fold line 1 of the body");
+    assert_eq!(shown_in(&harness, "Message"), "{ … } 1 item");
     click(&mut harness, "Message 2");
-    assert_eq!(value_of(&harness, "Message"), "[\n2\n]");
-    click(&mut harness, "Fold: Message");
+    assert_eq!(shown_in(&harness, "Message"), "[\n2\n]");
+    click(&mut harness, "Fold line 1 of the body");
     click(&mut harness, "Remove message");
-    assert_eq!(value_of(&harness, "Message"), "no\n");
+    assert_eq!(shown_in(&harness, "Message"), "no\n");
     assert!(harness.query_by_label("Fold: Message").is_none());
 
     show_body(
@@ -3605,149 +3740,113 @@ fn messages_and_variables_of_graphql_can_be_folded() {
             variables: "{\n  \"id\": 1\n}".into(),
         },
     );
-    click(&mut harness, "Fold: GraphQL variables");
-    folded_text(&harness, "\"id\"");
-    assert_eq!(value_of(&harness, "GraphQL query"), "{\n  me\n}");
+    click(&mut harness, "Fold line 1 of the body");
+    assert_eq!(shown_in(&harness, "GraphQL variables"), "{ … } 1 item");
+    assert_eq!(shown_in(&harness, "GraphQL query"), "{\n  me\n}");
 }
 
 #[test]
 fn damaged_json_is_folded_and_its_problem_stays_marked() {
     let mut harness = harness();
     show_body(&mut harness, Body::Json { text: "x".into() });
-    assert!(
-        harness
-            .get_by_label("Fold: JSON body")
-            .accesskit_node()
-            .is_disabled()
-    );
-    fill(
-        &mut harness,
-        "JSON body",
-        "[\n  [\n    1,\n  ],\n  {{id}}\n",
-    );
+    let button = harness.get_by_label("Fold: JSON body");
+    assert!(button.accesskit_node().is_disabled());
+    let text = "[\n  [\n    1,\n  ],\n  {{id}}\n";
+    fill(&mut harness, "JSON body", text);
     harness.get_by_label_contains("Line 4: ");
-    click(&mut harness, "Fold: JSON body");
-    let color_of = |harness: &TestHarness, line: &str| {
-        let shapes = harness.output().shapes.iter();
-        let mut colors = shapes.filter_map(|clipped| match &clipped.shape {
-            Shape::Text(text) if text.galley.text() == line => {
-                Some(text.galley.job.sections[0].format.color)
-            }
-            _ => None,
-        });
-        colors.next().unwrap()
+    let color_of = |harness: &TestHarness, line: usize| {
+        let mut numbers = line_numbers(harness, "JSON body").into_iter();
+        numbers.find(|(number, ..)| *number == line).unwrap().2
     };
-    let usual = color_of(&harness, "1");
-    assert_ne!(color_of(&harness, "4"), usual);
-    assert_eq!(color_of(&harness, "2"), usual);
-    click(&mut harness, "Fold line 2");
-    assert_ne!(color_of(&harness, "2"), usual);
-    assert_eq!(color_of(&harness, "5"), usual);
+    let usual = color_of(&harness, 1);
+    assert_ne!(color_of(&harness, 4), usual);
+    assert_eq!(color_of(&harness, 2), usual);
+    click(&mut harness, "Fold line 2 of the body");
+    assert_ne!(color_of(&harness, 2), usual);
+    assert_eq!(color_of(&harness, 5), usual);
 }
 
 #[test]
-fn a_large_body_is_folded_in_the_background() {
+fn folding_all_keeps_the_top_of_a_long_body() {
     let mut harness = harness();
-    let lines: String = std::iter::repeat_n("  [\n    1\n  ],\n", 150_000).collect();
-    let text = format!("[\n{lines}  \"end\"\n]");
-    assert!(text.len() > 2_000_000);
-    let newer = text.replace("end", "newer");
-    // The view follows the change, because the editor needs very long for such a text.
-    show_body(&mut harness, Body::Json { text: "\n".into() });
-    click(&mut harness, "Fold: JSON body");
-    request(&mut harness).body = Body::Json { text };
-    harness.step();
-    harness.get_by_label("Looking for the parts");
-    wait_for(&mut harness, "Fold all of the body");
-    click(&mut harness, "Fold all of the body");
-    assert!(folded_text(&harness, "[ … ] 1 item").starts_with("[\n  [ … ] 1 item\n"));
-
-    // The place is kept, also if the text changes again while the thread works.
-    folded_view(&harness, "[ … ]").focus();
-    harness.step();
-    harness.key_press(Key::End);
+    let item = |id: usize| {
+        format!(
+            "  {{\n    \"id\": {id},\n    \"long\": \"{}\"\n  }}",
+            "x ".repeat(100)
+        )
+    };
+    let items: Vec<_> = (0..120).map(item).collect();
+    let text = format!("[\n{}\n]", items.join(",\n"));
+    show_body(&mut harness, Body::Json { text: text.clone() });
+    harness.get_by_label("JSON body").focus();
     harness.run();
-    folded_text(&harness, "\"end\"");
-    for text in [newer.replace("newer", "never shown"), newer] {
-        request(&mut harness).body = Body::Json { text };
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+    harness.run();
+    for _ in 0..90 {
+        harness.key_press(Key::ArrowDown);
         harness.step();
-        harness.get_by_label("Looking for the parts");
     }
-    wait_for(&mut harness, "Fold all of the body");
-    assert!(harness.query_by_label("Fold line 1").is_none());
-    folded_view(&harness, "],").focus();
-    harness.step();
-    harness.key_press(Key::End);
     harness.run();
-    folded_text(&harness, "\"newer\"");
+    let first = |harness: &TestHarness| line_numbers(harness, "JSON body")[0].0;
+    let top = first(&harness);
+    assert!(top > 10, "{top}");
+    fold_all(&mut harness, "JSON body");
+    let folded = first(&harness);
+    // An item has four lines, and a line that ends at the edge counts too.
+    assert!((top - 8..=top + 1).contains(&folded), "{top} {folded}");
+    click(&mut harness, "Fold: JSON body");
+    click(&mut harness, "Unfold all");
+    let opened = first(&harness);
+    assert!(folded.abs_diff(opened) <= 1, "{folded} {opened}");
+    assert_eq!(value_of(&harness, "JSON body"), text);
 }
 
 /// Run with: `cargo test --release --test app -- --ignored --nocapture folded_body`
 #[test]
 #[ignore = "measures time, needs a release build"]
-fn a_large_folded_body_stays_smooth() {
-    let time = |action: &mut dyn FnMut()| {
-        let start = Instant::now();
-        action();
-        start.elapsed()
-    };
-    let frames = |harness: &mut TestHarness| {
-        let mut frames: Vec<_> = (0..60).map(|_| time(&mut || harness.step())).collect();
+fn a_large_folded_body_is_not_slower() {
+    let frames = |harness: &mut TestHarness, action: &dyn Fn(&mut TestHarness)| {
+        let mut frames: Vec<_> = (0..30)
+            .map(|_| {
+                action(harness);
+                let start = Instant::now();
+                harness.step();
+                start.elapsed()
+            })
+            .collect();
         frames.sort();
-        (frames[30], frames[59])
+        frames[15]
     };
-    for bytes in [1_000_000, 20_000_000] {
-        let lines =
-            (0..).map(|id| format!("  {{\n    \"id\": {id},\n    \"name\": \"Üser\"\n  }},\n"));
-        let mut text = String::from("[\n");
-        for line in lines {
-            text.push_str(&line);
-            if text.len() > bytes {
-                break;
-            }
-        }
-        text.push_str("  0\n]");
+    let still = |_: &mut TestHarness| {};
+    let typing = |harness: &mut TestHarness| harness.event(Event::Text("x".into()));
+    for count in [6_000, 20_000] {
+        let item = |id: usize| format!("  {{\n    \"id\": {id},\n    \"name\": \"Üser\"\n  }}");
+        let items: Vec<_> = (0..count).map(item).collect();
+        let text = format!("[\n{}\n]", items.join(",\n"));
+        let bytes = text.len();
         let mut harness = harness();
-        show_body(&mut harness, Body::Json { text: "\n".into() });
-        // The first frame also frees what the editor has laid out.
-        let mut limit = Duration::from_millis(50);
-        if bytes < 2_000_000 {
-            request(&mut harness).body = Body::Json { text: text.clone() };
-            harness.run();
-            let (median, slowest) = frames(&mut harness);
-            println!("{bytes}: a frame of the editor takes {median:?}, slowest {slowest:?}");
-            limit += median;
-            harness.get_by_label("Fold: JSON body").focus();
-            harness.step();
-            harness.key_press(Key::Enter);
-        } else {
-            click(&mut harness, "Fold: JSON body");
-            request(&mut harness).body = Body::Json { text: text.clone() };
+        // Without folding.
+        let content_type = "text/plain".to_owned();
+        let plain = Body::Text {
+            text: text.clone(),
+            content_type,
+        };
+        show_body(&mut harness, plain);
+        harness.get_by_label("Text body").focus();
+        harness.run();
+        let plain = [frames(&mut harness, &still), frames(&mut harness, &typing)];
+        show_body(&mut harness, Body::Json { text });
+        harness.get_by_label("JSON body").focus();
+        harness.run();
+        let open = [frames(&mut harness, &still), frames(&mut harness, &typing)];
+        fold_all(&mut harness, "JSON body");
+        harness.get_by_label("JSON body").focus();
+        harness.run();
+        let folded = [frames(&mut harness, &still), frames(&mut harness, &typing)];
+        println!("{bytes} bytes, still and typing: {plain:?}, {open:?}, folded {folded:?}");
+        for (folded, plain) in folded.into_iter().zip(plain) {
+            assert!(folded < plain * 2 + Duration::from_millis(16));
         }
-        let start = Instant::now();
-        let first = time(&mut || harness.step());
-        let mut slowest = first;
-        while harness.query_by_label("Fold line 1").is_none() {
-            slowest = slowest.max(time(&mut || harness.step()));
-        }
-        let ready = start.elapsed();
-        for _ in 0..3 {
-            harness.step();
-        }
-        let (median, last) = frames(&mut harness);
-        harness.get_by_label("Fold all of the body").focus();
-        harness.step();
-        harness.key_press(Key::Enter);
-        let folded = time(&mut || harness.step());
-        println!(
-            "{bytes}: ready after {ready:?}, first frame {first:?}, slowest {slowest:?}, then \
-             {median:?} for a frame, slowest {last:?}, folding all {folded:?}"
-        );
-        assert!(slowest < limit, "{bytes}: {slowest:?}");
-        for time in [last, folded] {
-            assert!(time < Duration::from_millis(50), "{bytes}: {time:?}");
-        }
-        assert!(median < Duration::from_millis(16), "{bytes}: {median:?}");
     }
 }
 

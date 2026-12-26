@@ -1,213 +1,397 @@
-//! A body with arrows for folding, in the place of its editor.
+//! Folds parts of a text in its editor.
 //!
-//! An editor cannot hide lines, so this is only a view. It never changes the body, and it
-//! follows every change that comes from somewhere else.
+//! The editor always has the whole text. Hidden lines are only drawn without a height, so
+//! typing, undoing, copying, saving and sending do not know about them.
 
-use std::{
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, TryRecvError},
-    },
-    thread,
+use std::{ops::Range, sync::Arc};
+
+use askpad_core::{
+    document::Syntax,
+    folding::{Folds, Part, part_at, parts_of_lines},
 };
-
-use askpad_core::document::{Document, Syntax};
-use eframe::egui::{Frame, Key, Margin, Ui};
+use eframe::egui::{
+    Align, FontId, Galley, Key, Pos2, Rect, Response, TextEdit, Ui, Vec2,
+    epaint::text::{PlacedRow, Row, RowVisuals},
+    style::ScrollAnimation,
+    text::CCursor,
+};
 
 use crate::{
-    body_search::BodySearch,
-    fields::{Code, byte_index, cursor, editor_id},
-    viewer::Viewer,
+    fields::{VisibleLine, byte_index},
+    viewer::{ARROW_WIDTH, GUTTER_PADDING, arrow_button},
 };
 
-/// The parts of a longer text are found in the background.
-const SLOW_BYTES: usize = 2_000_000;
-
+/// The folded parts of the editor that was drawn last.
 #[derive(Default)]
 pub struct FoldedBody {
-    open: Option<Open>,
-}
-
-struct Open {
-    editor: &'static str,
-    view: View,
-    /// Where the view starts, in bytes. `None` until it was drawn.
-    place: Option<usize>,
-    /// Gives the focus to the view in the next frame. In the same frame, it would also get the
-    /// key that opened it.
-    take_focus: bool,
-    had_focus: bool,
-    leaves: bool,
-}
-
-enum View {
-    /// There is none for the text that the body has now.
-    Missing,
-    Running(Receiver<Document>),
-    Ready(Box<Viewer>),
+    editor: Option<Editor>,
 }
 
 impl FoldedBody {
-    /// Whether an editor shows its folded view.
-    pub fn is_open(&self, editor: &str) -> bool {
-        self.open.as_ref().is_some_and(|open| open.editor == editor)
-    }
-
-    /// Goes to the folded view, or back to the editor.
-    pub fn toggle(&mut self, editor: &'static str) {
-        match &mut self.open {
-            Some(open) if open.editor == editor => open.leaves = true,
-            _ => {
-                self.open = Some(Open {
-                    editor,
-                    view: View::Missing,
-                    place: None,
-                    take_focus: true,
-                    had_focus: false,
-                    leaves: false,
-                });
-            }
-        }
-    }
-
+    /// Forgets what is folded.
     pub fn close(&mut self) {
-        self.open = None;
+        self.editor = None;
     }
 
-    /// Closes the view unless it belongs to one of these editors.
-    pub fn keep_only(&mut self, editors: &[&str]) {
-        self.open.take_if(|open| !editors.contains(&open.editor));
-    }
-
-    /// Shows the view if it is open for this editor. Returns whether it is. Without a `syntax`,
-    /// the text cannot be folded.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        text: &str,
-        search: &mut BodySearch,
-        code: Code,
-        syntax: Option<Syntax>,
-    ) -> bool {
-        self.open
-            .take_if(|open| open.editor == code.name && syntax.is_none());
-        let open = self.open.as_mut().filter(|open| open.editor == code.name);
-        let (Some(open), Some(syntax)) = (open, syntax) else {
-            return false;
-        };
-        let id = editor_id(ui, code.name);
-        let is_new = open.place.is_none();
-        open.place.get_or_insert_with(|| {
-            let cursor = || cursor(ui.ctx(), id).map(|cursor| byte_index(text, cursor));
-            search.place(code.name).or_else(cursor).unwrap_or(0)
-        });
-        if is_new {
-            ui.ctx().request_repaint();
-        }
-        open.follow(ui, text, syntax);
-        open.ui(ui, search, code, is_new);
-        if open.leaves {
-            let place = match &open.view {
-                View::Ready(viewer) => Some(viewer.visible_place()),
-                _ => None,
-            };
-            search.return_to(ui.ctx(), code.name, id, text, place);
-            self.close();
-        }
-        true
+    /// The parts of an editor. Call it before the editor is drawn.
+    pub fn editor(&mut self, name: &'static str, text: &str, syntax: Syntax) -> &mut Editor {
+        self.editor
+            .take_if(|editor| editor.name != name || editor.syntax != syntax);
+        let editor = self.editor.get_or_insert_with(|| Editor::new(name, syntax));
+        editor.follow(text);
+        editor
     }
 }
 
-impl Open {
-    /// Makes a new view if the text is not the one that is shown.
-    fn follow(&mut self, ui: &Ui, text: &str, syntax: Syntax) {
-        if let View::Running(receiver) = &self.view {
-            match receiver.try_recv() {
-                Ok(document) if document.text() == text => self.view = self.ready(document),
-                Err(TryRecvError::Empty) => return,
-                _ => self.view = View::Missing,
-            }
+pub struct Editor {
+    name: &'static str,
+    syntax: Syntax,
+    text: String,
+    /// Where each line starts, in bytes.
+    lines: Vec<usize>,
+    parts: Vec<Part>,
+    folds: Folds,
+    /// The last text that was laid out, and the same without the hidden lines.
+    drawn: Option<(Arc<Galley>, Arc<Galley>)>,
+    /// Where the cursor was, in characters.
+    cursor: usize,
+    /// The first line on the screen, and how far its top is above the edge.
+    top: (usize, f32),
+    keeps_top: bool,
+    /// Whether Escape was the last key in the editor.
+    was_left: bool,
+}
+
+impl Editor {
+    fn new(name: &'static str, syntax: Syntax) -> Self {
+        Self {
+            name,
+            syntax,
+            text: String::new(),
+            lines: vec![0],
+            parts: Vec::new(),
+            folds: Folds::default(),
+            drawn: None,
+            cursor: 0,
+            top: (0, 0.0),
+            keeps_top: false,
+            was_left: false,
         }
-        if let View::Ready(viewer) = &self.view {
-            if viewer.document().text() == text {
-                return;
-            }
-            self.place = Some(viewer.visible_place());
-        }
-        self.view = if text.len() < SLOW_BYTES {
-            self.ready(Document::foldable(text.to_owned(), syntax))
-        } else {
-            let (sender, receiver) = mpsc::channel();
-            let (text, context) = (text.to_owned(), ui.ctx().clone());
-            thread::spawn(move || {
-                // The view can be closed by now.
-                let _ = sender.send(Document::foldable(text, syntax));
-                context.request_repaint();
-            });
-            View::Running(receiver)
-        };
     }
 
-    fn ready(&self, document: Document) -> View {
-        let mut viewer = Viewer::new(Arc::new(document));
-        viewer.show(self.place.unwrap_or(0));
-        View::Ready(Box::new(viewer))
+    /// Whether there is something to fold.
+    pub fn can_fold(&self) -> bool {
+        !self.parts.is_empty()
     }
 
-    fn ui(&mut self, ui: &mut Ui, search: &mut BodySearch, code: Code, is_new: bool) {
-        let mut has_focus = false;
-        let mut clicked = false;
-        ui.horizontal_wrapped(|ui| {
-            let mut button = |ui: &mut Ui, text: &str, name: &str| {
-                let button = ui.button(text);
-                has_focus |= button.has_focus();
-                clicked |= button.clicked();
-                button.accessible_name(name).clicked()
-            };
-            ui.weak("Read-only. Click to edit.");
-            if let View::Ready(viewer) = &mut self.view {
-                if !viewer.can_fold() {
-                    ui.weak("Nothing to fold.");
-                } else if button(ui, "Fold all", "Fold all of the body") {
-                    viewer.fold_all();
-                }
-                if viewer.can_fold() && button(ui, "Unfold all", "Unfold all of the body") {
-                    viewer.unfold_all();
-                }
-            }
-            self.leaves |= button(ui, "Edit", "Edit the body");
+    /// Leaves the outermost level open.
+    pub fn fold_all(&mut self) {
+        self.folds.fold_all(&self.parts);
+        self.folds_changed();
+        self.keeps_top = true;
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.folds.unfold_all();
+        self.folds_changed();
+        self.keeps_top = true;
+    }
+
+    fn folds_changed(&mut self) {
+        self.drawn = None;
+    }
+
+    /// Finds the parts of a new text. Those that did not change stay folded.
+    fn follow(&mut self, text: &str) {
+        if self.text == text {
+            return;
+        }
+        let new_lines = line_starts(text);
+        let folded = self.kept(text, &new_lines);
+        text.clone_into(&mut self.text);
+        self.lines = new_lines;
+        self.parts = parts_of_lines(text, self.syntax);
+        self.folds = Folds::new(&self.parts, |part| {
+            folded.binary_search(&part.first_row()).is_ok()
         });
-        let View::Ready(viewer) = &mut self.view else {
-            ui.weak("Looking for the parts");
+        self.folds_changed();
+    }
+
+    /// The first lines of the folded parts, counted in the new text.
+    fn kept(&self, text: &str, new_lines: &[usize]) -> Vec<usize> {
+        if self.folds.is_empty() {
+            return Vec::new();
+        }
+        let changed = changed_range(&self.text, text);
+        let mut kept = Vec::new();
+        for (index, part) in self.parts.iter().enumerate() {
+            if !self.folds.is_folded(index) {
+                continue;
+            }
+            let start = self.end_of_line(part.first_row());
+            if changed.start >= self.end_of_line(part.last_row()) {
+                kept.push(part.first_row());
+            } else if changed.end <= start {
+                kept.push(line_at(new_lines, start + text.len() - self.text.len()));
+            }
+        }
+        kept
+    }
+
+    fn end_of_line(&self, line: usize) -> usize {
+        let next = self.lines.get(line + 1);
+        next.map_or(self.text.len(), |next| next - 1)
+    }
+
+    /// Opens the parts that hide a range of bytes. Returns whether there were any.
+    pub fn reveal(&mut self, range: &Range<usize>) -> bool {
+        let mut is_new = false;
+        for place in [range.start, range.end] {
+            let line = line_at(&self.lines, place);
+            if self.folds.gap_around(line).is_some() {
+                self.folds.reveal(&self.parts, line);
+                self.folds_changed();
+                is_new = true;
+            }
+        }
+        is_new
+    }
+
+    /// Hides the folded lines of a text. The editor calls it for every text that it draws.
+    pub fn layout(&mut self, text: &str, galley: Arc<Galley>) -> Arc<Galley> {
+        self.follow(text);
+        if self.folds.is_empty() {
+            return galley;
+        }
+        if let Some((from, folded)) = &self.drawn
+            && Arc::ptr_eq(from, &galley)
+        {
+            return folded.clone();
+        }
+        let folded = Arc::new(without_hidden(&galley, &self.folds));
+        self.drawn = Some((galley, folded.clone()));
+        folded
+    }
+
+    /// Call it after the editor was drawn. The cursor is never in a hidden line: a change
+    /// there opens the part, and the arrow keys jump over it.
+    pub fn follow_cursor(&mut self, ui: &Ui, editor: &Response, text: &str, drawn: Drawn) {
+        self.follow(text);
+        let state = TextEdit::load_state(ui.ctx(), editor.id);
+        let Some(mut state) = state.filter(|_| editor.has_focus()) else {
             return;
         };
-        if !is_new && std::mem::take(&mut self.take_focus) {
-            viewer.take_focus();
+        let Some(mut range) = state.cursor.char_range() else {
+            return;
+        };
+        let before = std::mem::replace(&mut self.cursor, range.primary.index.0);
+        if self.folds.is_empty() {
+            return;
         }
-        // A click with the mouse takes the focus away, and with it the keys.
-        self.take_focus |= clicked && ui.memory(|memory| memory.focused().is_none());
-        self.take_focus |= search.view_bar(ui, code.name, viewer);
-        if self.take_focus {
-            ui.ctx().request_repaint();
+        let primary = byte_index(text, range.primary);
+        if editor.changed() {
+            if self.reveal(&(primary..primary)) {
+                ui.ctx().request_repaint();
+            }
+            return;
         }
 
-        viewer.mark_line(code.problem);
-        let response = Frame::new()
-            .fill(ui.visuals().extreme_bg_color)
-            .corner_radius(4)
-            .inner_margin(Margin::symmetric(0, 6))
-            .show(ui, |ui| {
-                ui.push_id((code.name, "folded"), |ui| viewer.ui(ui)).inner
-            })
-            .inner;
-        has_focus |= viewer.has_focus();
-        if has_focus {
-            search.remember(ui, code.name);
+        let hidden = |place: usize| self.folds.gap_around(line_at(&self.lines, place));
+        let character = |place: usize| CCursor::new(text[..place].chars().count());
+        let is_selection = range.primary.index != range.secondary.index;
+        // Such as after Ctrl+A. The end of the text can only be selected there.
+        let is_end = |place: usize| is_selection && place == text.len();
+        let mut is_moved = false;
+        if let Some((first, last)) = hidden(primary).filter(|_| !is_end(primary)) {
+            let next = self.lines.get(last + 1);
+            let next = next.filter(|_| range.primary.index.0 > before);
+            let place = next.copied().unwrap_or_else(|| self.end_of_line(first));
+            let mut target = character(place);
+            if let Some(x) = range.h_pos {
+                let y = drawn.galley.pos_from_cursor(target).center().y;
+                target = drawn.galley.cursor_from_pos(Vec2::new(x, y));
+            }
+            if range.primary.index.0 != before {
+                let rect = drawn.galley.pos_from_cursor(target);
+                ui.scroll_to_rect(rect.translate(drawn.position.to_vec2()), None);
+            }
+            if !is_selection {
+                range.secondary = target;
+            }
+            range.primary = target;
+            is_moved = true;
         }
-        // With Shift, a click selects text.
-        let (escape, shift) =
-            ui.input(|input| (input.key_pressed(Key::Escape), input.modifiers.shift));
-        self.leaves |= response.clicked() && !shift || escape && self.had_focus;
-        self.had_focus = has_focus;
+        let secondary = byte_index(text, range.secondary);
+        if let Some((first, _)) = hidden(secondary).filter(|_| !is_end(secondary)) {
+            range.secondary = character(self.end_of_line(first));
+            is_moved = true;
+        }
+        if is_moved {
+            self.cursor = range.primary.index.0;
+            state.cursor.set_char_range(Some(range));
+            TextEdit::store_state(ui.ctx(), editor.id, state);
+            ui.ctx().request_repaint();
+        }
     }
+
+    /// Draws the arrows, and what is left of the folded parts.
+    pub fn arrows(&mut self, ui: &Ui, editor: &Response, lines: &[VisibleLine], font: &FontId) {
+        let edge = ui.clip_rect().top();
+        if !self.keeps_top
+            && let Some(first) = lines.first()
+        {
+            self.top = (first.index, edge - first.top);
+        }
+        let mut toggled = None;
+        let mut takes_focus = self.takes_focus(ui, editor);
+        for line in lines {
+            let Some(index) = part_at(&self.parts, line.index) else {
+                continue;
+            };
+            let is_folded = self.folds.is_folded(index);
+            if is_folded {
+                let summary = self.parts[index].summary();
+                let color = ui.visuals().weak_text_color();
+                let galley = ui.painter().layout_no_wrap(summary, font.clone(), color);
+                ui.painter().galley(line.end, galley, color);
+            }
+            let size = Vec2::new(GUTTER_PADDING + ARROW_WIDTH, line.height);
+            let place = Pos2::new(line.left - size.x, line.top);
+            let rect = Rect::from_min_size(place, size);
+            let name = format!("line {} of the body", line.index + 1);
+            let arrow = arrow_button(ui, ui.painter(), editor.id, rect, &name, is_folded);
+            if std::mem::take(&mut takes_focus) {
+                arrow.request_focus();
+            }
+            if arrow.clicked() {
+                toggled = Some(index);
+            }
+        }
+        if let Some(index) = toggled {
+            self.folds.toggle(&self.parts, index);
+            self.folds_changed();
+            // A click with the mouse takes the focus away, and with it the keys.
+            if ui.memory(|memory| memory.focused().is_none()) {
+                editor.request_focus();
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// The editor needs Tab for itself, so Escape leads out of it. After that, egui would start
+    /// at the top of the window again, and never get to the arrows.
+    fn takes_focus(&mut self, ui: &Ui, editor: &Response) -> bool {
+        let (escape, tab) = ui.input(|input| {
+            let tab = input.key_pressed(Key::Tab) && input.modifiers.is_none();
+            (input.key_pressed(Key::Escape), tab)
+        });
+        if editor.lost_focus() && escape {
+            self.was_left = true;
+        } else if self.was_left && tab {
+            self.was_left = false;
+            return true;
+        } else if ui.memory(|memory| memory.focused().is_some()) {
+            self.was_left = false;
+        }
+        false
+    }
+
+    /// Scrolls to the line that was at the top before all parts were folded or opened.
+    pub fn keep_top(&mut self, ui: &Ui, drawn: Drawn) {
+        if !std::mem::take(&mut self.keeps_top) {
+            return;
+        }
+        let (line, above) = self.top;
+        let (shown, above) = match self.folds.gap_around(line) {
+            Some((first, _)) => (first, 0.0),
+            None => (line, above),
+        };
+        let start = self.lines.get(shown).copied().unwrap_or(self.text.len());
+        let cursor = CCursor::new(self.text[..start].chars().count());
+        let row = drawn.galley.pos_from_cursor(cursor);
+        let top = drawn.position.y + row.top() + above;
+        let rect = Rect::from_min_size(Pos2::new(drawn.position.x, top), ui.clip_rect().size());
+        ui.scroll_to_rect_animation(rect, Some(Align::Min), ScrollAnimation::none());
+        ui.ctx()
+            .request_discard("the top line of a folded text stays");
+    }
+
+    /// Whether a line, or one that is folded into it, is the given one. Both start at 0.
+    pub fn has_line(&self, shown: usize, line: usize) -> bool {
+        let hidden = self.folds.gap_around(line);
+        hidden.map_or(line, |(first, _)| first) == shown
+    }
+}
+
+/// The text of an editor as it was drawn, with its place.
+#[derive(Clone, Copy)]
+pub struct Drawn<'a> {
+    pub galley: &'a Galley,
+    pub position: Pos2,
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let breaks = text.bytes().enumerate().filter(|(_, byte)| *byte == b'\n');
+    std::iter::once(0)
+        .chain(breaks.map(|(index, _)| index + 1))
+        .collect()
+}
+
+fn line_at(lines: &[usize], place: usize) -> usize {
+    lines.partition_point(|start| *start <= place) - 1
+}
+
+/// The bytes of the old text that are not in the new one, or where something was added.
+fn changed_range(old: &str, new: &str) -> Range<usize> {
+    let same = |(a, b): &(u8, u8)| a == b;
+    let before = old.bytes().zip(new.bytes()).take_while(same).count();
+    let rest = old.len().min(new.len()) - before;
+    let ends = old.bytes().rev().zip(new.bytes().rev());
+    let after = ends.take(rest).take_while(same).count();
+    before..old.len() - after
+}
+
+/// Hidden rows keep their characters, because the places of the cursor are counted with them.
+fn without_hidden(galley: &Galley, folds: &Folds) -> Galley {
+    let mut folded = galley.clone();
+    folded.mesh_bounds = Rect::NOTHING;
+    (folded.num_vertices, folded.num_indices) = (0, 0);
+    let mut gaps = folds.gaps().peekable();
+    let mut blank = None;
+    let (mut line, mut bottom, mut removed) = (0, 0.0, 0.0);
+    for row in &mut folded.rows {
+        while gaps.next_if(|(_, last)| *last < line).is_some() {}
+        if gaps.peek().is_some_and(|(first, _)| *first < line) {
+            removed = row.max_y() - bottom;
+            row.pos.y = bottom;
+            row.row = Arc::new(hide(row, &mut blank));
+        } else {
+            row.pos.y -= removed;
+            bottom = row.max_y();
+            let mesh = &row.visuals.mesh;
+            folded.num_vertices += mesh.vertices.len();
+            folded.num_indices += mesh.indices.len();
+            folded.mesh_bounds |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+        }
+        line += usize::from(row.ends_with_newline);
+    }
+    folded.rect.max.y = bottom;
+    folded
+}
+
+fn hide(row: &PlacedRow, blank: &mut Option<Row>) -> Row {
+    let blank = blank.get_or_insert_with(|| {
+        let mut blank = Row::clone(&row.row);
+        blank.glyphs = Vec::new();
+        blank.size = Vec2::ZERO;
+        blank.visuals = RowVisuals::default();
+        blank
+    });
+    let mut hidden = blank.clone();
+    hidden.glyphs.clone_from(&row.glyphs);
+    for glyph in &mut hidden.glyphs {
+        // A selection colors the vertices, and there are none.
+        glyph.first_vertex = 0;
+    }
+    hidden
 }

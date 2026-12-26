@@ -3,12 +3,12 @@
 | Task | Start here |
 |---|---|
 | The editor of a request | [request_panel.rs](../../crates/askpad/src/request_panel.rs), [fields.rs](../../crates/askpad/src/fields.rs) (text fields and tables that know variables) |
-| The text of a body, with its line numbers | `code_field` and `line_numbers` in [fields.rs](../../crates/askpad/src/fields.rs), for every body that is text. `gutter_width` and `paint_line_number` in [viewer.rs](../../crates/askpad/src/viewer.rs) give it the look of the response. `Tab::json_problem` has the line that is marked |
+| The text of a body, with its line numbers | `code_field` and `visible_lines` in [fields.rs](../../crates/askpad/src/fields.rs), for every body that is text. `gutter_width` and `paint_line_number` in [viewer.rs](../../crates/askpad/src/viewer.rs) give it the look of the response. `Tab::json_problem` has the line that is marked |
 | The search in a body | [body_search.rs](../../crates/askpad/src/body_search.rs) (`BodySearch`, in `Tab::body_search`), drawn by `code_field`. See "Search" below |
 | The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images, [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) for events, [sent_panel.rs](../../crates/askpad/src/sent_panel.rs) for the request that was sent |
 | The filter of a JSON body, and the menu of a value | [json_filter.rs](../../crates/askpad/src/json_filter.rs). `Viewer::place` says which value was clicked or found |
-| Folding objects and lists | [folding.rs](../../crates/askpad-core/src/folding.rs) (`Part`, `Folds`), `arrow_button` in [viewer.rs](../../crates/askpad/src/viewer.rs), `fold_menu` in [response_panel.rs](../../crates/askpad/src/response_panel.rs). See "Folding" below |
-| Folding in the body of a request | [folded_body.rs](../../crates/askpad/src/folded_body.rs) (`FoldedBody`, in `Tab::folded_body`), `fold_button` and `body_field` in [request_panel.rs](../../crates/askpad/src/request_panel.rs). See "Folding" below |
+| Folding objects and lists | [folding.rs](../../crates/askpad-core/src/folding.rs) (`Part`, `Folds`), `arrow_button` in [viewer.rs](../../crates/askpad/src/viewer.rs), `fold_menu` for both in [response_panel.rs](../../crates/askpad/src/response_panel.rs). See "Folding" below |
+| Folding in the body of a request | [folded_body.rs](../../crates/askpad/src/folded_body.rs) (`FoldedBody`, in `Tab::folded_body`), `fold_button` in [request_panel.rs](../../crates/askpad/src/request_panel.rs). See "Folding" below |
 | Tabs, their menu, drafts, unsaved changes | [tab.rs](../../crates/askpad/src/tab.rs), [tab_bar.rs](../../crates/askpad/src/tab_bar.rs). "Close others" is `App::close_others`, "Save all" is `App::save_all` |
 | The line and the clock of a copy from the history | `history_line` in [request_panel.rs](../../crates/askpad/src/request_panel.rs), `clock` in [tab_bar.rs](../../crates/askpad/src/tab_bar.rs) |
 | The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
@@ -63,13 +63,17 @@ Folding only changes what `Viewer` draws. `Document` always has the whole text, 
 - The current match of a search opens the parts around it (`Folds::reveal`).
 - In a narrow panel, `fold_menu` gets a line of its own, or it would cover the tabs of the response.
 
-A `TextEdit` cannot hide lines, so the body of a request has a view for reading, which takes the place of the editor. Never cut text out of the editor to hide it: a request would be sent or saved without it.
+The body of a request is folded in its editor. A `TextEdit` cannot hide lines, so it always has the whole text, and `Editor::layout` in `folded_body.rs` draws the hidden rows without a height. Never cut text out of the editor to hide it: a request would be sent or saved without it, and undoing would lose it.
 
-- `FoldedBody` gets the text as `&str` and cannot change it. `body_field` draws either the view or `code_field`.
-- `Open::follow` compares the text in every frame and makes a new `Viewer` only if it changed. From `SLOW_BYTES` on, a thread does it, and nothing is shown until it is ready. An old text is never shown.
-- JSON bodies, the variables of GraphQL, YAML in a text body and messages that are valid JSON can be folded. The query of GraphQL is not JSON, so it has no button.
-- Another body type or another message closes the view. New ways to change these must call `FoldedBody::close` too.
-- A click, Enter, Escape and "Edit" lead back to the editor. `Viewer::visible_place` says where the cursor goes, and `BodySearch::return_to` puts it there. Enter works because egui turns it into a click on what has the focus.
+- A hidden row keeps its characters (`hide`), because egui counts the place of the cursor with them. It has no mesh, so its glyphs must not point into one, or a selection over it panics.
+- The rows here are whole lines (`folding::parts_of_lines`), not the rows of a `Document`, which splits long lines.
+- `Editor::follow` compares the text in every frame, and once more when egui draws a text that was just typed. A part stays folded if its hidden bytes did not change. The others open, also when something else changes the body, such as "Format".
+- The cursor is never in a hidden line (`Editor::follow_cursor`). The arrow keys jump over it, and a change there opens the part. Only a selection can end there, as after Ctrl+A. `the_cursor_is_never_in_a_hidden_line` tries this at random places.
+- A search opens the parts around its match with `Editor::reveal`, one frame before it scrolls there.
+- The editor needs Tab for itself. Escape leads out of it, and then Tab goes to the first arrow (`Editor::takes_focus`), because egui would start at the top of the window.
+- "Fold all" keeps the line at the top (`Editor::keep_top`).
+- JSON bodies, the variables of GraphQL, YAML in a text body and messages that start like JSON can be folded (`Code::folds`). The query of GraphQL is not JSON, so it has no arrows.
+- `FoldedBody` remembers one editor. Another message has the same editor, so choosing one calls `FoldedBody::close`.
 
 ## Search
 
@@ -82,7 +86,6 @@ A `TextEdit` cannot hide lines, so the body of a request has a view for reading,
 - `code_field` draws the marks behind the text: it reserves a shape before the `TextEdit`, which has no background of its own, and fills it when the places are known.
 - An editor has an id with its name. The usual ids of egui change when something appears above, and then the cursor and the focus are lost.
 - A closed bar gives the focus back one frame later, or the editor gets the key that closed it.
-- The search goes on when the folded view of a body opens or closes. `BodySearch::view_bar` draws the bar there, and the `Viewer` searches.
 
 ## Add a window
 

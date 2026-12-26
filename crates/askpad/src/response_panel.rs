@@ -434,7 +434,7 @@ fn done(
                 has_room = ui.available_width() >= FOLD_MENU_WIDTH;
                 if has_room {
                     let (viewers, filter) = (&mut shown.viewers, &mut shown.filter);
-                    fold_menu(ui, viewer_of(viewers, filter, is_filtered, shown.raw));
+                    viewer_menu(ui, viewer_of(viewers, filter, is_filtered, shown.raw));
                 }
             });
         }
@@ -442,7 +442,7 @@ fn done(
     if shown.section == Section::Body && !has_room {
         ui.with_layout(Layout::top_down(Align::Max), |ui| {
             let (viewers, filter) = (&mut shown.viewers, &mut shown.filter);
-            fold_menu(ui, viewer_of(viewers, filter, is_filtered, shown.raw));
+            viewer_menu(ui, viewer_of(viewers, filter, is_filtered, shown.raw));
         });
     }
 
@@ -572,20 +572,36 @@ fn viewer_of<'a>(
     Some(if is_raw { raw } else { pretty })
 }
 
-fn fold_menu(ui: &mut Ui, shown: Option<&mut Viewer>) {
+fn viewer_menu(ui: &mut Ui, shown: Option<&mut Viewer>) {
     let Some(viewer) = shown.filter(|viewer| viewer.can_fold()) else {
         return;
     };
-    ui.menu_button("Fold ⏷", |ui| {
+    match fold_menu(ui).1 {
+        Some(Folding::All) => viewer.fold_all(),
+        Some(Folding::None) => viewer.unfold_all(),
+        None => {}
+    }
+}
+
+/// What was chosen in a [`fold_menu`].
+pub enum Folding {
+    All,
+    None,
+}
+
+/// The menu for a response and for the body of a request, with its button.
+pub fn fold_menu(ui: &mut Ui) -> (egui::Response, Option<Folding>) {
+    let mut chosen = None;
+    let button = ui.menu_button("Fold ⏷", |ui| {
         if ui.button("Fold all").clicked() {
-            viewer.fold_all();
+            chosen = Some(Folding::All);
         }
         if ui.button("Unfold all").clicked() {
-            viewer.unfold_all();
+            chosen = Some(Folding::None);
         }
-    })
-    .response
-    .on_hover_text("Fold objects and lists");
+    });
+    let button = button.response.on_hover_text("Fold objects and lists");
+    (button, chosen)
 }
 
 /// A view of a text that a search bar can search.

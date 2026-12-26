@@ -14,9 +14,9 @@ use eframe::egui::{
 
 use crate::{
     fields::{byte_index, cursor},
+    folded_body::{Drawn, Editor},
     matches::Matches,
     response_panel::{Bar, Searched, search_bar},
-    viewer::Viewer,
 };
 
 const BAR_NAME: &str = "Find in the body";
@@ -109,23 +109,6 @@ impl BodySearch {
         returns
     }
 
-    /// Shows the bar above the folded view of an editor, if it is open there. Returns whether
-    /// it was closed.
-    pub fn view_bar(&mut self, ui: &mut Ui, editor: &'static str, viewer: &mut Viewer) -> bool {
-        let Some(open) = self.open.as_mut().filter(|open| open.editor == editor) else {
-            viewer.find("");
-            return false;
-        };
-        let focus = std::mem::take(&mut open.take_focus);
-        let bar = search_bar(ui, &mut open.typed, viewer, BAR_NAME, focus);
-        if bar.is_open {
-            self.keep_focus(ui, editor, &bar);
-        } else {
-            self.close();
-        }
-        !bar.is_open
-    }
-
     fn keep_focus(&mut self, ui: &Ui, editor: &'static str, bar: &Bar) {
         // A click with the mouse takes the focus away, and with it the keys.
         if bar.clicked && ui.memory(|memory| memory.focused().is_none()) {
@@ -134,33 +117,6 @@ impl BodySearch {
         if bar.has_focus || bar.clicked {
             self.remember(ui, editor);
         }
-    }
-
-    /// The byte where the current match of an editor starts.
-    pub fn place(&self, editor: &str) -> Option<usize> {
-        let open = self.open.as_ref().filter(|open| open.editor == editor)?;
-        Some(open.matches.matches.current()?.start)
-    }
-
-    /// Goes from the folded view back to the editor, with the cursor at a byte of the text.
-    pub fn return_to(
-        &mut self,
-        ctx: &Context,
-        editor: &'static str,
-        id: Id,
-        text: &str,
-        place: Option<usize>,
-    ) {
-        if let Some(place) = place {
-            set_cursor(ctx, id, text[..place].chars().count());
-            if let Some(open) = self.open.as_mut().filter(|open| open.editor == editor) {
-                open.matches.find(&open.typed, text, place);
-                // The cursor is what must be visible.
-                open.matches.matches.reveal = false;
-            }
-        }
-        self.returns_to = Some(editor);
-        ctx.request_repaint();
     }
 
     /// Call it when a part of this editor has the focus.
@@ -177,8 +133,8 @@ impl BodySearch {
         ui: &Ui,
         editor: &str,
         text: &str,
-        galley: &Galley,
-        position: Pos2,
+        Drawn { galley, position }: Drawn,
+        folds: Option<&mut Editor>,
     ) -> Vec<Shape> {
         let Some(open) = self.open.as_mut().filter(|open| open.editor == editor) else {
             return Vec::new();
@@ -191,7 +147,14 @@ impl BodySearch {
         if std::mem::take(&mut matches.matches.reveal)
             && let Some(found) = matches.current()
         {
-            scroll_to(ui, galley, position, found.start);
+            let place = matches.matches.current();
+            if folds.is_some_and(|folds| place.is_some_and(|place| folds.reveal(&place))) {
+                // Its place is only known when it is drawn.
+                matches.matches.reveal = true;
+                ui.ctx().request_repaint();
+            } else {
+                scroll_to(ui, galley, position, found.start);
+            }
         }
         matches.marks(ui, galley, position)
     }
@@ -314,7 +277,7 @@ impl Found {
             }
             let end = start + row.glyphs.len();
             let next = start + row.char_count_including_newline().0;
-            if origin.y + row.height() >= visible.min {
+            if row.height() > 0.0 && origin.y + row.height() >= visible.min {
                 let from = self.characters.partition_point(|found| found.end <= start);
                 for (index, found) in self.characters.iter().enumerate().skip(from) {
                     if found.start >= next {

@@ -3,7 +3,7 @@
 //! The parts come from the text itself. It can be damaged, cut off, or nested deeper than
 //! the stack allows.
 
-use crate::document::Row;
+use crate::document::{Row, Syntax, lines};
 
 const NONE: u32 = u32::MAX;
 
@@ -71,6 +71,19 @@ pub fn part_at(parts: &[Part], row: usize) -> Option<usize> {
     parts.binary_search_by_key(&row, Part::first_row).ok()
 }
 
+/// The parts of a text whose rows are its lines, however long they are.
+pub fn parts_of_lines(text: &str, syntax: Syntax) -> Vec<Part> {
+    parts_of(text, &lines(text), syntax)
+}
+
+pub(crate) fn parts_of(text: &str, rows: &[Row], syntax: Syntax) -> Vec<Part> {
+    match syntax {
+        Syntax::Plain => Vec::new(),
+        Syntax::Json => json_parts(text, rows),
+        Syntax::Yaml => yaml_parts(text, rows),
+    }
+}
+
 fn finish(mut parts: Vec<Part>) -> Vec<Part> {
     parts.retain(|part| part.last > part.first);
     parts.shrink_to_fit();
@@ -87,7 +100,7 @@ fn finish(mut parts: Vec<Part>) -> Vec<Part> {
     parts
 }
 
-pub(crate) fn json_parts(text: &str, rows: &[Row]) -> Vec<Part> {
+fn json_parts(text: &str, rows: &[Row]) -> Vec<Part> {
     let mut finder = JsonFinder::default();
     for (index, row) in rows.iter().enumerate() {
         finder.row = index as u32;
@@ -234,7 +247,7 @@ impl JsonFinder {
 }
 
 /// Goes by the indentation, without understanding everything that YAML allows.
-pub(crate) fn yaml_parts(text: &str, rows: &[Row]) -> Vec<Part> {
+fn yaml_parts(text: &str, rows: &[Row]) -> Vec<Part> {
     let mut finder = YamlFinder::default();
     let mut row = 0;
     while row < rows.len() {
@@ -493,6 +506,16 @@ impl Folds {
         word.is_some_and(|word| word & (1 << (part % 64)) != 0)
     }
 
+    pub fn new(parts: &[Part], is_folded: impl Fn(&Part) -> bool) -> Self {
+        let mut folds = Self::default();
+        folds.folded.resize(parts.len().div_ceil(64), 0);
+        for (index, part) in parts.iter().enumerate() {
+            folds.folded[index / 64] |= u64::from(is_folded(part)) << (index % 64);
+        }
+        folds.find_gaps(parts);
+        folds
+    }
+
     pub fn toggle(&mut self, parts: &[Part], part: usize) {
         self.folded.resize(parts.len().div_ceil(64), 0);
         self.folded[part / 64] ^= 1 << (part % 64);
@@ -501,12 +524,7 @@ impl Folds {
 
     /// Leaves the outermost level open.
     pub fn fold_all(&mut self, parts: &[Part]) {
-        self.folded.clear();
-        self.folded.resize(parts.len().div_ceil(64), 0);
-        for (index, part) in parts.iter().enumerate() {
-            self.folded[index / 64] |= u64::from(!part.is_root) << (index % 64);
-        }
-        self.find_gaps(parts);
+        *self = Self::new(parts, |part| !part.is_root);
     }
 
     pub fn unfold_all(&mut self) {
@@ -515,7 +533,7 @@ impl Folds {
 
     /// Opens every part that hides a row.
     pub fn reveal(&mut self, parts: &[Part], row: usize) {
-        if self.screen_row(row) == self.screen_row(row.saturating_sub(1)) && row > 0 {
+        if self.gap_around(row).is_some() {
             let before = parts.partition_point(|part| part.first_row() < row);
             let mut next = before.checked_sub(1);
             while let Some(index) = next {
@@ -551,6 +569,19 @@ impl Folds {
         }
     }
 
+    /// The hidden rows, each group with the row above it that stays.
+    pub fn gaps(&self) -> impl Iterator<Item = (usize, usize)> {
+        let gaps = self.gaps.iter();
+        gaps.map(|gap| (gap.first as usize, gap.last as usize))
+    }
+
+    /// The group that hides a row, or `None` if the row is shown.
+    pub fn gap_around(&self, row: usize) -> Option<(usize, usize)> {
+        let above = self.gaps.partition_point(|gap| (gap.first as usize) < row);
+        let gap = self.gaps[above.checked_sub(1)?];
+        (row <= gap.last as usize).then_some((gap.first as usize, gap.last as usize))
+    }
+
     pub fn hidden_rows(&self) -> usize {
         self.hidden as usize
     }
@@ -580,7 +611,7 @@ impl Folds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Document, Syntax};
+    use crate::document::Document;
 
     /// The rows on the screen.
     fn shown(document: &Document, folds: &Folds) -> String {
@@ -628,6 +659,26 @@ mod tests {
   "none": {},
   "text": "[ { \" ] ["
 }"#;
+
+    #[test]
+    fn parts_of_lines_do_not_split_long_lines() {
+        let long = "x".repeat(500);
+        let text = format!("{{\r\n\"{long}\": [\n1\n]\n}}");
+        let parts = parts_of_lines(&text, Syntax::Json);
+        let rows: Vec<_> = parts
+            .iter()
+            .map(|p| (p.first_row(), p.last_row()))
+            .collect();
+        assert_eq!(rows, [(0, 4), (1, 3)]);
+        let yaml = parts_of_lines(&format!("a: {long}\nb:\n  - 1\n"), Syntax::Yaml);
+        assert_eq!((yaml[0].first_row(), yaml[0].last_row()), (1, 2));
+        assert_eq!(parts_of_lines(&text, Syntax::Plain), []);
+
+        let folds = Folds::new(&parts, |part| part.first_row() == 1);
+        assert_eq!(folds.gaps().collect::<Vec<_>>(), [(1, 3)]);
+        let around: Vec<_> = (0..5).map(|row| folds.gap_around(row).is_some()).collect();
+        assert_eq!(around, [false, false, true, true, false]);
+    }
 
     #[test]
     fn objects_and_lists_are_folded_into_one_row() {
