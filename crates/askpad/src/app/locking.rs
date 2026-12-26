@@ -26,6 +26,10 @@ impl App {
         let roots = self.basics.collections.iter().cloned();
         self.workspace.entries = roots.map(|root| Entry::load(root, &self.local)).collect();
         self.scan_folder();
+        // More than one would make a long list.
+        if let [only] = &mut self.workspace.entries[..] {
+            only.is_open = true;
+        }
         self.restore_session();
     }
 

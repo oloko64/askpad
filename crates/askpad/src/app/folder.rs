@@ -16,6 +16,7 @@ use crate::{
 
 impl App {
     /// Adds collections that are new in the folder, and removes those that are gone.
+    /// A new one is closed if there are others.
     pub(super) fn scan_folder(&mut self) {
         let folder = self.basics.collections_dir.clone();
         let entries = self.workspace.entries.iter();
@@ -33,10 +34,14 @@ impl App {
             self.toasts.error(error.to_string());
             Vec::new()
         });
+        let had_none = self.workspace.entries.is_empty();
         for root in found {
             if !self.basics.closed.contains(&root) && self.workspace.entry(&root).is_none() {
                 self.workspace.entries.push(Entry::load(root, &self.local));
             }
+        }
+        if had_none && let [only] = &mut self.workspace.entries[..] {
+            only.is_open = true;
         }
         self.workspace.sort();
     }

@@ -51,6 +51,7 @@ impl Entry {
         }
     }
 
+    /// Starts closed, because only the caller knows whether the user asked for it.
     pub fn load(root: PathBuf, local: &LocalStore) -> Self {
         let mut entry = Self {
             store: Store::load(&root),
@@ -59,7 +60,7 @@ impl Entry {
             tokens: Arc::default(),
             certificates: Arc::default(),
             root,
-            is_open: true,
+            is_open: false,
             open_folders: HashSet::new(),
         };
         entry.load_local(local);
@@ -146,13 +147,15 @@ impl Workspace {
         }
     }
 
-    /// Opens a collection. Opening it a second time changes nothing.
+    /// Opens a collection for the user, and shows its content.
     pub fn open(&mut self, root: &Path, local: &LocalStore) -> Result<(), Error> {
         let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
-        if self.entries.iter().any(|entry| entry.root == root) {
+        if let Some(entry) = self.entry_mut(&root) {
+            entry.is_open = true;
             return Ok(());
         }
-        let entry = Entry::load(root, local);
+        let mut entry = Entry::load(root, local);
+        entry.is_open = true;
         if let Err(error) = &entry.store {
             return Err(error.clone());
         }

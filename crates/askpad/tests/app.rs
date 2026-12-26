@@ -3763,6 +3763,113 @@ fn a_renamed_collection_moves_and_keeps_its_requests() {
     harness.get_by_label("Zulu");
 }
 
+fn is_listed(harness: &TestHarness, row: &str) -> bool {
+    harness.query_by_role_and_label(Role::Button, row).is_some()
+}
+
+#[test]
+fn more_than_one_collection_starts_closed() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    choose(&mut harness, "api", "New folder…");
+    fill(&mut harness, "Name", "Users");
+    click(&mut harness, "Create");
+    create_request(&mut harness, "Users", "Nested");
+    create_request(&mut harness, "api", "One");
+
+    // The only one is open, but its folders are not.
+    let mut harness = restart(harness);
+    assert!(is_listed(&harness, "One") && is_listed(&harness, "Users"));
+    assert!(!is_listed(&harness, "Nested"));
+
+    create_second(&mut harness);
+    create_request(&mut harness, "second", "Two");
+    assert!(is_listed(&harness, "One") && is_listed(&harness, "Two"));
+
+    // Also the one of the active tab is closed.
+    let mut harness = restart(harness);
+    assert_eq!(request(&mut harness).name, "Two");
+    for hidden in ["One", "Users", "Two"] {
+        assert!(!is_listed(&harness, hidden), "{hidden}");
+    }
+
+    // What the user opens stays open when the files are read again.
+    click(&mut harness, "api");
+    click(&mut harness, "Users");
+    change_on_disk(&harness, "one.json", "https://theirs");
+    focus_window(&mut harness);
+    assert!(is_listed(&harness, "One") && is_listed(&harness, "Nested"));
+    assert!(!is_listed(&harness, "Two"));
+}
+
+#[test]
+fn a_closed_collection_opens_when_it_is_used() {
+    let mut harness = harness();
+    create_collection(&mut harness, "api");
+    create_request(&mut harness, "api", "One");
+    create_second(&mut harness);
+    create_request(&mut harness, "second", "Two");
+
+    let mut harness = restart(harness);
+    create_request(&mut harness, "api", "New");
+    assert!(is_listed(&harness, "One") && is_listed(&harness, "New"));
+    assert!(!is_listed(&harness, "Two"));
+
+    shortcut(&mut harness, Key::K);
+    harness.event(Event::Text("two".into()));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(is_listed(&harness, "Two"));
+
+    // One that is in the list already can be opened again.
+    let mut harness = restart(harness);
+    assert!(!is_listed(&harness, "One"));
+    let root = harness.state().dir.path().join("collections/api");
+    harness.state_mut().app.as_mut().unwrap().import(&root);
+    harness.run();
+    assert!(is_listed(&harness, "One") && !is_listed(&harness, "Two"));
+}
+
+#[test]
+fn a_collection_that_appears_is_closed_if_there_are_others() {
+    let mut harness = harness();
+    let folder = harness.state().dir.path().join("collections");
+    for (collection, request) in [("first", "One"), ("second", "Two")] {
+        let mut store = Store::create(&folder, &Collection::new(collection)).unwrap();
+        let request = Request {
+            name: request.into(),
+            ..Request::default()
+        };
+        store.create_request(Path::new(""), &request).unwrap();
+        focus_window(&mut harness);
+    }
+    assert!(is_listed(&harness, "second"));
+    assert!(is_listed(&harness, "One") && !is_listed(&harness, "Two"));
+}
+
+#[test]
+fn collections_stay_closed_after_unlocking() {
+    let (_runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness_with_secrets(&server);
+    create_second(&mut harness);
+    set_password(&mut harness);
+
+    let mut harness = restart(harness);
+    unlock(&mut harness, PASSWORD, "Collections");
+    assert!(is_listed(&harness, "api") && !is_listed(&harness, "login"));
+
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    assert!(!is_listed(&harness, "login"));
+    click(&mut harness, "second");
+    harness.get_by_label("No requests yet");
+    click(&mut harness, "Unlock…");
+    unlock(&mut harness, PASSWORD, "Collections");
+    assert!(!is_listed(&harness, "login"));
+    harness.get_by_label("No requests yet");
+}
+
 #[test]
 fn collections_move_to_a_new_folder() {
     let (runtime, server) = server(ResponseTemplate::new(200));
