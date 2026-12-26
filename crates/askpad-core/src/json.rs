@@ -30,6 +30,14 @@ pub fn is_valid(text: &str) -> bool {
     serde_json::from_str::<IgnoredAny>(text).is_ok()
 }
 
+/// Whether a content type says that a text is one JSON value. The ones for many values,
+/// such as `application/x-ndjson`, do not.
+pub fn is_content_type(content_type: &str) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    let kind = kind.to_ascii_lowercase();
+    matches!(kind.as_str(), "application/json" | "text/json") || kind.ends_with("+json")
+}
+
 /// Indents JSON. Returns `None` if the text is not valid JSON.
 pub fn format(text: &str) -> Option<String> {
     is_valid(text).then(|| reindent(text))

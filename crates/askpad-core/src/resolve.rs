@@ -18,7 +18,9 @@ pub struct Resolved {
 }
 
 pub fn resolve(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Resolved {
-    run(request, collection, &mut Resolver::new(scopes))
+    let mut resolved = run(request, collection, &mut Resolver::new(scopes));
+    check_json(request, &mut resolved);
+    resolved
 }
 
 /// A request that is sent, and what is needed to show it later.
@@ -33,7 +35,8 @@ pub struct Traced {
 /// Like [`resolve`], for a request that is shown after it was sent.
 pub fn trace(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Traced {
     let mut values = Resolver::traced(scopes);
-    let resolved = run(request, collection, &mut values);
+    let mut resolved = run(request, collection, &mut values);
+    check_json(request, &mut resolved);
     let trace = values.take_trace();
 
     let mut names: std::collections::BTreeSet<_> = scopes.names().into_iter().collect();
@@ -112,18 +115,32 @@ fn run(request: &Request, collection: Option<&Collection>, values: &mut Resolver
         variables: Vec::new(),
         ..request.clone()
     };
-    let mut problems = std::mem::take(&mut values.problems);
-    if problems.is_empty()
-        && let (Body::Json { text }, Body::Json { text: result }) = (&request.body, &resolved.body)
-        && text != result
-        && json::check_template(text).is_ok()
-        && !json::is_valid(result)
-    {
-        problems.push(Problem::BrokenJson);
-    }
     Resolved {
         request: resolved,
-        problems,
+        problems: std::mem::take(&mut values.problems),
+    }
+}
+
+/// Adds a problem if the body must be JSON and is not. What is sent decides, but the reason
+/// comes from the text with the names of the variables, so it cannot show a value.
+fn check_json(request: &Request, resolved: &mut Resolved) {
+    let Some(sent) = resolved.request.body.json() else {
+        return;
+    };
+    let (Body::Json { text } | Body::Text { text, .. }) = &request.body else {
+        return;
+    };
+    let is_complete = resolved.problems.is_empty();
+    if text.trim().is_empty() || is_complete && json::is_valid(sent) {
+        return;
+    }
+    match json::check_template(text) {
+        Err(problem) => resolved
+            .problems
+            .push(Problem::InvalidJson(problem.to_string())),
+        Ok(()) if is_complete => resolved.problems.push(Problem::BrokenJson),
+        // Without all values, nobody knows.
+        Ok(()) => {}
     }
 }
 
@@ -389,6 +406,56 @@ mod tests {
         let problems = |value| resolve(&request, None, &scopes(&[("a", value)])).problems;
         assert_eq!(problems("fine"), []);
         assert_eq!(problems(r#"say "hi""#), [Problem::BrokenJson]);
+    }
+
+    #[test]
+    fn notices_json_that_was_typed_wrong() {
+        let problems = |body: Body| {
+            let request = Request {
+                body,
+                ..Request::default()
+            };
+            let scopes = scopes(&[("a", "hush-1"), ("rest", ", 2]"), ("type", "text/json")]);
+            let resolved = resolve(&request, None, &scopes);
+            let traced = trace(&request, None, &scopes);
+            assert_eq!(traced.resolved, resolved);
+            let problems = resolved.problems.iter().map(ToString::to_string);
+            problems.collect::<Vec<_>>()
+        };
+        let json = |text: &str| problems(Body::Json { text: text.into() });
+        let text = |text: &str, content_type: &str| {
+            problems(Body::Text {
+                text: text.into(),
+                content_type: content_type.into(),
+            })
+        };
+        let wrong = "[\n  \"{{a}}\",,\n  3\n]";
+        let reason = "The JSON body is not valid. Line 2: expected value";
+        assert_eq!(json(wrong), [reason]);
+        for content_type in [
+            "application/json",
+            "Application/Problem+JSON; charset=utf-8",
+            "{{type}}",
+        ] {
+            assert_eq!(text(wrong, content_type), [reason], "{content_type}");
+        }
+        for content_type in ["text/plain", "application/x-ndjson", "application/yaml", ""] {
+            assert!(text(wrong, content_type).is_empty(), "{content_type}");
+        }
+        for valid in ["", " \n", "[1]", "[\"{{a}}\"]", "[1 {{rest}}"] {
+            assert!(json(valid).is_empty(), "{valid}");
+        }
+
+        // Both are listed, because "Send anyway" is for all of them.
+        let missing = "{{nope}} is not defined";
+        assert_eq!(json("[{{nope}}]"), [missing]);
+        assert_eq!(
+            json("[{{nope}},]"),
+            [
+                missing,
+                "The JSON body is not valid. Line 1: expected value"
+            ]
+        );
     }
 
     #[test]

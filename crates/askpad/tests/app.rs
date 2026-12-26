@@ -1044,6 +1044,62 @@ fn an_empty_variable_stops_the_request() {
 }
 
 #[test]
+fn malformed_json_is_only_sent_after_a_question() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let received = || {
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        let bodies = requests.into_iter().map(|request| request.body);
+        let bodies = bodies.map(|body| String::from_utf8(body).unwrap());
+        bodies.collect::<Vec<_>>()
+    };
+    let wrong = "[\n  1,,\n  2\n]";
+    *request(&mut harness) = Request {
+        method: "POST".into(),
+        url: server.uri(),
+        ..Request::default()
+    };
+    show_body(&mut harness, Body::Json { text: wrong.into() });
+    let warning = "The JSON body is not valid. Line 2: expected value";
+    for count in 0..2 {
+        click(&mut harness, "Send");
+        wait_for(&mut harness, warning);
+        assert_eq!(received(), vec![wrong; count]);
+        click(&mut harness, "Send anyway");
+        wait_for(&mut harness, "200 OK");
+        assert_eq!(received(), vec![wrong; count + 1]);
+    }
+    shortcut(&mut harness, Key::Enter);
+    wait_for(&mut harness, warning);
+    fill(&mut harness, "JSON body", "[1]");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(received()[2..], ["[1]"]);
+
+    // The note above the editor follows the content type.
+    let content_type = "text/plain".into();
+    let text = wrong.into();
+    show_body(&mut harness, Body::Text { text, content_type });
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(received()[3..], [wrong]);
+    assert!(harness.query_by_label("Line 2: expected value").is_none());
+    harness
+        .get_by(|node| {
+            node.role() == Role::TextInput && node.value().as_deref() == Some("text/plain")
+        })
+        .focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(Event::Paste("application/problem+json".into()));
+    harness.run();
+    harness.get_by_label("Line 2: expected value");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, warning);
+    assert_eq!(received().len(), 4);
+}
+
+#[test]
 fn variables_are_used_and_can_differ_per_environment() {
     let (runtime, server) = server(ResponseTemplate::new(200));
     let mut harness = harness();
@@ -2089,6 +2145,8 @@ fn the_sent_body_is_shown_in_every_window_size() {
     };
     harness.run();
     click(&mut harness, "Send");
+    // A string cannot have a line break.
+    click(&mut harness, "Send anyway");
     wait_for(&mut harness, "200 OK");
     click(&mut harness, "Request");
     let text = copy_with(&mut harness, "Copy the sent body");
@@ -3246,7 +3304,7 @@ fn the_cursor_decides_what_is_searched() {
         server(ResponseTemplate::new(200).set_body_raw("needle", "text/plain"));
     let mut harness = harness();
     let url = server.uri();
-    let text = "needle needle".to_owned();
+    let text = "\"needle needle\"".to_owned();
     show_body(&mut harness, Body::Json { text });
     request(&mut harness).url = url;
     click(&mut harness, "Send");

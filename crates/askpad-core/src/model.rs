@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{sync::leaks::is_secret_name, variables::references};
+use crate::{json, sync::leaks::is_secret_name, variables::references};
 
 /// Version of files that every version of askpad can read.
 pub const FORMAT_VERSION: u32 = 1;
@@ -457,6 +457,17 @@ pub struct Request {
     pub captures: Vec<Capture>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub options: Options,
+}
+
+impl Body {
+    /// The text of a body that must be JSON.
+    pub fn json(&self) -> Option<&str> {
+        match self {
+            Self::Json { text } => Some(text),
+            Self::Text { text, content_type } if json::is_content_type(content_type) => Some(text),
+            _ => None,
+        }
+    }
 }
 
 impl Request {

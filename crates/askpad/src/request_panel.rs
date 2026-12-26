@@ -681,7 +681,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             }
             Body::Text { content_type, .. } => {
                 let width = (ui.available_width() - 110.0).min(260.0);
-                text_field(ui, content_type, "Content type", width);
+                changed |= text_field(ui, content_type, "Content type", width).changed();
             }
             _ => {}
         }
@@ -726,6 +726,7 @@ fn body_editor(ui: &mut Ui, tab: &mut Tab) -> Option<Action> {
             let code = Code {
                 name: "Text body",
                 folds: yaml(content_type),
+                problem,
                 ..Code::default()
             };
             changed |= code_field(ui, text, search, folded, code).changed();

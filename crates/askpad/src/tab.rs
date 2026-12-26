@@ -41,7 +41,7 @@ pub enum ResponseState {
         since: Instant,
     },
     Failed(String),
-    /// Not sent, because of its variables.
+    /// Not sent until the user agrees, for example because a variable has no value.
     Blocked(Vec<Problem>),
     Done(Box<Shown>),
     Socket(Box<SocketView>),
@@ -455,12 +455,11 @@ impl Tab {
 
     pub fn check_json(&mut self) {
         self.json_problem = match &self.request.body {
-            Body::Json { text } if !text.trim().is_empty() => json::check_template(text).err(),
-            Body::GraphQl { variables, .. } if !variables.trim().is_empty() => {
-                json::check_template(variables).err()
-            }
-            _ => None,
-        };
+            Body::GraphQl { variables, .. } => Some(variables.as_str()),
+            body => body.json(),
+        }
+        .filter(|text| !text.trim().is_empty())
+        .and_then(|text| json::check_template(text).err());
     }
 }
 

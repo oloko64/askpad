@@ -102,7 +102,7 @@ Write `{{name}}` anywhere in a request. If a name is defined more than once, the
 
 Folders have no variables, but they have headers and auth of their own: right-click a folder and choose "Settings…". For its requests, they win over the ones of the collection, and the innermost folder wins. The "Auth" of a request shows where it comes from.
 
-If a variable is not defined or has no value, askpad says so and does not send the request. Otherwise, an empty `{{id}}` would turn `DELETE /users/{{id}}` into `DELETE /users/`.
+If a variable is not defined or has no value, askpad says so and does not send the request. Otherwise, an empty `{{id}}` would turn `DELETE /users/{{id}}` into `DELETE /users/`. It does the same if a JSON body has a mistake, and names the line. "Send anyway" sends the request as it is.
 
 The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. A token or password that you type into the auth or a header becomes a secret variable when you save. Click the lock to share the value of one, or to make it secret again.
 
