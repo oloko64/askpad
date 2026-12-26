@@ -6,6 +6,7 @@
 | The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images, [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) for events, [sent_panel.rs](../../crates/askpad/src/sent_panel.rs) for the request that was sent |
 | The filter of a JSON body, and the menu of a value | [json_filter.rs](../../crates/askpad/src/json_filter.rs). `Viewer::place` says which value was clicked or found |
 | Tabs, drafts, unsaved changes | [tab.rs](../../crates/askpad/src/tab.rs), [tab_bar.rs](../../crates/askpad/src/tab_bar.rs) |
+| The line and the clock of a copy from the history | `history_line` in [request_panel.rs](../../crates/askpad/src/request_panel.rs), `clock` in [tab_bar.rs](../../crates/askpad/src/tab_bar.rs) |
 | The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
 | Small questions, such as names and "Save changes?" | [modals.rs](../../crates/askpad/src/modals.rs) (`Modal`), handled by `App::confirmed` and `App::answered` |
 | Variables, headers, auth and certificates of a collection | [settings.rs](../../crates/askpad/src/settings.rs), [certificate_panel.rs](../../crates/askpad/src/certificate_panel.rs) |
@@ -25,7 +26,7 @@
 - Every field and button needs a name for screen readers, with `accessible_name` if it has no text. The tests use the same names.
 - A menu of the right mouse button also needs a button, such as "Value" next to "Filter", for the keyboard and screen readers.
 - `reveal_button` remembers a value for as long as the app runs. Where a secret must be hidden again, keep the state with the data, as `SentView` does.
-- The bundled fonts have no icons. Symbols such as ⚙ come from the fonts of the system. If a symbol is not common, draw it, as `search_button` in `sidebar.rs` does.
+- The bundled fonts have no icons. Symbols such as ⚙ come from the fonts of the system. If a symbol is not common, draw it, as `search_button` in `sidebar.rs` and `clock` in `tab_bar.rs` do.
 - A texture is created once and kept, as in `PictureView`. It must not be larger than `max_texture_side`.
 - Text that appears when a field loses the focus can move a button away during the click on it. Show it while the user types.
 - The highlighted button is the safe choice. "Push anyway" and "Allow this server" are therefore never highlighted.

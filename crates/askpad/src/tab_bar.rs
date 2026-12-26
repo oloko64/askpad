@@ -1,8 +1,11 @@
 //! The row of open requests.
 
-use eframe::egui::{self, Button, RichText, ScrollArea, Ui};
+use eframe::egui::{
+    self, Atom, Atoms, Button, Color32, Painter, Rect, RichText, ScrollArea, Stroke, Ui,
+};
+use jiff::Zoned;
 
-use crate::{tab::Tab, theme};
+use crate::{history_window, tab::Tab, theme};
 
 pub enum Action {
     Select(u64),
@@ -46,20 +49,34 @@ fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
     if name.len() < tab.request.name.len() {
         name.push('…');
     }
-    let atoms = (
+    let mut atoms = Atoms::new((
         RichText::new(method)
             .small()
             .monospace()
             .color(theme::method_color(method, dark)),
         RichText::new(name),
-    );
+    ));
+    if tab.history.is_some() {
+        atoms.push_left(Atom::paint(egui::Vec2::splat(12.0), |ui, args| {
+            clock(ui.painter(), args.rect, args.fallback_text_color);
+        }));
+    }
+    let note = if tab.history.is_some() {
+        ", from the history"
+    } else {
+        ""
+    };
     let response = ui
         .add(Button::selectable(is_active, atoms))
-        .on_hover_text(match &tab.source {
-            Some(source) => source.path.display().to_string(),
-            None => "Not saved yet".into(),
+        .on_hover_text(match (&tab.source, &tab.history) {
+            (Some(source), _) => source.path.display().to_string(),
+            (None, Some(copy)) => {
+                let sent = history_window::sent(copy.time, &Zoned::now());
+                format!("From the history, {sent}")
+            }
+            (None, None) => "Not saved yet".into(),
         })
-        .accessible_name(format!("Tab {}", tab.request.name));
+        .accessible_name(format!("Tab {}{note}", tab.request.name));
     if is_active && ui.input(|input| input.pointer.any_released()) {
         response.scroll_to_me(None);
     }
@@ -90,4 +107,13 @@ fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
         action = Some(Action::Close(tab.id));
     }
     action
+}
+
+/// The bundled fonts have no symbol for it.
+fn clock(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.2, color);
+    let center = rect.center();
+    painter.circle_stroke(center, 5.0, stroke);
+    painter.line_segment([center, center - egui::vec2(0.0, 3.2)], stroke);
+    painter.line_segment([center, center + egui::vec2(2.4, 0.0)], stroke);
 }

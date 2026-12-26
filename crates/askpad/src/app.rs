@@ -424,6 +424,8 @@ impl App {
 
     fn request_and_response(&mut self, ui: &mut Ui, context: &tab::Context) {
         let active = self.active;
+        let original = self.original_of(active);
+        let is_wanted = request_panel::history_line(ui, &self.tabs[active], original.is_some());
         let action = request_panel::url_bar(ui, &mut self.tabs[active], context);
         self.request_action(ui, action);
         ui.add_space(4.0);
@@ -462,6 +464,10 @@ impl App {
                 let action = request_panel::sections(ui, &mut self.tabs[active], context);
                 self.request_action(ui, action);
             });
+        if let Some(FileSource { root, path }) = original.filter(|_| is_wanted) {
+            self.workspace.reveal(&root, &path);
+            self.open(root, path);
+        }
     }
 
     fn response(&mut self, ui: &mut Ui) {
@@ -972,6 +978,7 @@ impl App {
                     tab.request.name.clone_from(&request.name);
                     tab.saved = saved;
                     tab.source = Some(FileSource { root, path });
+                    tab.history = None;
                     if close && !tab.is_changed() {
                         let id = tab.id;
                         self.close(id);
@@ -1177,6 +1184,13 @@ impl App {
                 }
                 source.path = moved;
             }
+            if let Some(copy) = &mut tab.history
+                && let Some(original) = &mut copy.original
+                && original.root == root
+                && let Some(moved) = moved_path(&original.path, old, new)
+            {
+                original.path = moved;
+            }
         }
         if let Some(entry) = self.workspace.entry_mut(root) {
             entry.open_folders = entry
@@ -1185,6 +1199,13 @@ impl App {
                 .map(|folder| moved_path(&folder, old, new).unwrap_or(folder))
                 .collect();
         }
+    }
+
+    /// The request that a copy from the history was sent from, if it is still there.
+    fn original_of(&self, index: usize) -> Option<FileSource> {
+        let original = self.tabs[index].history.as_ref()?.original.as_ref()?;
+        let node = self.workspace.store(&original.root)?.node(&original.path);
+        node.map(|_| original.clone())
     }
 
     fn open(&mut self, root: PathBuf, path: PathBuf) {

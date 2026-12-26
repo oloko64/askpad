@@ -75,6 +75,8 @@
 
 - `Scope` in `history_window.rs` says what the window shows: a collection ("History…" in its menu), one request ("History…" in its menu, or "History" next to the response), or requests outside of a collection ("History of unsaved requests…" in the ⚙ menu). While the secrets are locked, all of them are disabled.
 - `Summary::path` is the file that a request was sent from. The history of one request is the list of its collection, limited to this path. Entries of older versions have none. Do not guess it by name.
+- A click on an entry opens a copy, not the request itself. `Tab::history` (`HistoryCopy`) marks it until it is saved as a new request, and `SavedTab` keeps it. `Tab::saved` is what was sent, so the copy counts as unchanged until it is edited. The same entry is opened again only if its copy was edited or sent.
+- `HistoryCopy::original` is the request that the entry was sent from, for "Open original". It follows the file, as `Summary::path` does: `App::moved` and `App::forget_history` change both.
 - `Tab::origin` is set when a request is sent, because the tab can be saved, renamed or detached before the answer arrives. `App::record` uses only this.
 - Everything that renames or moves a request must call `App::move_history`, as `App::moved` does. Everything that deletes or creates one must call `App::forget_history`, or a new request gets the entries of an older one with the same path.
 - These functions change nothing while the store is locked or if the index cannot be read. An item that is renamed while locked therefore loses its entries. They are still in the history of the collection.

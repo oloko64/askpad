@@ -133,6 +133,18 @@ pub struct Origin {
     pub path: Option<PathBuf>,
 }
 
+/// Where a request from the history comes from. Its tab has a copy of what was sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCopy {
+    pub id: Uuid,
+    /// Milliseconds since 1970.
+    pub time: i64,
+    /// The request that it was sent from. It follows the file, and is `None` once that is
+    /// gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<Source>,
+}
+
 /// A tab as it is kept until the next start.
 impl fmt::Debug for SavedTab {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -152,6 +164,8 @@ pub struct SavedTab {
     draft: Option<Box<(Request, Request)>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     captured: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<HistoryCopy>,
 }
 
 impl SavedTab {
@@ -170,11 +184,17 @@ impl SavedTab {
                 tab.refresh(&current);
                 Some(tab)
             }
-            (source, Some(draft), _) => Some(Tab {
-                collection: source.map(|source| source.root).or(self.collection),
-                captured: self.captured,
-                ..Tab::new(id, draft.0)
-            }),
+            (source, Some(draft), _) => {
+                let (request, saved) = *draft;
+                let is_copy = self.history.is_some();
+                Some(Tab {
+                    collection: source.map(|source| source.root).or(self.collection),
+                    captured: self.captured,
+                    history: self.history,
+                    saved: if is_copy { saved } else { Request::default() },
+                    ..Tab::new(id, request)
+                })
+            }
             (_, None, _) => None,
         }
     }
@@ -185,7 +205,10 @@ pub struct Tab {
     pub source: Option<Source>,
     /// The collection whose variables are used until there is a source.
     pub collection: Option<PathBuf>,
-    /// The request as it is on disk, with the values of its secrets.
+    /// Set until the copy is saved as a request of its own.
+    pub history: Option<HistoryCopy>,
+    /// The request as it is on disk, with the values of its secrets. For a copy from the
+    /// history, it is what was sent.
     pub saved: Request,
     pub request: Request,
     /// Values that responses put into variables of the request. They are never
@@ -216,6 +239,7 @@ impl Tab {
             id,
             source: None,
             collection: None,
+            history: None,
             saved: Request::default(),
             request,
             captured: BTreeMap::new(),
@@ -252,9 +276,10 @@ impl Tab {
         SavedTab {
             source: self.source.clone(),
             collection: self.collection.clone(),
-            draft: (self.request != self.saved)
+            draft: (self.request != self.saved || self.history.is_some())
                 .then(|| Box::new((self.request.clone(), self.saved.clone()))),
             captured: self.captured.clone(),
+            history: self.history.clone(),
         }
     }
 
@@ -300,7 +325,7 @@ impl Tab {
 
     /// A new tab that was not used yet.
     pub fn is_blank(&self) -> bool {
-        self.source.is_none() && !self.is_changed()
+        self.source.is_none() && self.history.is_none() && !self.is_changed()
     }
 
     /// Sends the request. With `force`, unknown variables are sent as they are written.
