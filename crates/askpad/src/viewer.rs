@@ -7,11 +7,13 @@ use std::{ops::Range, sync::Arc};
 
 use askpad_core::{
     document::{Document, Syntax},
+    folding::{Folds, part_at},
     json::{self, Token},
 };
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Galley, Id, Key, PointerButton,
-    Pos2, Rect, Response, Sense, TextFormat, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
+    Pos2, Rect, Response, Sense, Shape, Stroke, TextFormat, TextStyle, Ui, UiBuilder, Vec2,
+    WidgetInfo,
     accesskit::Role,
     text::{CCursor, LayoutJob},
 };
@@ -21,11 +23,17 @@ use crate::theme;
 const BAR_SIZE: f32 = 10.0;
 const MIN_HANDLE: f32 = 24.0;
 const GUTTER_PADDING: f32 = 10.0;
+/// Next to the padding of the numbers, which also belongs to the arrow.
+const ARROW_WIDTH: f32 = 8.0;
+/// Room for the summary of a folded part, in characters.
+const MAX_SUMMARY: usize = 24;
 const MAX_MATCHES: usize = 10_000;
 
 pub struct Viewer {
     document: Arc<Document>,
-    /// First visible row, with a fraction for smooth scrolling.
+    folds: Folds,
+    /// First visible row on the screen, with a fraction for smooth scrolling. Rows inside of
+    /// folded parts do not count.
     top: f64,
     left: f32,
     /// Byte offsets where the selection started and where it ends.
@@ -39,10 +47,20 @@ pub struct Viewer {
     reveal: bool,
 }
 
+/// A visible row.
+struct Shown {
+    row: usize,
+    y: f32,
+    galley: Arc<Galley>,
+    /// The end of the hidden text, if a part that starts here is folded.
+    hidden_end: Option<usize>,
+}
+
 impl Viewer {
     pub fn new(document: Arc<Document>) -> Self {
         Self {
             document,
+            folds: Folds::default(),
             top: 0.0,
             left: 0.0,
             selection: None,
@@ -54,6 +72,36 @@ impl Viewer {
         }
     }
 
+    /// Whether there is something to fold.
+    pub fn can_fold(&self) -> bool {
+        !self.document.parts().is_empty()
+    }
+
+    /// Leaves the outermost level open.
+    pub fn fold_all(&mut self) {
+        self.change_folds(|folds, document| folds.fold_all(document.parts()));
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.change_folds(|folds, _| folds.unfold_all());
+    }
+
+    /// Keeps the row at the top where it is.
+    fn change_folds(&mut self, change: impl FnOnce(&mut Folds, &Document)) {
+        let row = self.top_row();
+        change(&mut self.folds, &self.document);
+        self.top = self.folds.screen_row(row) as f64 + self.top.fract();
+    }
+
+    fn top_row(&self) -> usize {
+        let row = self.folds.document_row(self.top as usize);
+        row.min(self.document.row_count() - 1)
+    }
+
+    fn screen_rows(&self) -> usize {
+        self.document.row_count() - self.folds.hidden_rows()
+    }
+
     /// Marks a text and shows the first place after the top of the view.
     pub fn find(&mut self, needle: &str) {
         if self.needle == needle {
@@ -61,8 +109,7 @@ impl Viewer {
         }
         needle.clone_into(&mut self.needle);
         self.matches = self.document.find(needle, MAX_MATCHES);
-        let top = (self.top as usize).min(self.document.row_count().saturating_sub(1));
-        let top = self.document.row_range(top).start;
+        let top = self.document.row_range(self.top_row()).start;
         let next = self.matches.partition_point(|found| found.start < top);
         self.current = if next < self.matches.len() { next } else { 0 };
         self.reveal = !self.matches.is_empty();
@@ -102,13 +149,19 @@ impl Viewer {
 
     fn reveal_match(&mut self, visible_rows: f64, char_width: f32, width: f32) {
         self.reveal = false;
-        let Some(found) = self.matches.get(self.current) else {
+        let Some(found) = self.matches.get(self.current).cloned() else {
             return;
         };
         let row = self.document.row_at(found.start);
-        let is_visible = (self.top..self.top + visible_rows - 1.0).contains(&(row as f64));
+        let last_row = self.document.row_at(found.end.saturating_sub(1));
+        self.change_folds(|folds, document| {
+            folds.reveal(document.parts(), row);
+            folds.reveal(document.parts(), last_row);
+        });
+        let screen_row = self.folds.screen_row(row) as f64;
+        let is_visible = (self.top..self.top + visible_rows - 1.0).contains(&screen_row);
         if !is_visible {
-            self.top = row as f64 - visible_rows / 3.0;
+            self.top = screen_row - visible_rows / 3.0;
         }
         let start = found.start - self.document.row_range(row).start;
         let before = self.document.row_text(row)[..start].chars().count();
@@ -146,8 +199,10 @@ impl Viewer {
             ui.fonts_mut(|fonts| (fonts.row_height(&font), fonts.glyph_width(&font, '0')));
         let digits = self.document.line_count().max(100).ilog10() + 1;
         let gutter = digits as f32 * char_width + 2.0 * GUTTER_PADDING;
+        let arrow_width = GUTTER_PADDING + ARROW_WIDTH;
+        let arrows = if self.can_fold() { ARROW_WIDTH } else { 0.0 };
         let text_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + gutter, rect.top()),
+            Pos2::new(rect.left() + gutter + arrows, rect.top()),
             rect.max - Vec2::splat(BAR_SIZE),
         );
         let visible_rows = f64::from(text_rect.height() / row_height);
@@ -155,7 +210,12 @@ impl Viewer {
         let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect));
         ui.set_clip_rect(rect.intersect(ui.clip_rect()));
 
-        if response.hovered() {
+        // An arrow is a button of its own, so the text is not hovered there.
+        let is_over_arrows = ui.input(|i| {
+            let hovered = i.pointer.hover_pos();
+            hovered.is_some_and(|p| p.x >= text_rect.left() - arrow_width && p.x < text_rect.left())
+        });
+        if response.hovered() || is_over_arrows && response.contains_pointer() {
             let delta = ui.input(egui::InputState::smooth_scroll_delta);
             self.top -= f64::from(delta.y / row_height);
             self.left -= delta.x;
@@ -173,8 +233,13 @@ impl Viewer {
         if self.reveal {
             self.reveal_match(visible_rows, char_width, text_rect.width());
         }
-        let max_top = (self.document.row_count() as f64 - visible_rows + 1.0).max(0.0);
-        let content_width = (self.document.widest_row() + 2) as f32 * char_width;
+        let max_top = (self.screen_rows() as f64 - visible_rows + 1.0).max(0.0);
+        let summary = if self.folds.is_empty() {
+            0
+        } else {
+            MAX_SUMMARY
+        };
+        let content_width = (self.document.widest_row() + summary + 2) as f32 * char_width;
         let max_left = (content_width - text_rect.width()).max(0.0);
         self.vertical_bar(ui, id, rect, visible_rows, max_top);
         self.horizontal_bar(ui, id, text_rect, content_width, max_left);
@@ -195,29 +260,32 @@ impl Viewer {
 
         let first = self.top as usize;
         let last = (self.top + visible_rows).ceil() as usize + 1;
-        let last = last.min(self.document.row_count());
-        let top = self.top;
-        let y_of = |row: usize| rect.top() + ((row as f64 - top) * f64::from(row_height)) as f32;
+        let last = last.min(self.screen_rows());
         let x = text_rect.left() - self.left;
-
-        let rows: Vec<(usize, Arc<Galley>)> = (first..last)
-            .map(|row| (row, self.layout_row(ui, row, &font)))
+        let mut texts = Vec::new();
+        let rows: Vec<Shown> = (first..last)
+            .map(|screen_row| {
+                let row = self.folds.document_row(screen_row);
+                let offset = (screen_row as f64 - self.top) * f64::from(row_height);
+                let summary = self.summary(row);
+                texts.push(match &summary {
+                    Some((summary, _)) => format!("{}{summary}", self.document.row_text(row)),
+                    None => self.document.row_text(row).to_owned(),
+                });
+                Shown {
+                    row,
+                    y: rect.top() + offset as f32,
+                    galley: self.layout_row(ui, row, summary.as_ref().map(|s| &*s.0), &font),
+                    hidden_end: summary.map(|(_, end)| end),
+                }
+            })
             .collect();
 
-        response.widget_info(|| {
-            let visible = first.min(last)..last;
-            let text: Vec<_> = visible.map(|row| self.document.row_text(row)).collect();
-            WidgetInfo::labeled(Role::Label, true, text.join("\n"))
-        });
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, texts.join("\n")));
         if let Some(pos) = response.interact_pointer_pos() {
-            let offset = rows
-                .iter()
-                .rev()
-                .find(|(row, _)| pos.y >= y_of(*row))
-                .or(rows.first())
-                .map(|(row, galley)| self.offset_at(*row, galley, pos.x - x));
-            if let Some(offset) = offset {
-                self.select(ui, &response, offset);
+            let shown = rows.iter().rev().find(|shown| pos.y >= shown.y);
+            if let Some(shown) = shown.or(rows.first()) {
+                self.select(ui, &response, shown, pos.x - x);
             }
         }
 
@@ -229,8 +297,9 @@ impl Viewer {
         let numbers = ui
             .painter()
             .with_clip_rect(Rect::from_min_max(rect.min, text_rect.max));
-        for (row, galley) in rows {
-            let y = y_of(row);
+        let mut toggled = None;
+        for shown in rows {
+            let (row, y) = (shown.row, shown.y);
             let origin = Pos2::new(x, y);
             let row_range = self.document.row_range(row);
             let from = self
@@ -242,34 +311,62 @@ impl Viewer {
                 }
                 let strength = if index == self.current { 0.6 } else { 0.25 };
                 let color = theme::warning(ui.visuals().dark_mode).gamma_multiply(strength);
-                self.paint_range(&text_painter, row, &galley, found, origin, color);
+                self.paint_range(&text_painter, &shown, found, origin, color);
             }
             if let Some(selected) = &selected {
                 let color = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
-                self.paint_range(&text_painter, row, &galley, selected, origin, color);
+                self.paint_range(&text_painter, &shown, selected, origin, color);
             }
-            text_painter.galley(Pos2::new(x, y), galley, ui.visuals().text_color());
+            text_painter.galley(origin, shown.galley, ui.visuals().text_color());
             if let Some(line) = self.document.line_number(row) {
                 numbers.text(
-                    Pos2::new(text_rect.left() - GUTTER_PADDING, y),
+                    Pos2::new(text_rect.left() - GUTTER_PADDING - arrows, y),
                     Align2::RIGHT_TOP,
                     line,
                     font.clone(),
                     ui.visuals().weak_text_color(),
                 );
             }
+            if let Some(part) = part_at(self.document.parts(), row) {
+                let arrow = Rect::from_min_size(
+                    Pos2::new(text_rect.left() - arrow_width, y),
+                    Vec2::new(arrow_width, row_height),
+                );
+                let line = (0..=row)
+                    .rev()
+                    .find_map(|row| self.document.line_number(row));
+                let is_folded = self.folds.is_folded(part);
+                if arrow_button(ui, &numbers, id, arrow, line.unwrap_or(1), is_folded) {
+                    toggled = Some(part);
+                }
+            }
+        }
+        if let Some(part) = toggled {
+            self.change_folds(|folds, document| folds.toggle(document.parts(), part));
+            ui.request_repaint();
         }
         response
     }
 
-    fn layout_row(&self, ui: &Ui, row: usize, font: &FontId) -> Arc<Galley> {
+    /// What is shown after a row if a part that starts there is folded, and where the
+    /// hidden text ends.
+    fn summary(&self, row: usize) -> Option<(String, usize)> {
+        let parts = self.document.parts();
+        let part = part_at(parts, row).filter(|part| self.folds.is_folded(*part))?;
+        let end = self.document.row_range(parts[part].last_row()).end;
+        Some((parts[part].summary(), end))
+    }
+
+    fn layout_row(&self, ui: &Ui, row: usize, summary: Option<&str>, font: &FontId) -> Arc<Galley> {
         let text = self.document.row_text(row);
         let plain = ui.visuals().text_color();
         let mut job = LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
         job.break_on_newline = false;
         match self.document.syntax() {
-            Syntax::Plain => job.append(text, 0.0, TextFormat::simple(font.clone(), plain)),
+            Syntax::Plain | Syntax::Yaml => {
+                job.append(text, 0.0, TextFormat::simple(font.clone(), plain));
+            }
             Syntax::Json => {
                 for (token, range) in json::tokens(text, self.document.starts_in_string(row)) {
                     let color = token_color(token, ui.visuals().dark_mode).unwrap_or(plain);
@@ -277,28 +374,45 @@ impl Viewer {
                 }
             }
         }
+        if let Some(summary) = summary {
+            let weak = TextFormat::simple(font.clone(), ui.visuals().weak_text_color());
+            job.append(summary, 0.0, weak);
+        }
         ui.painter().layout_job(job)
     }
 
-    fn offset_at(&self, row: usize, galley: &Galley, x: f32) -> usize {
-        let cursor = galley.cursor_from_pos(Vec2::new(x, 0.0));
-        let text = self.document.row_text(row);
-        let index = text
+    /// The place for the pointer in a row, and where a selection starts or ends there. They
+    /// are only different behind the `…` of a folded part: the place is its start, so that
+    /// it leads to the whole value, and the selection has the hidden text too.
+    fn offsets_at(&self, shown: &Shown, x: f32) -> (usize, usize) {
+        let cursor = shown.galley.cursor_from_pos(Vec2::new(x, 0.0)).index.0;
+        let range = self.document.row_range(shown.row);
+        let text = self.document.row_text(shown.row);
+        if let Some((index, _)) = text.char_indices().nth(cursor) {
+            return (range.start + index, range.start + index);
+        }
+        let Some(hidden_end) = shown.hidden_end else {
+            return (range.end, range.end);
+        };
+        let last = text
             .char_indices()
-            .nth(cursor.index.0)
-            .map_or(text.len(), |(index, _)| index);
-        self.document.row_range(row).start + index
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        let is_behind = cursor >= text.chars().count() + " …".chars().count();
+        let end = if is_behind { hidden_end } else { range.end };
+        (range.start + last, end)
     }
 
-    fn select(&mut self, ui: &Ui, response: &Response, offset: usize) {
+    fn select(&mut self, ui: &Ui, response: &Response, shown: &Shown, x: f32) {
+        let (place, offset) = self.offsets_at(shown, x);
         if ui.input(|i| i.pointer.any_pressed()) {
-            self.place = Some(offset);
+            self.place = Some(place);
         }
         if response.triple_clicked() {
-            let range = self.document.row_range(self.document.row_at(offset));
-            self.selection = Some((range.start, range.end));
+            let range = self.document.row_range(shown.row);
+            self.selection = Some((range.start, shown.hidden_end.unwrap_or(range.end)));
         } else if response.double_clicked() {
-            let range = word_at(self.document.text(), offset);
+            let range = word_at(self.document.text(), place);
             self.selection = Some((range.start, range.end));
         } else if ui.input(|i| i.pointer.primary_pressed()) {
             let anchor = match self.selection {
@@ -316,24 +430,27 @@ impl Viewer {
     fn paint_range(
         &self,
         painter: &egui::Painter,
-        row: usize,
-        galley: &Galley,
+        shown: &Shown,
         selected: &Range<usize>,
         origin: Pos2,
         color: Color32,
     ) {
-        let range = self.document.row_range(row);
-        if selected.start > range.end || selected.end < range.start {
+        let (range, galley) = (self.document.row_range(shown.row), &shown.galley);
+        let end = shown.hidden_end.unwrap_or(range.end);
+        if selected.start > end || selected.end < range.start {
             return;
         }
-        let text = self.document.row_text(row);
+        let text = self.document.row_text(shown.row);
         let x_of = |offset: usize| {
             let chars = text[..offset - range.start].chars().count();
             galley.pos_from_cursor(CCursor::new(chars)).left()
         };
-        let left = x_of(selected.start.max(range.start));
+        let left = x_of(selected.start.clamp(range.start, range.end));
         let mut right = x_of(selected.end.min(range.end));
-        if selected.end > range.end {
+        if selected.end > range.end && shown.hidden_end.is_some() {
+            right = galley.size().x;
+        }
+        if selected.end > end {
             // Shows that the line break is selected too.
             right += 5.0;
         }
@@ -377,7 +494,7 @@ impl Viewer {
                         Key::PageUp => self.top -= page,
                         Key::PageDown => self.top += page,
                         Key::Home => (self.top, self.left) = (0.0, 0.0),
-                        Key::End => self.top = self.document.row_count() as f64,
+                        Key::End => self.top = self.screen_rows() as f64,
                         Key::A if modifiers.command => {
                             self.selection = Some((0, self.document.text().len()));
                         }
@@ -400,7 +517,7 @@ impl Viewer {
         if max_top <= 0.0 || track.height() < MIN_HANDLE {
             return;
         }
-        let share = (visible_rows / self.document.row_count() as f64) as f32;
+        let share = (visible_rows / self.screen_rows() as f64) as f32;
         let handle = (track.height() * share).clamp(MIN_HANDLE, track.height());
         let travel = track.height() - handle;
         let response = ui.interact(track, id.with("vertical"), Sense::click_and_drag());
@@ -442,6 +559,40 @@ impl Viewer {
         );
         paint_handle(ui, &response, handle);
     }
+}
+
+/// Returns whether the arrow was clicked.
+fn arrow_button(
+    ui: &Ui,
+    painter: &egui::Painter,
+    id: Id,
+    rect: Rect,
+    line: u32,
+    is_folded: bool,
+) -> bool {
+    // It also takes drags, or they would select text.
+    let response = ui.interact(rect, id.with(("fold", line)), Sense::click_and_drag());
+    let action = if is_folded { "Unfold" } else { "Fold" };
+    response
+        .widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{action} line {line}")));
+    let visuals = ui.visuals();
+    let color = if response.hovered() || response.has_focus() {
+        visuals.strong_text_color()
+    } else {
+        visuals.weak_text_color()
+    };
+    let points = if is_folded {
+        [(-2.0, -4.0), (3.0, 0.0), (-2.0, 4.0)]
+    } else {
+        [(-4.0, -2.0), (4.0, -2.0), (0.0, 3.0)]
+    };
+    let points = points.map(|(x, y)| rect.center() + Vec2::new(x, y));
+    painter.add(Shape::convex_polygon(points.to_vec(), color, Stroke::NONE));
+    if response.has_focus() {
+        let stroke = visuals.widgets.hovered.fg_stroke;
+        painter.rect_stroke(rect.shrink(1.0), 2, stroke, egui::StrokeKind::Inside);
+    }
+    response.clicked()
 }
 
 fn paint_handle(ui: &Ui, response: &Response, rect: Rect) {

@@ -29,6 +29,9 @@ use crate::{
     viewer::Viewer,
 };
 
+/// With less room next to the other buttons, the menu gets a line of its own.
+const FOLD_MENU_WIDTH: f32 = 64.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     Body,
@@ -389,6 +392,7 @@ fn done(
     });
     let mut toggle_filter = false;
     let mut chosen = None;
+    let mut has_room = true;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut shown.section, Section::Body, "Body");
         let headers = format!("Headers {}", response.headers.len());
@@ -408,29 +412,39 @@ fn done(
                     ui.selectable_value(&mut shown.raw, true, "Raw");
                     ui.selectable_value(&mut shown.raw, false, "Pretty");
                 }
-                let Some((pretty, _)) = shown.viewers.as_ref().filter(|_| can_filter) else {
-                    return;
-                };
-                toggle_filter = ui
-                    .selectable_label(shown.filter.is_some(), "Filter")
-                    .on_hover_text("Show only what a JSONPath matches")
-                    .clicked();
-                let filtered = shown.filter.as_mut().and_then(FilterBar::matches);
-                let (viewer, matches) = match filtered {
-                    Some((viewer, matches)) => (&*viewer, Some(&*matches)),
-                    None => (pretty, None),
-                };
-                ui.add_enabled_ui(viewer.place().is_some(), |ui| {
-                    ui.menu_button("Value ⏷", |ui| {
-                        chosen = json_filter::menu(ui, viewer, matches, &mut shown.target);
-                    })
-                    .response
-                    .on_hover_text("Use the value that you clicked or found")
-                    .on_disabled_hover_text("Click or find a value in the body first");
-                });
+                if can_filter && let Some((pretty, _)) = &shown.viewers {
+                    toggle_filter = ui
+                        .selectable_label(shown.filter.is_some(), "Filter")
+                        .on_hover_text("Show only what a JSONPath matches")
+                        .clicked();
+                    let filtered = shown.filter.as_mut().and_then(FilterBar::matches);
+                    let (viewer, matches) = match filtered {
+                        Some((viewer, matches)) => (&*viewer, Some(&*matches)),
+                        None => (pretty, None),
+                    };
+                    ui.add_enabled_ui(viewer.place().is_some(), |ui| {
+                        ui.menu_button("Value ⏷", |ui| {
+                            chosen = json_filter::menu(ui, viewer, matches, &mut shown.target);
+                        })
+                        .response
+                        .on_hover_text("Use the value that you clicked or found")
+                        .on_disabled_hover_text("Click or find a value in the body first");
+                    });
+                }
+                has_room = ui.available_width() >= FOLD_MENU_WIDTH;
+                if has_room {
+                    let (viewers, filter) = (&mut shown.viewers, &mut shown.filter);
+                    fold_menu(ui, viewer_of(viewers, filter, is_filtered, shown.raw));
+                }
             });
         }
     });
+    if shown.section == Section::Body && !has_room {
+        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+            let (viewers, filter) = (&mut shown.viewers, &mut shown.filter);
+            fold_menu(ui, viewer_of(viewers, filter, is_filtered, shown.raw));
+        });
+    }
 
     if shown.is_token_refused {
         ui.horizontal(|ui| {
@@ -540,6 +554,37 @@ fn done(
         None => {}
     }
     action
+}
+
+/// The view that is shown.
+fn viewer_of<'a>(
+    viewers: &'a mut Option<(Viewer, Viewer)>,
+    filter: &'a mut Option<FilterBar>,
+    is_filtered: bool,
+    is_raw: bool,
+) -> Option<&'a mut Viewer> {
+    let filter = filter.as_mut().filter(|_| is_filtered);
+    if let Some((viewer, _)) = filter.and_then(FilterBar::matches) {
+        return Some(viewer);
+    }
+    let (pretty, raw) = viewers.as_mut()?;
+    Some(if is_raw { raw } else { pretty })
+}
+
+fn fold_menu(ui: &mut Ui, shown: Option<&mut Viewer>) {
+    let Some(viewer) = shown.filter(|viewer| viewer.can_fold()) else {
+        return;
+    };
+    ui.menu_button("Fold ⏷", |ui| {
+        if ui.button("Fold all").clicked() {
+            viewer.fold_all();
+        }
+        if ui.button("Unfold all").clicked() {
+            viewer.unfold_all();
+        }
+    })
+    .response
+    .on_hover_text("Fold objects and lists");
 }
 
 /// Returns whether the bar stays open.

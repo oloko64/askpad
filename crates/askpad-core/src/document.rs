@@ -4,7 +4,10 @@ use std::ops::Range;
 
 use regex::RegexBuilder;
 
-use crate::json;
+use crate::{
+    folding::{self, Part},
+    json,
+};
 
 /// Longer lines are split into several rows, because laying out one row takes
 /// time proportional to its length.
@@ -14,14 +17,26 @@ pub const MAX_ROW_CHARS: usize = 200;
 pub enum Syntax {
     Plain,
     Json,
+    /// Only for folding. It has no colors.
+    Yaml,
+}
+
+impl Syntax {
+    /// The syntax of a text that is not JSON.
+    pub fn of_content_type(content_type: &str) -> Self {
+        let kind = content_type.split(';').next().unwrap_or_default().trim();
+        let name = kind.rsplit(['/', '+', '-', '.']).next().unwrap_or_default();
+        let is_yaml = ["yaml", "yml"].iter().any(|y| name.eq_ignore_ascii_case(y));
+        if is_yaml { Self::Yaml } else { Self::Plain }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Row {
-    start: usize,
-    end: usize,
+pub(crate) struct Row {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     /// Line number, or 0 if the row continues the line above.
-    line: u32,
+    pub(crate) line: u32,
     in_string: bool,
 }
 
@@ -32,9 +47,11 @@ pub struct Document {
     rows: Vec<Row>,
     widest: usize,
     lines: u32,
+    parts: Vec<Part>,
 }
 
 impl Document {
+    /// A text that cannot be folded.
     pub fn new(text: String, syntax: Syntax) -> Self {
         let mut document = Self {
             rows: Vec::with_capacity(text.len() / 32 + 1),
@@ -42,15 +59,27 @@ impl Document {
             syntax,
             widest: 0,
             lines: 0,
+            parts: Vec::new(),
         };
         document.split_rows();
+        document
+    }
+
+    /// Also finds the parts that can be folded.
+    pub fn foldable(text: String, syntax: Syntax) -> Self {
+        let mut document = Self::new(text, syntax);
+        document.parts = match syntax {
+            Syntax::Plain => Vec::new(),
+            Syntax::Json => folding::json_parts(&document.text, &document.rows),
+            Syntax::Yaml => folding::yaml_parts(&document.text, &document.rows),
+        };
         document
     }
 
     /// Formats the text if it is JSON, and leaves it as it is otherwise.
     pub fn pretty(text: String) -> Self {
         match json::format(&text) {
-            Some(formatted) => Self::new(formatted, Syntax::Json),
+            Some(formatted) => Self::foldable(formatted, Syntax::Json),
             None => Self::new(text, Syntax::Plain),
         }
     }
@@ -96,7 +125,11 @@ impl Document {
         self.syntax
     }
 
-    /// Number of rows. Always at least one.
+    /// The parts that can be folded, in the order of their first rows.
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
     /// The places of a text, without regard to upper and lower case. Stops at the
     /// limit.
     pub fn find(&self, needle: &str, limit: usize) -> Vec<Range<usize>> {
@@ -112,6 +145,7 @@ impl Document {
         }
     }
 
+    /// Number of rows. Always at least one.
     pub fn row_count(&self) -> usize {
         self.rows.len()
     }
@@ -228,6 +262,27 @@ mod tests {
         assert_eq!(document.row_at(2), 0);
         assert_eq!(document.row_at(3), 1);
         assert_eq!(document.row_at(8), 2);
+    }
+
+    #[test]
+    fn yaml_is_recognized_by_its_content_type() {
+        for (content_type, syntax) in [
+            ("application/yaml", Syntax::Yaml),
+            ("text/x-yaml; charset=utf-8", Syntax::Yaml),
+            ("Application/vnd.oai.openapi+YAML;version=3.1", Syntax::Yaml),
+            ("text/vnd.yaml", Syntax::Yaml),
+            ("application/x-yml", Syntax::Yaml),
+            ("text/plain", Syntax::Plain),
+            ("text/plain; name=a.yaml", Syntax::Plain),
+            ("application/notyaml", Syntax::Plain),
+            ("", Syntax::Plain),
+        ] {
+            assert_eq!(
+                Syntax::of_content_type(content_type),
+                syntax,
+                "{content_type}"
+            );
+        }
     }
 
     #[test]

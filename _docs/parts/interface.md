@@ -5,6 +5,7 @@
 | The editor of a request | [request_panel.rs](../../crates/askpad/src/request_panel.rs), [fields.rs](../../crates/askpad/src/fields.rs) (text fields and tables that know variables) |
 | The response | [response_panel.rs](../../crates/askpad/src/response_panel.rs), [viewer.rs](../../crates/askpad/src/viewer.rs) for text, [picture_view.rs](../../crates/askpad/src/picture_view.rs) for images, [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) for events, [sent_panel.rs](../../crates/askpad/src/sent_panel.rs) for the request that was sent |
 | The filter of a JSON body, and the menu of a value | [json_filter.rs](../../crates/askpad/src/json_filter.rs). `Viewer::place` says which value was clicked or found |
+| Folding objects and lists | [folding.rs](../../crates/askpad-core/src/folding.rs) (`Part`, `Folds`), `arrow_button` in [viewer.rs](../../crates/askpad/src/viewer.rs), `fold_menu` in [response_panel.rs](../../crates/askpad/src/response_panel.rs). See "Folding" below |
 | Tabs, their menu, drafts, unsaved changes | [tab.rs](../../crates/askpad/src/tab.rs), [tab_bar.rs](../../crates/askpad/src/tab_bar.rs). "Close others" is `App::close_others`, "Save all" is `App::save_all` |
 | The line and the clock of a copy from the history | `history_line` in [request_panel.rs](../../crates/askpad/src/request_panel.rs), `clock` in [tab_bar.rs](../../crates/askpad/src/tab_bar.rs) |
 | The list of collections and its menus | [sidebar.rs](../../crates/askpad/src/sidebar.rs) (`Action`), handled by `App::sidebar_action` |
@@ -45,6 +46,19 @@
 - A size counts only after it stayed the same for a moment, so dragging the edge writes nothing.
 - While the window is maximized, only that is remembered, and the last normal size stays. Full screen changes nothing.
 - X11 cannot maximize a window that is not visible yet, so `Watcher` asks again in the first frame. On macOS, egui knows only at the start whether the window is maximized, so `eframe::App::ui` asks the window itself.
+
+## Folding
+
+Folding only changes what `Viewer` draws. `Document` always has the whole text, so copying, saving and the line numbers do not know about it.
+
+- `Document::foldable` finds the parts once, together with the rows, where the document is made. `Document::new` finds none, so a text that was made with it has no arrows. "Raw" uses it.
+- `folding::json_parts` reads the brackets outside of strings, and `folding::yaml_parts` goes by the indentation. Both accept damaged text and do not call themselves for each level. Two parts never overlap, unless one is inside the other. `Folds` depends on that.
+- A line has one arrow, for the outermost part that starts in it and ends in another line. The last line of a part stays if something else is in it, as in `}, {`.
+- `Viewer::top` counts rows on the screen. Everything else uses rows of the document. `Folds::screen_row` and `Folds::document_row` lead from one to the other with a search in the gaps, which are found again only when something is folded or opened.
+- Folding goes through `Viewer::change_folds`, which keeps the text at the top where it is.
+- A click on the summary of a folded part, such as `… ] 128 items`, has the start of the part as its `Viewer::place`, but a selection that ends there has the hidden text too (`Viewer::offsets_at`).
+- The current match of a search opens the parts around it (`Folds::reveal`).
+- In a narrow panel, `fold_menu` gets a line of its own, or it would cover the tabs of the response.
 
 ## Add a window
 

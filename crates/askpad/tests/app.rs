@@ -1275,6 +1275,94 @@ fn a_filter_shows_a_part_of_the_response() {
 }
 
 #[test]
+fn parts_of_a_response_can_be_folded() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string(ORDERS));
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+    click(&mut harness, "Fold ⏷");
+    click(&mut harness, "Fold all");
+    harness.get_by_label("{\n  \"orders\": [ … ] 2 items\n}");
+
+    // The value is still the one that was clicked.
+    let pos = point_in_body(&harness, "\"orders\"", 1);
+    press_secondary(&mut harness, pos + eframe::egui::Vec2::new(110.0, 0.0));
+    harness.get_by_label("$.orders");
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("Copy").click();
+    harness.step();
+    assert!(copied(&harness).unwrap().contains("123456789012345678901"));
+    harness.run();
+
+    shortcut(&mut harness, Key::F);
+    fill(&mut harness, "Find in the response", "ab");
+    harness.run();
+    harness.get_by_label_contains(
+        "    { … } 2 items\n    {\n      \"id\": 7,\n      \"note\": \"ab\"",
+    );
+    click(&mut harness, "Close search");
+    click(&mut harness, "Fold ⏷");
+    click(&mut harness, "Unfold all");
+    harness.get_by_label_contains("\"id\": 123456789012345678901");
+
+    click(&mut harness, "Filter");
+    fill(&mut harness, "Filter with a JSONPath", "$.orders[0]");
+    wait_for(&mut harness, "1 match");
+    click(&mut harness, "Fold line 1");
+    harness.get_by_label("{ … } 2 items");
+    click(&mut harness, "Close filter");
+
+    click(&mut harness, "Raw");
+    assert!(harness.query_by_label("Fold ⏷").is_none());
+    assert!(harness.query_by_label_contains("Fold line").is_none());
+}
+
+#[test]
+fn the_buttons_of_a_response_never_overlap() {
+    let (_runtime, server) = server(ResponseTemplate::new(200).set_body_string(ORDERS));
+    for (width, height) in [(720.0, 420.0), (1000.0, 760.0), (1200.0, 760.0)] {
+        let mut harness = harness();
+        harness.set_size(eframe::egui::Vec2::new(width, height));
+        harness.run();
+        request(&mut harness).url = server.uri();
+        click(&mut harness, "Send");
+        wait_for(&mut harness, "200 OK");
+        harness.run();
+        let names = ["Request", "Fold ⏷", "Value ⏷", "Filter", "Pretty", "Raw"];
+        let buttons = names.map(|name| harness.get_by_label(name).rect());
+        let body = harness.get_by_label_contains("\"orders\"").rect();
+        for (index, button) in buttons.iter().enumerate() {
+            let mut others = buttons[index + 1..].iter().chain([&body]);
+            assert!(
+                !others.any(|other| other.intersects(*button)),
+                "{width}: {buttons:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_yaml_response_can_be_folded() {
+    let body = "servers:\n- host: a.io\n  port: 80\nnotes: |\n  one\n\n  two\n";
+    let answer = ResponseTemplate::new(200).set_body_raw(body, "application/yaml");
+    let (_runtime, server) = server(answer);
+    let mut harness = harness();
+    request(&mut harness).url = server.uri();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    harness.run();
+    assert!(harness.query_by_label("Filter").is_none());
+    click(&mut harness, "Fold line 4");
+    harness.get_by_label("servers:\n- host: a.io\n  port: 80\nnotes: | … 3 lines\n");
+    click(&mut harness, "Fold ⏷");
+    click(&mut harness, "Fold all");
+    harness.get_by_label("servers: … 1 item\nnotes: | … 3 lines\n");
+}
+
+#[test]
 fn headers_are_readable() {
     let long_name = format!("x-{}", "long-name-".repeat(12));
     let sources = ["https://images.example.com"; 12].join(" ");

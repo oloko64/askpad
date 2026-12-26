@@ -884,7 +884,7 @@ fn read_body(bytes: Vec<u8>, mut truncated: bool, headers: &HeaderMap) -> Respon
     let text = if problem.is_some() || matches!(image, Some(Ok(_))) {
         None
     } else {
-        decode::text(&bytes, content_type, truncated).map(body_text)
+        decode::text(&bytes, content_type, truncated).map(|text| body_text(text, content_type))
     };
     if text.is_some() {
         image = None;
@@ -909,14 +909,15 @@ pub(crate) fn header_list(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn body_text(text: String) -> BodyText {
+pub fn body_text(text: String, content_type: Option<&str>) -> BodyText {
     if let Some(formatted) = crate::json::format(&text) {
         return BodyText {
             raw: Arc::new(Document::new(text, Syntax::Json)),
-            pretty: Arc::new(Document::new(formatted, Syntax::Json)),
+            pretty: Arc::new(Document::foldable(formatted, Syntax::Json)),
         };
     }
-    let raw = Arc::new(Document::new(text, Syntax::Plain));
+    let syntax = Syntax::of_content_type(content_type.unwrap_or_default());
+    let raw = Arc::new(Document::foldable(text, syntax));
     BodyText {
         pretty: Arc::clone(&raw),
         raw,

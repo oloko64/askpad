@@ -15,7 +15,7 @@
 | WebSocket | [socket.rs](../../crates/askpad-core/src/socket.rs), [socket_panel.rs](../../crates/askpad/src/socket_panel.rs) |
 | Server-sent events | [stream.rs](../../crates/askpad-core/src/stream.rs), the parser in [sse.rs](../../crates/askpad-core/src/sse.rs), [stream_panel.rs](../../crates/askpad/src/stream_panel.rs) |
 | The log of a connection, and its limits | [log.rs](../../crates/askpad-core/src/log.rs), [message_list.rs](../../crates/askpad/src/message_list.rs) |
-| Decompressing and decoding a response | [decode.rs](../../crates/askpad-core/src/decode.rs), [json.rs](../../crates/askpad-core/src/json.rs), [document.rs](../../crates/askpad-core/src/document.rs) |
+| Decompressing and decoding a response | [decode.rs](../../crates/askpad-core/src/decode.rs), [json.rs](../../crates/askpad-core/src/json.rs), [document.rs](../../crates/askpad-core/src/document.rs), [folding.rs](../../crates/askpad-core/src/folding.rs) |
 | Images in a response | [picture.rs](../../crates/askpad-core/src/picture.rs) |
 | Cookies, history | [cookies.rs](../../crates/askpad-core/src/cookies.rs), [history.rs](../../crates/askpad-core/src/history.rs), [cookie_window.rs](../../crates/askpad/src/cookie_window.rs), [history_window.rs](../../crates/askpad/src/history_window.rs), [app/history.rs](../../crates/askpad/src/app/history.rs) |
 
@@ -62,6 +62,8 @@
 **Captured values.** They count as secret in every scope (`State::apply`). They go to the scope that has the name. If that is the request, `Tab::without_captured` keeps them out of the file. `capture::find` copies numbers, lists and objects from the text of the response, because `serde_json::Value` rounds large and exact numbers. "Use as variable…" adds a rule and runs only that one (`App::use_as_variable`). If the request changed since it was sent, or the response is from the history, it only adds the rule.
 
 **Formatting JSON.** `json::reindent` limits how deep and how much it indents (`MAX_INDENTED_DEPTH`, `MAX_INDENTS`). Otherwise a small body with many levels would fill the memory. Deeper lines keep their line breaks, and no value changes.
+
+**YAML.** `http::body_text` first tries JSON. Otherwise `Syntax::of_content_type` recognizes YAML by the `content-type`. It is only used for folding: YAML is not formatted, checked or colored.
 
 **Places in JSON.** `location_at` finds the path of a byte offset, and `ranges_of` finds the places of many paths in one pass. Both work on the text, so nothing is rounded, and both take the last of two equal names, as `serde_json` does. `location_at` must not call itself for each level, because a response can be nested deeper than the stack allows.
 

@@ -137,7 +137,7 @@ fn run(json: &Value, text: &str, path: &str) -> Result<Matches, String> {
         several => json::reindent(&format!("[{}]", several.join(","))),
     };
     Ok(Matches {
-        document: Arc::new(Document::new(shown, Syntax::Json)),
+        document: Arc::new(Document::foldable(shown, Syntax::Json)),
         total,
         locations,
     })

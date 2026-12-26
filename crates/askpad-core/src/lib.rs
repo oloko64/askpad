@@ -11,6 +11,7 @@ pub mod document;
 pub mod export;
 mod files;
 pub mod filter;
+pub mod folding;
 pub mod history;
 pub mod http;
 pub mod import;
