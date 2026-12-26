@@ -38,6 +38,8 @@ struct State {
     dir: TempDir,
     /// Tests must not touch the key store of the person who runs them.
     keys: Arc<MemoryKeyStore>,
+    /// Tests must not ask GitHub. Nothing answers here, unless a test has a server.
+    releases: String,
 }
 
 type TestHarness = Harness<'static, State>;
@@ -65,13 +67,18 @@ fn harness_with_keys(dir: TempDir, keys: Arc<MemoryKeyStore>) -> TestHarness {
             move |ui, state: &mut State| {
                 state
                     .app
-                    .get_or_insert_with(|| App::new(ui.ctx(), local.clone()).unwrap())
+                    .get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), local.clone()).unwrap();
+                        app.look_for_updates_at(state.releases.clone());
+                        app
+                    })
                     .ui(ui);
             },
             State {
                 app: None,
                 dir,
                 keys,
+                releases: "http://127.0.0.1:9".into(),
             },
         );
     // Until the key store answered, nothing is shown, or a window that also has "Quit".
@@ -844,6 +851,31 @@ fn add_row(harness: &mut TestHarness, name: &str, value: &str) {
         harness.event(Event::Paste(text.into()));
         harness.run();
     }
+}
+
+#[test]
+fn an_empty_variable_stops_the_request() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    *request(&mut harness) = Request {
+        method: "DELETE".into(),
+        url: format!("{}/users/{{{{id}}}}", server.uri()),
+        variables: vec![Variable::new("id", "")],
+        ..Request::default()
+    };
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "The variable {{id}} has no value yet");
+    let received = |server: &MockServer| {
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        let paths = requests.iter().map(|request| request.url.path().to_owned());
+        paths.collect::<Vec<_>>()
+    };
+    assert_eq!(received(&server), [""; 0]);
+
+    request(&mut harness).variables[0].value = "7".into();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    assert_eq!(received(&server), ["/users/7"]);
 }
 
 #[test]
@@ -2200,6 +2232,57 @@ fn import(harness: &mut TestHarness, name: &str, text: &str) {
 }
 
 #[test]
+fn an_openapi_file_becomes_a_collection() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let api = format!(
+        r"
+openapi: 3.0.3
+info: {{ title: Shop }}
+servers: [{{ url: {} }}, {{ url: https://test.shop.io, description: Test }}]
+paths:
+  /users/{{id}}:
+    delete:
+      summary: Remove
+      parameters:
+        - {{ name: id, in: path, required: true, schema: {{ type: string }} }}
+        - {{ name: X-Api-Key, in: header, required: true, example: hush-1 }}
+        - {{ name: force, in: query, example: true }}
+",
+        server.uri()
+    );
+    import(&mut harness, "shop.yaml", &api);
+    harness.get_by_label("Added 1 request and 1 environment to \"Shop\".");
+    click(&mut harness, "OK");
+    let store = collection(&harness, "shop");
+    assert_eq!(store.environment("test.json").unwrap().name, "Test");
+    for entry in std::fs::read_dir(store.root()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("hush"), "{}: {text}", path.display());
+        }
+    }
+
+    click(&mut harness, "Remove");
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "The variable {{id}} has no value yet");
+    assert_eq!(
+        runtime.block_on(server.received_requests()).unwrap().len(),
+        0
+    );
+    let variables = &mut request(&mut harness).variables;
+    let id = variables.iter_mut().find(|variable| variable.name == "id");
+    id.unwrap().value = "7".into();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "200 OK");
+    let received = runtime.block_on(server.received_requests()).unwrap();
+    assert_eq!(received[0].url.path(), "/users/7");
+    assert_eq!(received[0].url.query(), None);
+    assert_eq!(received[0].headers["x-api-key"], "hush-1");
+}
+
+#[test]
 fn an_import_is_summarized_and_its_files_are_confirmed() {
     let (runtime, server) = server(ResponseTemplate::new(200));
     let mut harness = harness();
@@ -2355,6 +2438,91 @@ fn the_theme_and_the_size_are_kept() {
     let harness = restart(harness);
     assert!(!harness.ctx.global_style().visuals.dark_mode);
     assert!((harness.ctx.zoom_factor() - 1.25).abs() < 0.01);
+}
+
+/// Starts the app again with the server in the place of GitHub, and opens "About…".
+fn open_about(harness: &mut TestHarness, server: &MockServer) {
+    let state = harness.state_mut();
+    state.releases = server.uri();
+    state.app = None;
+    harness.step();
+    wait_for(harness, "Preferences");
+    harness.run();
+    click(harness, "Preferences");
+    click(harness, "About…");
+}
+
+fn release(tag: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "tag_name": tag }))
+}
+
+fn requests_to(runtime: &tokio::runtime::Runtime, server: &MockServer) -> usize {
+    let requests = runtime.block_on(server.received_requests());
+    requests.unwrap().len()
+}
+
+#[test]
+fn updates_are_looked_for_only_after_a_click() {
+    let (runtime, server) = server(release("v999.0.1"));
+    let mut harness = harness();
+    open_about(&mut harness, &server);
+    harness.get_by_label(&format!("Version {}", askpad_core::VERSION));
+    std::thread::sleep(Duration::from_millis(200));
+    harness.run();
+    assert_eq!(requests_to(&runtime, &server), 0);
+
+    click(&mut harness, "Check for updates");
+    wait_for(&mut harness, "Version 999.0.1 is available");
+    assert_eq!(requests_to(&runtime, &server), 1);
+    harness.get_by_label("Version 999.0.1 is available").click();
+    harness.step();
+    let commands = &harness.output().platform_output.commands;
+    let opened = commands.iter().find_map(|command| match command {
+        eframe::egui::OutputCommand::OpenUrl(open) => Some(open.url.as_str()),
+        _ => None,
+    });
+    let page = "https://github.com/oloko64/askpad/releases/tag/v999.0.1";
+    assert_eq!(opened, Some(page));
+}
+
+#[test]
+fn the_installed_version_can_be_the_newest() {
+    let (_runtime, server) = server(release(&format!("v{}", askpad_core::VERSION)));
+    let mut harness = harness();
+    open_about(&mut harness, &server);
+    click(&mut harness, "Check for updates");
+    wait_for(&mut harness, "askpad is up to date.");
+}
+
+#[test]
+fn a_failed_check_for_updates_can_be_repeated() {
+    let (runtime, server) = server(ResponseTemplate::new(429));
+    let mut harness = harness();
+    open_about(&mut harness, &server);
+    click(&mut harness, "Check for updates");
+    wait_for(&mut harness, "Try again later");
+    assert!(harness.query_by_label("askpad is up to date.").is_none());
+    click_when_shown(&mut harness, "Check for updates");
+    wait_for(&mut harness, "Try again later");
+    assert_eq!(requests_to(&runtime, &server), 2);
+}
+
+#[test]
+fn a_check_for_updates_ends_with_its_window() {
+    let slow = release("v999.0.1").set_delay(Duration::from_millis(300));
+    let (_runtime, server) = server(slow);
+    let mut harness = harness();
+    open_about(&mut harness, &server);
+    click(&mut harness, "Check for updates");
+    harness.get_by_label("Checking…");
+    let button = harness.get_by_label("Check for updates");
+    assert!(button.accesskit_node().is_disabled());
+    click(&mut harness, "Close");
+    std::thread::sleep(Duration::from_millis(500));
+    click(&mut harness, "Preferences");
+    click(&mut harness, "About…");
+    assert!(harness.query_by_label_contains("is available").is_none());
+    assert!(harness.query_by_label("Checking…").is_none());
 }
 
 /// What a new user does, only with the mouse and the keyboard.
@@ -3425,4 +3593,131 @@ fn a_variable_is_made_secret_before_a_push() {
     click(&mut harness, "Remove password");
     wait_for(&mut harness, "still encrypted, now with the key store only");
     assert_eq!(local_files_with(&harness, "hush"), [""; 0]);
+}
+
+const PROXY_PASSWORD: &str = "hush-proxy";
+/// Nobody knows this name, so only a proxy can answer.
+const BEHIND_PROXY: &str = "http://api.invalid/a";
+
+fn open_proxy(harness: &mut TestHarness) {
+    click(harness, "Preferences");
+    click(harness, "Proxy…");
+}
+
+fn use_own_proxy(harness: &mut TestHarness, address: &str) {
+    open_proxy(harness);
+    click(harness, "Own proxy");
+    fill(harness, "Address", address);
+    click(harness, "Use this setting");
+}
+
+/// An empty text cannot be pasted.
+fn clear(harness: &mut TestHarness, label: &str) {
+    fill(harness, label, "x");
+    harness.key_press(Key::Backspace);
+    harness.run();
+    assert_eq!(value_of(harness, label), "");
+}
+
+fn value_of(harness: &TestHarness, label: &str) -> String {
+    let field = harness
+        .get_by(|node| node.label().as_deref() == Some(label) && node.role() != Role::Label)
+        .value();
+    field.unwrap_or_default()
+}
+
+fn proxy_logins(runtime: &tokio::runtime::Runtime, server: &MockServer) -> Vec<Option<String>> {
+    let requests = runtime.block_on(server.received_requests()).unwrap();
+    let login = |request: &wiremock::Request| {
+        let header = request.headers.get("proxy-authorization");
+        header.map(|value| value.to_str().unwrap().to_owned())
+    };
+    requests.iter().map(login).collect()
+}
+
+#[test]
+fn the_login_of_a_proxy_is_used_but_never_readable() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let address = server.address();
+    use_own_proxy(&mut harness, &format!("me:{PROXY_PASSWORD}@{address}"));
+    assert!(harness.query_by_label("Use this setting").is_none());
+    send_to(&mut harness, BEHIND_PROXY);
+    // "me:hush-proxy"
+    let login = Some("Basic bWU6aHVzaC1wcm94eQ==".to_owned());
+    assert_eq!(proxy_logins(&runtime, &server), vec![login.clone()]);
+
+    let mut harness = restart(harness);
+    send_to(&mut harness, BEHIND_PROXY);
+    assert_eq!(proxy_logins(&runtime, &server), [login.clone(), login]);
+    for text in [PROXY_PASSWORD, "bWU6aHVzaC1wcm94eQ"] {
+        assert_eq!(files_with(&harness, text), [""; 0]);
+    }
+
+    open_proxy(&mut harness);
+    assert_eq!(value_of(&harness, "Address"), format!("http://{address}"));
+    assert_eq!(value_of(&harness, "User name"), "me");
+    assert!(!value_of(&harness, "Password").contains("hush"));
+    click(&mut harness, "Show the password");
+    assert_eq!(value_of(&harness, "Password"), PROXY_PASSWORD);
+    harness.get_by_label_contains("The login is not encrypted on its way");
+
+    for label in ["User name", "Password"] {
+        clear(&mut harness, label);
+    }
+    click(&mut harness, "Use this setting");
+    send_to(&mut harness, BEHIND_PROXY);
+    assert_eq!(proxy_logins(&runtime, &server).last(), Some(&None));
+    let local = harness.state().dir.path().join("local");
+    assert!(!local.join("proxy.enc").exists());
+}
+
+#[test]
+fn a_locked_login_of_a_proxy_stops_requests() {
+    let (runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness();
+    let address = server.address();
+    set_password(&mut harness);
+    use_own_proxy(&mut harness, &format!("me:{PROXY_PASSWORD}@{address}"));
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    request(&mut harness).url = BEHIND_PROXY.into();
+    harness.run();
+    click(&mut harness, "Send");
+    wait_for(&mut harness, "Unlock your secrets first. The proxy");
+    assert_eq!(requests_to(&runtime, &server), 0);
+    send_to(&mut harness, &format!("http://{address}/direct"));
+    assert_eq!(proxy_logins(&runtime, &server), [None]);
+
+    open_proxy(&mut harness);
+    harness.get_by_label_contains("Unlock your secrets first to change");
+    clear(&mut harness, "Reached directly");
+    click(&mut harness, "Use this setting");
+    click(&mut harness, "Unlock…");
+    fill(&mut harness, "Password", PASSWORD);
+    click(&mut harness, "Unlock");
+    let start = Instant::now();
+    while harness.query_by_label("Forgot password…").is_some() {
+        assert!(start.elapsed() < Duration::from_secs(15), "still locked");
+        std::thread::sleep(Duration::from_millis(10));
+        harness.step();
+    }
+    send_to(&mut harness, BEHIND_PROXY);
+    let logins = proxy_logins(&runtime, &server);
+    assert_eq!(logins.len(), 2);
+    assert!(logins[1].is_some());
+}
+
+#[test]
+fn a_wrong_address_of_a_proxy_is_not_saved() {
+    let mut harness = harness();
+    use_own_proxy(&mut harness, &format!("ftp://me:{PROXY_PASSWORD}@proxy"));
+    harness.get_by_label("Use this setting");
+    click(&mut harness, "No proxy");
+    click(&mut harness, "Use this setting");
+    assert!(harness.query_by_label("Use this setting").is_none());
+    open_proxy(&mut harness);
+    click(&mut harness, "Own proxy");
+    assert_eq!(value_of(&harness, "Address"), "");
+    assert_eq!(files_with(&harness, PROXY_PASSWORD), [""; 0]);
 }

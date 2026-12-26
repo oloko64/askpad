@@ -17,10 +17,12 @@ use askpad_core::{
     log::State,
     model::{Body, Collection, PartValue, Request},
     oauth::Tokens,
+    proxy::Setting as ProxySetting,
     resolve::resolve_message,
     state,
     storage::{Error, Store, moved_path},
     trash::Trash,
+    updates::LATEST_RELEASE,
 };
 use eframe::egui::{
     self, Align, CentralPanel, ComboBox, Context, Event, Frame, Key, Layout, Margin, Modifiers,
@@ -29,6 +31,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    about_window::AboutWindow,
     certificate_panel::FileKind,
     code_window::{self, CodeWindow},
     cookie_window::{self, CookieWindow},
@@ -41,6 +44,7 @@ use crate::{
     modals::{self, ExportOptions, Modal, Outcome},
     password::PasswordWindow,
     preferences::Preferences,
+    proxy_window::ProxyWindow,
     quick_open::{self, QuickOpen},
     request_panel, response_panel,
     response_panel::Shown,
@@ -58,12 +62,14 @@ use crate::{
 
 /// Below this width, the response goes under the request.
 const SIDE_BY_SIDE_WIDTH: f32 = 820.0;
+mod about;
 mod captures;
 mod deleted;
 mod folder;
 mod folders;
 mod history;
 mod locking;
+mod proxy;
 mod secrets;
 mod syncing;
 mod tokens;
@@ -105,6 +111,7 @@ struct Basics {
     collections_dir: PathBuf,
     /// Collections in the folder that the user does not want to see.
     closed: BTreeSet<PathBuf>,
+    proxy: ProxySetting,
 }
 
 impl Default for Basics {
@@ -114,6 +121,7 @@ impl Default for Basics {
             collections: Vec::new(),
             collections_dir: default_collections_dir(),
             closed: BTreeSet::new(),
+            proxy: ProxySetting::default(),
         }
     }
 }
@@ -166,6 +174,10 @@ pub struct App {
     password: Option<PasswordWindow>,
     folder_window: Option<FolderWindow>,
     deleted: Option<DeletedWindow>,
+    about: Option<AboutWindow>,
+    proxy: Option<ProxyWindow>,
+    /// Where the newest release is described.
+    latest_release: String,
     sync: SyncPanel,
     workspace: Workspace,
     /// Never empty.
@@ -209,6 +221,9 @@ impl App {
             password,
             folder_window: None,
             deleted: None,
+            about: None,
+            proxy: None,
+            latest_release: LATEST_RELEASE.to_owned(),
             sync: SyncPanel::new(basics.collections_dir.clone()),
             workspace: Workspace::default(),
             active: 0,
@@ -330,6 +345,8 @@ impl App {
         self.show_password_window(ui);
         self.show_folder_window(ui);
         self.show_deleted_window(ui.ctx());
+        self.show_about_window(ui.ctx());
+        self.show_proxy_window(ui.ctx());
         self.show_sync_window(ui.ctx());
         if let Some(window) = &mut self.quick_open
             && let Some(outcome) = window.show(ui.ctx())
@@ -359,6 +376,8 @@ impl App {
             || self.password.is_some()
             || self.folder_window.is_some()
             || self.deleted.is_some()
+            || self.about.is_some()
+            || self.proxy.is_some()
             || self.sync.has_window()
     }
 
@@ -789,6 +808,8 @@ impl App {
             Action::FolderSettings { root, path } => self.open_folder_settings(root, path),
             Action::Password => self.open_password_window(),
             Action::Deleted => self.open_deleted_window(),
+            Action::Proxy => self.open_proxy_window(),
+            Action::About => self.about = Some(AboutWindow::new(ui.ctx())),
             Action::History(_) | Action::Cookies(_) if self.needs_password() => {}
             Action::History(scope) => self.show_history(scope),
             Action::Cookies(root) => {
@@ -1375,6 +1396,7 @@ impl App {
                 http::Event::LoginStarted { id, url } => self.login_started(ui, id, &url),
                 http::Event::TokenReceived { id, result } => self.token_received(id, result),
                 http::Event::TokensChanged => self.save_tokens(),
+                http::Event::UpdatesChecked { id, result } => self.finish_check(id, result),
                 http::Event::Downloaded { id, result } => {
                     for tab in &mut self.tabs {
                         if tab.download == Some(id) {

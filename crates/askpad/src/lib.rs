@@ -1,3 +1,4 @@
+mod about_window;
 pub mod app;
 mod certificate_panel;
 mod code_window;
@@ -14,6 +15,7 @@ mod modals;
 mod password;
 mod picture_view;
 mod preferences;
+mod proxy_window;
 mod quick_open;
 mod request_panel;
 mod response_panel;
@@ -31,3 +33,6 @@ mod toasts;
 mod token_panel;
 pub mod viewer;
 mod workspace;
+
+/// A PNG file.
+pub const ICON: &[u8] = include_bytes!("../../../assets/icon.png");

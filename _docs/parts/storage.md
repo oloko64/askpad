@@ -45,13 +45,14 @@ In the user data folder (`LocalStore::for_user`), never shared:
 
 | File | What | On the disk |
 |---|---|---|
-| `preferences.json` | Theme, size, whether built-in variables are suggested, list of collections, collections folder (`Basics`) | Readable, because it is needed before the key. It never holds a secret |
+| `preferences.json` | Theme, size, whether built-in variables are suggested, list of collections, collections folder, proxy without its login (`Basics`) | Readable, because it is needed before the key. It never holds a secret |
 | `vault.json` | The encrypted key, and what opens it | Readable, but worth nothing alone |
 | `session.json` | Open tabs and drafts (`Session`) | Encrypted |
 | `collections/<id>.json` | Secrets, captured values, selected environment | Encrypted |
 | `cookies/<id>.json` | Cookies | Encrypted |
 | `tokens/<id>.json` | Access tokens and refresh tokens of OAuth 2, and the servers that may get a login (`Tokens`) | Encrypted |
 | `certificates/<id>.json` | Client certificates with their keys | Encrypted |
+| `proxy.json` | User name and password of the proxy (`Login`) | Encrypted |
 | `history/<id>/` | Sent requests and their responses. `index.json` is the list, with the path of each request. Requests outside of a collection are in the folder with the ID `00000000-0000-0000-0000-000000000000` | Encrypted |
 | `trash/` | Deleted requests, folders and environments (`Packed`) | Encrypted |
 

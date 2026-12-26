@@ -40,9 +40,11 @@ use crate::{
     oauth::TokenSource,
     picture::{self, Picture},
     prepare::{PreparedBody, PreparedPartValue, PreparedRequest},
+    proxy::Proxy,
     sent::FinalRequest,
     socket::Socket,
     stream::Stream,
+    updates::{self, Version},
 };
 
 /// Larger bodies are cut here and can be downloaded to a file instead.
@@ -101,6 +103,11 @@ pub enum Event {
     /// Tokens changed as a part of a send and must be saved. Can arrive after it was
     /// canceled.
     TokensChanged,
+    /// The end of [`Engine::check_for_updates`], with the version if there is a newer one.
+    UpdatesChecked {
+        id: SendId,
+        result: Result<Option<Version>, String>,
+    },
 }
 
 #[derive(Clone)]
@@ -231,19 +238,25 @@ struct ClientOptions {
 
 /// Clients that are kept, because each has its own open connections.
 #[derive(Clone, Default)]
-struct Clients(Arc<Mutex<HashMap<ClientOptions, Client>>>);
+struct Clients {
+    kept: Arc<Mutex<HashMap<ClientOptions, Client>>>,
+    /// The same for all of them.
+    proxy: Arc<Proxy>,
+}
 
 impl Clients {
     fn lock(&self) -> MutexGuard<'_, HashMap<ClientOptions, Client>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn get(
         &self,
+        url: &Url,
         options: ClientOptions,
         jar: Option<&Arc<Jar>>,
         certificate: Option<&Identity>,
     ) -> Result<Client, String> {
+        self.proxy.check(url)?;
         if let Some(client) = self.lock().get(&options) {
             return Ok(client.clone());
         }
@@ -263,9 +276,19 @@ impl Clients {
             let tls = certificate.tls().map_err(|error| describe(&error))?;
             builder = builder.identity(tls);
         }
-        let client = builder.build().map_err(|error| describe(&error))?;
+        let client = self
+            .proxy
+            .apply(builder)?
+            .build()
+            .map_err(|error| describe(&error))?;
         self.lock().insert(options, client.clone());
         Ok(client)
+    }
+
+    /// Like [`describe`], but also says if the proxy is the problem.
+    fn describe(&self, error: &reqwest::Error) -> String {
+        let explained = self.proxy.explain(error);
+        explained.unwrap_or_else(|| describe(error))
     }
 }
 
@@ -305,7 +328,7 @@ impl Engine {
     /// Cookies are kept in the jar, if there is one.
     pub fn send(&mut self, request: PreparedRequest, jar: Option<&Arc<Jar>>) -> SendId {
         let accepted = HeaderValue::from_static(decode::ACCEPT_ENCODING);
-        let limit = Limit::new(&request);
+        let limit = Limit::new(&request, &self.clients.proxy);
         let mut trip = self.trip(request, jar, accepted, false);
         self.spawn(move |id, reporter| async move {
             trip.announced = Some(id);
@@ -337,7 +360,7 @@ impl Engine {
         jar: Option<&Arc<Jar>>,
         path: PathBuf,
     ) -> SendId {
-        let limit = Limit::new(&request);
+        let limit = Limit::new(&request, &self.clients.proxy);
         let trip = self.trip(request, jar, HeaderValue::from_static("identity"), false);
         self.spawn(move |id, reporter| async move {
             let result = limit.wait(download(trip, &path)).await;
@@ -348,7 +371,7 @@ impl Engine {
     /// Opens a WebSocket. The timeout of the request counts until it is open.
     pub fn connect(&mut self, request: PreparedRequest, jar: Option<&Arc<Jar>>) -> Socket {
         let mut request = request;
-        let timeout = Limit::new(&request).time;
+        let timeout = Limit::new(&request, &self.clients.proxy).time;
         let is_protocol = |name: &str| name.eq_ignore_ascii_case(SEC_WEBSOCKET_PROTOCOL.as_str());
         let has_secret_protocol = request.is_secret_header(SEC_WEBSOCKET_PROTOCOL.as_str());
         let protocols = request
@@ -388,9 +411,27 @@ impl Engine {
         })
     }
 
+    /// Asks for the newest release at [`updates::LATEST_RELEASE`], or at another address in tests.
+    pub fn check_for_updates(&mut self, address: &str) -> SendId {
+        let address = address.to_owned();
+        let proxy = Arc::clone(&self.clients.proxy);
+        self.spawn(move |id, reporter| async move {
+            let result = updates::check(&address, updates::TIMEOUT, &proxy).await;
+            reporter.send(Event::UpdatesChecked { id, result });
+        })
+    }
+
     /// Closes kept connections and forgets their certificates. Running requests go on.
     pub fn forget_clients(&mut self) {
-        self.clients = Clients::default();
+        self.clients.kept = Arc::default();
+    }
+
+    /// Counts for everything that starts from now on.
+    pub fn set_proxy(&mut self, proxy: Proxy) {
+        self.clients = Clients {
+            proxy: Arc::new(proxy),
+            ..Clients::default()
+        };
     }
 
     fn trip(
@@ -439,7 +480,8 @@ impl Engine {
                 Event::Finished { id, .. }
                 | Event::Streaming { id, .. }
                 | Event::Downloaded { id, .. }
-                | Event::TokenReceived { id, .. } => self.running.remove(id).is_some(),
+                | Event::TokenReceived { id, .. }
+                | Event::UpdatesChecked { id, .. } => self.running.remove(id).is_some(),
             };
             if is_wanted {
                 return Some(event);
@@ -485,15 +527,17 @@ impl Reporter {
 /// How long a request may take.
 struct Limit {
     time: Option<Duration>,
-    host: String,
+    url: Url,
+    proxy: Arc<Proxy>,
 }
 
 impl Limit {
-    fn new(request: &PreparedRequest) -> Self {
+    fn new(request: &PreparedRequest, proxy: &Arc<Proxy>) -> Self {
         let seconds = request.options.timeout_seconds;
         Self {
             time: (seconds > 0).then(|| Duration::from_secs(seconds)),
-            host: request.url.host_str().unwrap_or("The server").to_owned(),
+            url: request.url.clone(),
+            proxy: Arc::clone(proxy),
         }
     }
 
@@ -501,8 +545,16 @@ impl Limit {
         match self.time {
             Some(time) => tokio::time::timeout(time, task)
                 .await
-                .unwrap_or_else(|_| Err(format!("{} did not answer in time", self.host))),
+                .unwrap_or_else(|_| Err(self.exceeded())),
             None => task.await,
+        }
+    }
+
+    fn exceeded(&self) -> String {
+        let host = self.url.host_str().unwrap_or("The server");
+        match self.proxy.name_for(&self.url) {
+            Some(proxy) => format!("{host} did not answer in time through the proxy {proxy}"),
+            None => format!("{host} did not answer in time"),
         }
     }
 }
@@ -565,8 +617,20 @@ impl Trip {
             jar: self.jar.as_ref().map(|jar| Arc::as_ptr(jar) as usize),
             certificate: certificate.map(Identity::id),
         };
-        let client = self.clients.get(options, self.jar.as_ref(), certificate)?;
+        let url = &self.request.url;
+        let jar = self.jar.as_ref();
+        let client = self.clients.get(url, options, jar, certificate)?;
         build(&client, self.request.clone(), self.accept_encoding.clone()).await
+    }
+
+    /// Why the proxy did not pass the request on, if that is what the status means.
+    pub fn refusal(&self, status: u16) -> Option<String> {
+        self.clients.proxy.refusal(&self.request.url, status)
+    }
+
+    /// Like [`describe`], but also says if the proxy is the problem.
+    pub fn describe(&self, error: &reqwest::Error) -> String {
+        self.clients.describe(error)
     }
 
     /// Goes to the next address, if the answer is a redirect that must be followed here.
@@ -668,10 +732,13 @@ impl Trip {
                 self.reporter.send(Event::Sending { id, request });
             }
             let response = client.execute(request).await;
-            let response = response.map_err(|error| describe(&error))?;
+            let response = response.map_err(|error| self.clients.describe(&error))?;
+            let status = response.status().as_u16();
             if let Some(id) = self.announced {
-                let status = response.status().as_u16();
                 self.reporter.send(Event::Answered { id, status });
+            }
+            if let Some(error) = self.refusal(status) {
+                return Err(error);
             }
             if !self.follow(response.status(), response.headers())? {
                 return Ok(response);
@@ -707,9 +774,9 @@ impl Connection {
             jar: None,
             certificate: certificate.map(Identity::id),
         };
-        let client = self.clients.get(options, None, certificate)?;
+        let client = self.clients.get(&url, options, None, certificate)?;
         let mut request = client
-            .post(url)
+            .post(url.clone())
             .timeout(TOKEN_TIMEOUT)
             .header(USER_AGENT, format!("askpad/{VERSION}"))
             .header(ACCEPT, "application/json")
@@ -720,8 +787,11 @@ impl Connection {
             request = request.header(AUTHORIZATION, authorization.as_str());
         }
         let answer = request.send().await;
-        let mut answer = answer.map_err(|error| describe(&error))?;
+        let mut answer = answer.map_err(|error| self.clients.describe(&error))?;
         let status = answer.status().as_u16();
+        if let Some(error) = self.clients.proxy.refusal(&url, status) {
+            return Err(error);
+        }
         let mut body = Zeroizing::new(Vec::new());
         while let Some(chunk) = answer.chunk().await.map_err(|error| describe(&error))? {
             body.extend_from_slice(&chunk);

@@ -19,7 +19,7 @@
 
 - **Your files.** One folder per collection and one readable JSON file per request. Copy them, compare them, or keep them in Git.
 - **Your secrets stay with you.** Their values are never written to those files, and they are always encrypted on your computer.
-- **Nothing happens behind your back.** No telemetry and no update check. It sends, pulls and pushes only when you ask for it. By itself, it only asks your Git remote for news, if you set one up.
+- **Nothing happens behind your back.** No telemetry, and it looks for updates only when you click. It sends, pulls and pushes only when you ask for it. By itself, it only asks your Git remote for news, if you set one up.
 - **Native and small.** It is written in Rust, without a browser inside.
 
 ## Features
@@ -33,16 +33,17 @@
 | **Folders** | Headers and auth for all requests of a folder or a collection |
 | **OAuth 2** | Client credentials, and a login in your browser (authorization code with PKCE). Tokens are renewed when you send |
 | **Certificates** | Client certificates (mutual TLS) per host, from PEM, PFX and P12 files |
+| **Proxy** | The one of your system, none, or an own HTTP or SOCKS5 proxy, only for askpad |
 | **Flow** | Filter a JSON response with a JSONPath. Right-click a value to put it into a variable, for example a token after a login |
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
-| **Import and export** | Postman, Insomnia, Bruno and curl in, Postman out |
+| **Import and export** | OpenAPI, Swagger, Postman, Insomnia, Bruno and curl in, Postman out |
 | **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |
 | **Privacy** | Secrets, cookies, the history and open tabs are encrypted from the first start. A password on top is optional |
 | **Comfort** | Dark and light theme, tabs that survive a restart, cookies per collection, and a history for each collection, each request, and requests outside of a collection |
 
 ## Install
 
-Download the file for your system and its `.sha256` file from the [releases page](https://github.com/oloko64/askpad/releases).
+Download the file for your system and its `.sha256` file from the [releases page](https://github.com/oloko64/askpad/releases). Later, "⚙", "About…", "Check for updates" says whether there is a newer version. askpad does not install it by itself.
 
 ### Linux
 
@@ -100,6 +101,8 @@ Write `{{name}}` anywhere in a request. If a name is defined more than once, the
 
 Folders have no variables, but they have headers and auth of their own: right-click a folder and choose "Settings…". For its requests, they win over the ones of the collection, and the innermost folder wins. The "Auth" of a request shows where it comes from.
 
+If a variable is not defined or has no value, askpad says so and does not send the request. Otherwise, an empty `{{id}}` would turn `DELETE /users/{{id}}` into `DELETE /users/`.
+
 The value of a secret variable stays on your computer, and the files of the collection only have its name. New variables are secret. A token or password that you type into the auth or a header becomes a secret variable when you save. Click the lock to share the value of one, or to make it secret again.
 
 These variables always exist and give a new value each time. Type `{{` and a part of the name, such as `email`, to find one:
@@ -116,7 +119,7 @@ Email addresses, phone numbers, URLs and IP addresses are reserved for examples,
 
 ## Secrets and the password
 
-Secrets, client certificates, access tokens, cookies, the history, deleted items and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
+Secrets, client certificates, access tokens, the login of a proxy, cookies, the history, deleted items and open tabs are only on your computer, outside of the collections folder. They are always encrypted, and there is nothing to set up: askpad keeps the key in the key store of your system.
 
 For more protection, set a password under "⚙", "Protection of secrets…". Your secrets then need both the key store and the password, and askpad asks for it at the start. You can also continue without it: your collections work, but their secrets stay locked. You can remove the password at any time, and your secrets stay encrypted.
 
@@ -149,6 +152,17 @@ askpad keeps its own encrypted copy, so you can delete the files after saving. C
 
 If the server uses a private authority, install that authority in your system, or turn off "Check certificates" for the request.
 
+## Proxy
+
+askpad uses the proxy of your system. On Linux, that means variables such as `HTTPS_PROXY`, not the settings of GNOME or KDE. To change it, open "⚙", "Proxy…":
+
+- **No proxy** connects to every server directly.
+- **Own proxy** takes an address such as `http://proxy.example.com:8080` or `socks5h://127.0.0.1:1080`, and a user name and a password if the proxy needs them. With `socks5h`, the proxy also looks up the names of the servers.
+
+"Reached directly" lists the hosts that do not use your own proxy. At first, this is your own computer. Remove `localhost` and the addresses next to it if a debugging proxy, such as mitmproxy, must see your local servers.
+
+The setting counts for all collections on this computer and is never shared. Pull and push use the proxy settings of Git.
+
 ## Share collections with Git
 
 askpad shows every collection in one folder, which you choose under "⚙", "Collections folder…". It can pull and push that folder with the Git that is installed on your computer (2.28 or newer), so your logins and SSH keys work as usual.
@@ -173,12 +187,16 @@ Use the "+" menu of the sidebar, or drop a file onto the window.
 | From | What |
 |---|---|
 | askpad | Exported collections, folders and requests |
+| OpenAPI | Version 3 (JSON or YAML) |
+| Swagger | Version 2.0 (JSON or YAML) |
 | Postman | Collections v2.0 and v2.1, environments |
 | Insomnia | Exports in v5 (YAML) and v4 (JSON) |
 | Bruno | A folder with `opencollection.yml` |
 | curl | Paste a command into the URL field |
 
 After an import, askpad lists what it could not take over, such as scripts. The settings of OAuth 2 are taken over, but you get your own token. A request that sends a file from your computer asks before the first time.
+
+From an OpenAPI or Swagger file, askpad makes a folder for each tag and a request for each operation, with the examples of the file or made-up values. Optional parameters and form fields are there, but off. The first server becomes `{{baseUrl}}`, and each other server becomes an environment. An id in the address without an example, such as `{{id}}`, stays empty, so you fill it in before you send. askpad does not load other files or addresses that the file refers to.
 
 Collections, folders and requests can be exported for askpad or for Postman (v2.1), which most other API clients can read too. The values of secrets are left out. For askpad, you can include them: the file is then encrypted with a password that you choose, and askpad asks for it during the import. This is also the way to move your secrets to another computer.
 

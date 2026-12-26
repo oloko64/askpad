@@ -38,6 +38,8 @@ pub enum Action {
     Folder,
     Password,
     Deleted,
+    Proxy,
+    About,
     CloseCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
@@ -132,13 +134,15 @@ pub fn ui(
                 Some(preferences::Item::Folder) => action = Some(Action::Folder),
                 Some(preferences::Item::Password) => action = Some(Action::Password),
                 Some(preferences::Item::Deleted) => action = Some(Action::Deleted),
+                Some(preferences::Item::Proxy) => action = Some(Action::Proxy),
+                Some(preferences::Item::About) => action = Some(Action::About),
                 Some(preferences::Item::History) => {
                     action = Some(Action::History(Scope::Unsaved));
                 }
                 None => {}
             }
             menu.response
-                .on_hover_text("Theme, size, folder, password and shortcuts")
+                .on_hover_text("Theme, size, folder, password, proxy, shortcuts and updates")
                 .accessible_name("Preferences");
             let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
             let shortcut = ui.ctx().format_shortcut(&shortcut);

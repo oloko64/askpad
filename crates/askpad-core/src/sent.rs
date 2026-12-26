@@ -13,7 +13,7 @@ use crate::{
     prepare::{PreparedBody, PreparedPartValue, PreparedRequest, prepare},
     sync::leaks::{hide_keys, is_secret_header, is_secret_name},
     url::decode,
-    variables::{HIDDEN, UsedSecret, with_dots},
+    variables::{HIDDEN, Problem, UsedSecret, with_dots},
 };
 
 /// More of a body is not shown.
@@ -230,8 +230,14 @@ pub(crate) fn hide_pairs(text: &str) -> String {
 }
 
 impl Sent {
-    /// `hidden` and `secrets` are from [`trace`](crate::resolve::trace).
-    pub fn new(request: &PreparedRequest, hidden: &Request, secrets: Vec<UsedSecret>) -> Self {
+    /// `hidden`, `secrets` and `problems` are from [`trace`](crate::resolve::trace). There are
+    /// only problems if the user sends the request anyway.
+    pub fn new(
+        request: &PreparedRequest,
+        hidden: &Request,
+        secrets: Vec<UsedSecret>,
+        problems: &[Problem],
+    ) -> Self {
         let is_same_kind = |hidden: &PreparedRequest| {
             hidden.headers.len() == request.headers.len()
                 && std::mem::discriminant(&hidden.body) == std::mem::discriminant(&request.body)
@@ -282,7 +288,7 @@ impl Sent {
             steps: vec![first],
             user_name: user_names.map(|((name, _), (hidden, _))| hider.text(name, hidden)),
             body,
-            warnings: warnings(request, &secrets, is_form),
+            warnings: warnings(request, &secrets, problems, is_form),
             secrets,
             is_sent: false,
             body_text,
@@ -464,7 +470,12 @@ fn body(hider: &Hider, sent: &PreparedBody, hidden: &PreparedBody) -> (SentBody,
 }
 
 /// Mistakes that are hard to see, also with the secrets on the screen.
-fn warnings(request: &PreparedRequest, secrets: &[UsedSecret], is_form: bool) -> Vec<String> {
+fn warnings(
+    request: &PreparedRequest,
+    secrets: &[UsedSecret],
+    problems: &[Problem],
+    is_form: bool,
+) -> Vec<String> {
     let mut found = Vec::new();
     let has_edges = |text: &str| text != text.trim();
     if let Some((name, password)) = &request.basic_auth {
@@ -503,10 +514,16 @@ fn warnings(request: &PreparedRequest, secrets: &[UsedSecret], is_form: bool) ->
             PreparedBody::Empty | PreparedBody::File(_) => false,
         }
     };
+    let as_text = |name: &str| format!("{{{{{name}}}}} has no value and was sent as text");
+    for problem in problems {
+        if let Problem::Empty(name) = problem {
+            found.push(as_text(name));
+        }
+    }
     for secret in secrets {
         let name = &secret.name;
         match &secret.value {
-            None => found.push(format!("{{{{{name}}}}} has no value and was sent as text")),
+            None => found.push(as_text(name)),
             Some(value) if has_edges(value) && is_sent(value) => found.push(format!(
                 "The value of {{{{{name}}}}} starts or ends with a space or a line break"
             )),
@@ -544,7 +561,12 @@ mod tests {
     fn sent_from(request: &Request, collection: Option<&Collection>, scopes: &Scopes) -> Sent {
         let traced = trace(request, collection, scopes);
         let prepared = prepare(&traced.resolved.request).unwrap();
-        Sent::new(&prepared, &traced.hidden, traced.secrets)
+        Sent::new(
+            &prepared,
+            &traced.hidden,
+            traced.secrets,
+            &traced.resolved.problems,
+        )
     }
 
     fn sent(request: &Request, scopes: &Scopes) -> Sent {
@@ -850,7 +872,10 @@ mod tests {
         };
         assert_eq!(warnings(bearer("{{token}}")), "");
         assert!(warnings(bearer("Bearer {{token}}")).contains("\"bearer\" twice"));
-        assert!(warnings(bearer("{{empty}}")).contains("no value"));
+        assert_eq!(
+            warnings(bearer("{{empty}}")),
+            "{{empty}} has no value and was sent as text"
+        );
         let basic = Request {
             auth: Auth::Basic {
                 username: "me".into(),

@@ -8,6 +8,11 @@
 
 - Every import and export goes through `Bundle`. An importer returns `Converted`, with notes about what it could not take over.
 - `read_path` finds out which program a file comes from.
+- OpenAPI 3 and Swagger 2.0 are in [openapi/](../../crates/askpad-core/src/import/openapi/mod.rs). `swagger::convert` brings version 2 into the form of version 3, so `Reader` only knows that one.
+  - `Reader::operations` goes through the paths, `address` makes the URL and its variables, `parameters` and `rows` the rows, `body` and `form` the body, `servers` the variables and environments, and `choose` the auth.
+  - Optional parameters and form fields are off, unless an example of the whole form has them. An id without a value is an empty variable, which stops the request. A field with a secret name and no value becomes an empty secret.
+  - `example.rs` uses the values of the file first (`written`), then makes some up from the schema (`build`). Schemas can contain themselves or grow very fast, so `Budget` limits the depth, each example and all examples together. Keep every new walk through a schema inside it.
+  - `target_of` only follows references inside the file. An import never opens another file or address.
 - A request that names a file of this computer is not trusted after an import. The file is in `State::unconfirmed_files` until the user confirms it.
 - Every file for others goes through `export::write`, which removes secrets with `Bundle::without_secrets`. There is no way to write a readable file with secrets.
 - An export with secrets is an `Encrypted` bundle with a password of its own (`export::write_encrypted`), only in the format of askpad. It does not use the key store, so it opens on every computer. Its version is 2, so older versions refuse it instead of importing an empty collection.
