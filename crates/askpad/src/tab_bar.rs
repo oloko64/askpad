@@ -10,6 +10,9 @@ use crate::{history_window, tab::Tab, theme};
 pub enum Action {
     Select(u64),
     Close(u64),
+    /// Closes all tabs except this one.
+    CloseOthers(u64),
+    SaveAll,
     New,
 }
 
@@ -23,7 +26,7 @@ pub fn ui(ui: &mut Ui, tabs: &[Tab], active: u64) -> Option<Action> {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for tab in tabs {
                     ui.push_id(tab.id, |ui| {
-                        if let Some(chosen) = one(ui, tab, tab.id == active) {
+                        if let Some(chosen) = one(ui, tab, tab.id == active, tabs.len() == 1) {
                             action = Some(chosen);
                         }
                     });
@@ -41,7 +44,7 @@ pub fn ui(ui: &mut Ui, tabs: &[Tab], active: u64) -> Option<Action> {
     action
 }
 
-fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
+fn one(ui: &mut Ui, tab: &Tab, is_active: bool, is_only: bool) -> Option<Action> {
     let mut action = None;
     let dark = ui.visuals().dark_mode;
     let method = tab.request.method_label();
@@ -86,6 +89,25 @@ fn one(ui: &mut Ui, tab: &Tab, is_active: bool) -> Option<Action> {
     if response.middle_clicked() {
         action = Some(Action::Close(tab.id));
     }
+    response.context_menu(|ui| {
+        if ui.button("Close").clicked() {
+            action = Some(Action::Close(tab.id));
+        }
+        if ui
+            .add_enabled(!is_only, Button::new("Close others"))
+            .clicked()
+        {
+            action = Some(Action::CloseOthers(tab.id));
+        }
+        ui.separator();
+        if ui
+            .button("Save all")
+            .on_hover_text("All open requests that were saved before")
+            .clicked()
+        {
+            action = Some(Action::SaveAll);
+        }
+    });
     let is_changed = tab.is_changed();
     let close = ui
         .add(

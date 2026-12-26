@@ -2153,6 +2153,175 @@ fn the_buttons_of_a_copy_fit_into_narrow_windows() {
     }
 }
 
+fn shift_shortcut(harness: &mut TestHarness, key: Key) {
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, key);
+    harness.run();
+}
+
+fn tabs(harness: &TestHarness) -> Vec<String> {
+    let tabs = harness.query_all_by_label_contains("Tab ");
+    let names = tabs.filter_map(|tab| tab.accesskit_node().label());
+    names.filter(|name| name.starts_with("Tab ")).collect()
+}
+
+/// A collection with open requests.
+fn harness_with_tabs(names: &[&str]) -> TestHarness {
+    let mut harness = harness();
+    create_collection(&mut harness, "Api");
+    for name in names {
+        create_request(&mut harness, "Api", name);
+    }
+    harness
+}
+
+fn edit(harness: &mut TestHarness, tab: &str, url: &str) {
+    click(harness, tab);
+    request(harness).url = url.into();
+    harness.run();
+}
+
+#[test]
+fn other_tabs_are_closed() {
+    let mut harness = harness_with_tabs(&["One", "Two", "Three"]);
+    choose(&mut harness, "Tab Two", "Close others");
+    assert_eq!(tabs(&harness), ["Tab Two"]);
+    assert_eq!(request(&mut harness).name, "Two");
+    harness.get_by_label("Tab Two").click_secondary();
+    harness.run();
+    assert!(!is_enabled(&harness, "Close others"));
+    click(&mut harness, "Close");
+    assert!(harness.query_by_label("Tab Two").is_none());
+}
+
+#[test]
+fn closing_other_tabs_asks_once_about_changes() {
+    let mut harness = harness_with_tabs(&["One", "Two", "Three", "Four"]);
+    for name in ["One", "Two", "Three"] {
+        edit(&mut harness, &format!("Tab {name}"), "https://changed");
+    }
+    // The change of the tab that stays is not a part of the question.
+    choose(&mut harness, "Tab One", "Close others");
+    harness.get_by_label("2 requests have changes that are not saved.");
+    assert!(harness.query_by_label("Cancel").is_none());
+    click(&mut harness, "Keep them open");
+    let left = ["Tab One", "Tab Two", "Tab Three"];
+    assert_eq!(tabs(&harness), left);
+
+    shift_shortcut(&mut harness, Key::W);
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert_eq!(tabs(&harness), left);
+    click(&mut harness, "Tab Two");
+    assert_eq!(request(&mut harness).url, "https://changed");
+
+    shift_shortcut(&mut harness, Key::W);
+    click(&mut harness, "Discard changes");
+    assert_eq!(tabs(&harness), ["Tab Two"]);
+    assert_eq!(request(&mut harness).url, "https://changed");
+}
+
+#[test]
+fn all_requests_with_a_file_are_saved() {
+    let mut harness = harness_with_tabs(&["One", "Two", "Three"]);
+    shift_shortcut(&mut harness, Key::S);
+    harness.get_by_label("There is nothing to save");
+
+    edit(&mut harness, "Tab One", "https://one?a=1");
+    edit(&mut harness, "Tab Two", "https://two");
+    click(&mut harness, "Tab Three");
+    shift_shortcut(&mut harness, Key::S);
+    harness.get_by_label("Saved 2 requests");
+    assert_eq!(request(&mut harness).name, "Three");
+    assert_eq!(url_on_disk(&harness, "one.json"), "https://one");
+    assert_eq!(url_on_disk(&harness, "two.json"), "https://two");
+
+    // The other shortcut is still only for one.
+    edit(&mut harness, "Tab One", "https://one/2");
+    edit(&mut harness, "Tab Two", "https://two/2");
+    shortcut(&mut harness, Key::S);
+    assert_eq!(url_on_disk(&harness, "one.json"), "https://one");
+    assert_eq!(url_on_disk(&harness, "two.json"), "https://two/2");
+    choose(&mut harness, "Tab Three", "Save all");
+    harness.get_by_label("Saved 1 request");
+    assert_eq!(url_on_disk(&harness, "one.json"), "https://one/2");
+}
+
+#[test]
+fn requests_of_all_collections_are_saved() {
+    let mut harness = harness_with_tabs(&["One"]);
+    click(&mut harness, "Add");
+    click(&mut harness, "New collection…");
+    fill(&mut harness, "Name", "Other");
+    click(&mut harness, "Create");
+    create_request(&mut harness, "Other", "Two");
+    edit(&mut harness, "Tab One", "https://one");
+    edit(&mut harness, "Tab Two", "https://two");
+    shift_shortcut(&mut harness, Key::S);
+    harness.get_by_label("Saved 2 requests");
+    assert_eq!(url_on_disk(&harness, "one.json"), "https://one");
+    let other = collection(&harness, "other");
+    let two = other.request("two.json".as_ref()).unwrap();
+    assert_eq!(two.value.url, "https://two");
+}
+
+#[test]
+fn saving_all_names_new_requests_and_conflicts() {
+    let mut harness = harness_with_tabs(&["One", "Two"]);
+    edit(&mut harness, "Tab One", "https://ours");
+    edit(&mut harness, "Tab Two", "https://two");
+    shortcut(&mut harness, Key::T);
+    request(&mut harness).name = "Draft".into();
+    request(&mut harness).url = "https://draft".into();
+    harness.run();
+    change_on_disk(&harness, "one.json", "https://theirs");
+    shift_shortcut(&mut harness, Key::S);
+    harness.get_by_label(
+        "Saved 1 request. Not saved yet: \"Draft\". Changed on disk: \"One\". \
+         Use Ctrl+S in their tabs.",
+    );
+    assert!(harness.query_by_label("Cancel").is_none());
+    assert_eq!(url_on_disk(&harness, "one.json"), "https://theirs");
+    assert_eq!(url_on_disk(&harness, "two.json"), "https://two");
+    assert_eq!(request(&mut harness).url, "https://draft");
+    assert_eq!(names(&harness, "api"), ["One", "Two"]);
+
+    click(&mut harness, "Tab One");
+    assert_eq!(request(&mut harness).url, "https://ours");
+    shortcut(&mut harness, Key::S);
+    harness.get_by_label("Keep mine");
+}
+
+#[test]
+fn saving_all_moves_typed_secrets_out_of_the_files() {
+    let bearer = |harness: &mut TestHarness, tab: &str, token: &str| {
+        click(harness, tab);
+        request(harness).auth = Auth::Bearer {
+            token: token.into(),
+        };
+        harness.run();
+    };
+    let mut harness = harness_with_tabs(&["One", "Two", "Three"]);
+    bearer(&mut harness, "Tab One", "hush-one");
+    bearer(&mut harness, "Tab Two", "hush-two");
+    shift_shortcut(&mut harness, Key::S);
+    harness.get_by_label("Saved 2 requests");
+    let hidden = harness.query_all_by_label_contains("Saved as secret");
+    assert_eq!(hidden.count(), 1);
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+
+    set_password(&mut harness);
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    click(&mut harness, "One");
+    bearer(&mut harness, "Tab One", "hush-three");
+    click(&mut harness, "Three");
+    edit(&mut harness, "Tab Three", "https://three");
+    shift_shortcut(&mut harness, Key::S);
+    harness.get_by_label("Saved 1 request. Unlock your secrets first to save \"One\".");
+    assert_eq!(url_on_disk(&harness, "three.json"), "https://three");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+}
+
 #[test]
 fn an_answer_goes_to_the_request_that_was_sent() {
     let delay = Duration::from_secs(2);

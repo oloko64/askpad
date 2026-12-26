@@ -70,6 +70,7 @@ mod folders;
 mod history;
 mod locking;
 mod proxy;
+mod saving;
 mod secrets;
 mod syncing;
 mod tokens;
@@ -299,6 +300,8 @@ impl App {
                     |ui| match tab_bar::ui(ui, &self.tabs, self.tab().id) {
                         Some(tab_bar::Action::Select(id)) => self.select(id),
                         Some(tab_bar::Action::Close(id)) => self.ask_to_close(id),
+                        Some(tab_bar::Action::CloseOthers(id)) => self.close_others(id),
+                        Some(tab_bar::Action::SaveAll) => self.save_all(),
                         Some(tab_bar::Action::New) => self.new_tab(),
                         None => {}
                     },
@@ -391,6 +394,17 @@ impl App {
             } else {
                 self.send(false);
             }
+        }
+        // `pressed` ignores Shift, so these come first.
+        let pressed_with_shift = |key| {
+            let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+            ui.input_mut(|input| input.consume_key(modifiers, key))
+        };
+        if pressed_with_shift(Key::S) {
+            self.save_all();
+        }
+        if pressed_with_shift(Key::W) {
+            self.close_others(self.tab().id);
         }
         if pressed(Key::S) {
             self.save(self.tab().id, false);
@@ -710,19 +724,26 @@ impl App {
 
     /// Returns false if there was an error, which is shown.
     fn save_state(&mut self, root: &Path) -> bool {
-        if self.local.is_locked() {
-            return true;
-        }
-        let Some(entry) = self.workspace.entry(root) else {
-            return true;
-        };
-        let Ok(store) = &entry.store else { return true };
-        let saved = self.local.save(&state::file_name(store.id()), &entry.state);
+        let saved = self.try_save_state(root);
         if let Err(error) = &saved {
-            self.toasts
-                .error(format!("Could not save the values: {error}"));
+            self.toasts.error(error.to_string());
         }
         saved.is_ok()
+    }
+
+    fn try_save_state(&self, root: &Path) -> Result<(), Error> {
+        if self.local.is_locked() {
+            return Ok(());
+        }
+        let Some(entry) = self.workspace.entry(root) else {
+            return Ok(());
+        };
+        let Ok(store) = &entry.store else {
+            return Ok(());
+        };
+        self.local
+            .save(&state::file_name(store.id()), &entry.state)
+            .map_err(|error| Error::Other(format!("Could not save the values: {error}")))
     }
 
     fn save_cookies(&mut self) {
@@ -875,6 +896,11 @@ impl App {
         match outcome {
             Outcome::Confirmed(modal) => self.confirmed(ui, modal),
             Outcome::Discarded(Modal::CloseChanged { tab, .. }) => self.close(tab),
+            Outcome::Discarded(Modal::CloseOthers { tabs }) => {
+                for tab in tabs {
+                    self.close(tab);
+                }
+            }
             Outcome::Discarded(Modal::Conflict { tab, close, .. }) => {
                 self.load_from_disk(tab);
                 if close {
@@ -888,7 +914,7 @@ impl App {
 
     fn confirmed(&mut self, ui: &Ui, modal: Modal) {
         match modal {
-            Modal::Imported(_) => {}
+            Modal::Imported(_) | Modal::CloseOthers { .. } => {}
             Modal::QuitLocked { .. } => {
                 self.may_quit = true;
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -1003,14 +1029,22 @@ impl App {
         root: &Path,
         change: impl FnOnce(&mut Store) -> Result<T, Error>,
     ) -> Option<T> {
-        self.sync.check();
-        match self.workspace.store_mut(root).and_then(change) {
+        match self.try_change(root, change) {
             Ok(value) => Some(value),
             Err(error) => {
                 self.toasts.error(error.to_string());
                 None
             }
         }
+    }
+
+    fn try_change<T>(
+        &mut self,
+        root: &Path,
+        change: impl FnOnce(&mut Store) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.sync.check();
+        self.workspace.store_mut(root).and_then(change)
     }
 
     /// Saves a tab, or asks for a place if it has none.
@@ -1050,8 +1084,7 @@ impl App {
             self.save(id, close);
             return;
         }
-        let current = self.workspace.request(&source.root, &source.path);
-        if current.is_some_and(|current| current == tab.saved) {
+        if self.is_current(tab) {
             self.write(id, close, false);
         } else {
             self.modal = Some(Modal::Conflict {
@@ -1060,6 +1093,14 @@ impl App {
                 close,
             });
         }
+    }
+
+    /// Whether the file of a tab is still what its changes are based on.
+    fn is_current(&self, tab: &Tab) -> bool {
+        let source = tab.source.as_ref();
+        source
+            .and_then(|source| self.workspace.request(&source.root, &source.path))
+            .is_some_and(|current| current == tab.saved)
     }
 
     /// Writes a tab to its file. With `force`, whatever is there is replaced.
@@ -1073,14 +1114,18 @@ impl App {
         if !self.hide_typed_secrets(index, &source.root) {
             return;
         }
-        let request = self.tabs[index].without_captured();
-        if let Some(saved) = self.save_with_secrets(&source, &request, force) {
-            let tab = &mut self.tabs[index];
-            tab.saved = saved;
-            if close && !tab.is_changed() {
-                self.close(id);
-            }
+        if let Err(error) = self.write_file(index, &source, force) {
+            self.toasts.error(error.to_string());
+        } else if close && !self.tabs[index].is_changed() {
+            self.close(id);
         }
+    }
+
+    /// Typed secrets must be moved into variables before.
+    fn write_file(&mut self, index: usize, source: &FileSource, force: bool) -> Result<(), Error> {
+        let request = self.tabs[index].without_captured();
+        self.tabs[index].saved = self.save_with_secrets(source, &request, force)?;
+        Ok(())
     }
 
     fn load_from_disk(&mut self, id: u64) {
@@ -1317,6 +1362,21 @@ impl App {
             });
         } else {
             self.close(id);
+        }
+    }
+
+    /// Tabs with changes stay open until the user answers one question for all of them.
+    fn close_others(&mut self, id: u64) {
+        self.select(id);
+        let others = self.tabs.iter().filter(|tab| tab.id != id);
+        let (changed, unchanged): (Vec<_>, Vec<_>) = others.partition(|tab| tab.is_changed());
+        let ids = |tabs: Vec<&Tab>| tabs.into_iter().map(|tab| tab.id).collect::<Vec<_>>();
+        let (changed, unchanged) = (ids(changed), ids(unchanged));
+        for id in unchanged {
+            self.close(id);
+        }
+        if !changed.is_empty() {
+            self.modal = Some(Modal::CloseOthers { tabs: changed });
         }
     }
 

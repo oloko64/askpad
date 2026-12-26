@@ -8,11 +8,20 @@ use crate::{fields, sidebar::button_unless};
 /// In percent.
 const SIZES: [u32; 7] = [80, 90, 100, 110, 125, 150, 200];
 
-const SHORTCUTS: [(&str, &str); 9] = [
+/// The key of most shortcuts.
+pub const MODIFIER: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+
+const SHORTCUTS: [(&str, &str); 11] = [
     ("Send", "Enter"),
     ("Save", "S"),
+    ("Save all", "Shift+S"),
     ("New tab", "N"),
     ("Close tab", "W"),
+    ("Close other tabs", "Shift+W"),
     ("Next tab", "Tab"),
     ("Open a request", "K"),
     ("Find in the response", "F"),
@@ -144,14 +153,9 @@ pub fn menu(ui: &mut Ui, is_locked: bool) -> Option<Item> {
     }
     ui.menu_button("Shortcuts", |ui| {
         Grid::new("shortcuts").num_columns(2).show(ui, |ui| {
-            let modifier = if cfg!(target_os = "macos") {
-                "Cmd"
-            } else {
-                "Ctrl"
-            };
             for (name, key) in SHORTCUTS {
                 // The system uses Cmd+Tab.
-                let modifier = if key == "Tab" { "Ctrl" } else { modifier };
+                let modifier = if key == "Tab" { "Ctrl" } else { MODIFIER };
                 ui.label(name);
                 ui.weak(format!("{modifier}+{key}"));
                 ui.end_row();
