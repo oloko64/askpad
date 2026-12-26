@@ -2275,10 +2275,15 @@ fn saving_all_names_new_requests_and_conflicts() {
     harness.run();
     change_on_disk(&harness, "one.json", "https://theirs");
     shift_shortcut(&mut harness, Key::S);
-    harness.get_by_label(
+    let modifier = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
+    harness.get_by_label(&format!(
         "Saved 1 request. Not saved yet: \"Draft\". Changed on disk: \"One\". \
-         Use Ctrl+S in their tabs.",
-    );
+         Use {modifier}+S in their tabs."
+    ));
     assert!(harness.query_by_label("Cancel").is_none());
     assert_eq!(url_on_disk(&harness, "one.json"), "https://theirs");
     assert_eq!(url_on_disk(&harness, "two.json"), "https://two");
