@@ -41,6 +41,7 @@ pub enum Action {
     Proxy,
     About,
     CloseCollection(PathBuf),
+    DeleteCollection(PathBuf),
     RenameCollection(PathBuf),
     Settings(PathBuf),
     FolderSettings {
@@ -270,6 +271,9 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>, view: View)
             .clicked()
         {
             action = Some(Action::CloseCollection(root.clone()));
+        }
+        if is_readable && button_unless(ui, is_locked, "Delete…").clicked() {
+            action = Some(Action::DeleteCollection(root.clone()));
         }
         action
     };

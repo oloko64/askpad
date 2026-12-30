@@ -11,6 +11,7 @@ use askpad_core::{
     bundle::files_of,
     certificates::{self, Candidates},
     codegen::Language,
+    deletion::Waiting,
     http::{self, Engine, SendId},
     import::curl,
     local::{LocalStore, PREFERENCES_FILE, default_collections_dir},
@@ -195,6 +196,8 @@ pub struct App {
     /// The user agreed to lose changes.
     may_quit: bool,
     pending_tokens: Vec<Pending>,
+    /// Deleted collections whose local data is still there.
+    waiting: Vec<Waiting>,
     /// For requests without a collection. They are never written.
     loose_tokens: Arc<Tokens>,
 }
@@ -243,6 +246,7 @@ impl App {
             is_started: false,
             may_quit: false,
             pending_tokens: Vec::new(),
+            waiting: Vec::new(),
             loose_tokens: Arc::default(),
         })
     }
@@ -372,6 +376,7 @@ impl App {
         if let Some(undo) = self.toasts.show(ui.ctx()) {
             self.undo_delete(&undo);
         }
+        self.forget_deleted(false);
     }
 
     fn has_window(&self) -> bool {
@@ -829,6 +834,7 @@ impl App {
                 });
             }
             Action::CloseCollection(root) => self.close_collection(root),
+            Action::DeleteCollection(root) => self.ask_to_delete(root),
             Action::Search => self.search_requests(),
             Action::Folder => self.open_folder_window(),
             Action::RenameCollection(root) => {
@@ -955,6 +961,7 @@ impl App {
                 name,
                 options,
             } => self.choose_export_file(ui, root, path, name, options),
+            Modal::DeleteCollection(collection) => self.delete_collection(&collection),
             Modal::ImportCurl { text } => {
                 if let Some(request) = self.read_curl(&text) {
                     if !self.tab().is_blank() {
@@ -1645,5 +1652,6 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_session();
+        self.forget_deleted(true);
     }
 }

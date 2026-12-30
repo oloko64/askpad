@@ -23,6 +23,12 @@
 
 **The trash.** `Store::delete` first saves the item in the [Trash](../../crates/askpad-core/src/trash.rs) and then removes its files. Without the key this fails and nothing is deleted. [app/deleted.rs](../../crates/askpad/src/app/deleted.rs) and [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) restore items.
 
+**Deleting a collection.** [deletion.rs](../../crates/askpad-core/src/deletion.rs) works on a whole collection, called by `App::delete_collection`.
+- `deletion::delete` writes the trash first (`PackedCollection`), and then removes only the files that askpad shows. Everything else in the folder belongs to somebody else and stays, and then the folder does too. `collection.json` goes first and comes back last, so that a part is never taken for a whole.
+- The local data (secrets, cookies, tokens, certificates, history) stays as long as "Undo" is on the screen. Until then, `deleted.json` lists the collection (`Waiting`). `App::forget_deleted` deletes the data once "Undo" is gone, at the end of the app, or at the next start after a crash.
+- `deletion::forget` keeps the data if the collection is there again, or if a known collection has the same ID, such as a copy of the folder. A collection that is only missing is never in the list, because its disk may be disconnected.
+- A new kind of local data with the ID of a collection must be added to `deletion::forget`.
+
 **Changing a collection.** Go through `App::change`. It shows errors, tells the sync bar to check again, and sorts the collections. Code that changes `Workspace::entries` or reads a collection again without it must call `Workspace::sort`.
 
 **Broken files.** A file that cannot be read, for example with a conflict marker, is shown with the reason and never replaced. `Node` keeps the error for requests and for the `folder.json` of folders. The requests in such a folder can be opened and saved, but nothing can be added, moved or renamed there, because that writes the order. `Store::check_folders` refuses it before the first step, so every new function that writes an order must call it. A missing `folder.json` is fine, since folders can be made by hand.
@@ -58,7 +64,8 @@ In the user data folder (`LocalStore::for_user`), never shared:
 | `certificates/<id>.json` | Client certificates with their keys | Encrypted |
 | `proxy.json` | User name and password of the proxy (`Login`) | Encrypted |
 | `history/<id>/` | Sent requests and their responses. `index.json` is the list, with the path of each request. Requests outside of a collection are in the folder with the ID `00000000-0000-0000-0000-000000000000` | Encrypted |
-| `trash/` | Deleted requests, folders and environments (`Packed`) | Encrypted |
+| `trash/` | Deleted requests, folders and environments (`Packed`), and collections (`PackedCollection`) | Encrypted |
+| `deleted.json` | Deleted collections whose local data is still there (`Waiting`) | Encrypted |
 
 The code uses the names above. On the disk, encrypted files end in `.enc` instead of `.json`. Readable files of older versions are encrypted at the next start.
 

@@ -128,7 +128,9 @@ Some Linux systems have no key store. There, askpad needs a password.
 
 **Your secrets open only on this computer.** Another computer cannot open them, and neither can this one after its system was installed again, not even with the password. To move them, export your collections with their secrets. Nobody can recover a forgotten password or a lost key. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) has the details.
 
-Deleted requests, folders and environments can be restored under "⚙", "Deleted items…", but without the values of their secrets.
+Deleted collections, requests, folders and environments can be restored under "⚙", "Deleted items…", but without the values of their secrets.
+
+To delete a collection, right-click it and choose "Delete…". Files in its folder that do not belong to askpad stay. If you share your collections, the next push deletes it for everybody. "Close" only takes a collection off the list.
 
 ## OAuth 2
 

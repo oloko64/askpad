@@ -9,6 +9,11 @@ use cookie_store::{CookieExpiration, CookieStore};
 use reqwest::header::HeaderValue;
 use serde_json::Value;
 use url::Url;
+use uuid::Uuid;
+
+pub fn file_name(collection: Uuid) -> String {
+    format!("cookies/{collection}.json")
+}
 
 /// Shared by all requests of a collection, also while they run.
 #[derive(Default)]

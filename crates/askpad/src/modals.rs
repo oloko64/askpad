@@ -76,6 +76,7 @@ pub enum Modal {
         tab: u64,
         name: String,
     },
+    DeleteCollection(CollectionToDelete),
     /// The changed tabs that are left after all others were closed.
     CloseOthers {
         tabs: Vec<u64>,
@@ -104,6 +105,19 @@ pub enum Modal {
         name: String,
         close: bool,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionToDelete {
+    pub root: PathBuf,
+    pub name: String,
+    pub requests: usize,
+    pub environments: usize,
+    /// Open requests with changes that are not saved.
+    pub changed: usize,
+    pub has_secrets: bool,
+    /// Whether the next push deletes it for others too.
+    pub is_shared: bool,
 }
 
 /// What goes on after the servers are confirmed.
@@ -187,6 +201,7 @@ impl Modal {
                 "Unsaved changes"
             }
             Self::Conflict { .. } => "Changed on disk",
+            Self::DeleteCollection(_) => "Delete collection?",
             Self::TokenServers { .. } => "Not sent yet",
             Self::UseAsVariable { .. } => "Use as variable",
         }
@@ -209,6 +224,7 @@ impl Modal {
             Self::CloseOthers { tabs } if tabs.len() == 1 => "Keep it open",
             Self::CloseOthers { .. } => "Keep them open",
             Self::Conflict { .. } => "Keep mine",
+            Self::DeleteCollection(_) => "Delete collection",
             Self::QuitLocked { .. } => "Quit without saving",
             Self::TokenServers { servers, .. } if servers.len() > 1 => "Allow these servers",
             Self::TokenServers { .. } => "Allow this server",
@@ -244,6 +260,7 @@ impl Modal {
             | Self::CloseOthers { .. }
             | Self::QuitLocked { .. }
             | Self::TokenServers { .. }
+            | Self::DeleteCollection(_)
             | Self::Conflict { .. } => None,
         }
     }
@@ -358,6 +375,7 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             }
             Modal::SaveAs { target, .. } => target_field(ui, target, workspace),
             Modal::TokenServers { servers, .. } => token_servers(ui, servers),
+            Modal::DeleteCollection(collection) => delete_collection(ui, collection),
             _ => {}
         }
         ui.add_space(10.0);
@@ -367,7 +385,9 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             // The highlighted button is always the safe choice.
             if !matches!(
                 current,
-                Modal::TokenServers { .. } | Modal::ExportReadable { .. }
+                Modal::TokenServers { .. }
+                    | Modal::ExportReadable { .. }
+                    | Modal::DeleteCollection(_)
             ) {
                 button = button.fill(ui.visuals().selection.bg_fill);
             }
@@ -399,6 +419,42 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
         *modal = None;
     }
     None
+}
+
+fn delete_collection(ui: &mut Ui, collection: &CollectionToDelete) {
+    let requests = count(collection.requests, "request");
+    let environments = count(collection.environments, "environment");
+    ui.label(format!(
+        "\"{}\" has {requests} and {environments}. Its files are deleted from {}.",
+        collection.name,
+        collection.root.display()
+    ));
+    if collection.changed > 0 {
+        let changed = count(collection.changed, "open request");
+        let verb = if collection.changed == 1 {
+            "has changes that are not saved. It stays open as a draft."
+        } else {
+            "have changes that are not saved. They stay open as drafts."
+        };
+        ui.add_space(4.0);
+        ui.label(format!("{changed} {verb}"));
+    }
+    if collection.is_shared {
+        ui.add_space(4.0);
+        ui.colored_label(
+            theme::warning(ui.visuals().dark_mode),
+            "The next push also deletes it for everybody who shares your collections.",
+        );
+    }
+    ui.add_space(4.0);
+    ui.weak("You can restore it later under \"⚙\", \"Deleted items…\".");
+    if collection.has_secrets {
+        ui.colored_label(
+            theme::warning(ui.visuals().dark_mode),
+            "The values of its secrets are deleted for good. To keep them, export the \
+             collection with its secrets first.",
+        );
+    }
 }
 
 fn token_servers(ui: &mut Ui, servers: &[Server]) {
