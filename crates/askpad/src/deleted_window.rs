@@ -1,6 +1,6 @@
-//! Lists deleted requests, folders and environments, and restores them.
+//! Lists deleted collections, requests, folders and environments, and restores them.
 
-use askpad_core::trash::Item;
+use askpad_core::trash::{Content, Item};
 use eframe::egui::{
     Align, Button, Context, Id, Label, Layout, Modal, RichText, ScrollArea, Sides, Ui,
 };
@@ -89,6 +89,9 @@ fn row(ui: &mut Ui, item: &Item) -> bool {
                 .accessible_name(format!("Restore {}", item.name()))
                 .clicked();
             ui.weak(time);
+            if matches!(item.content, Content::Collection(_)) {
+                ui.weak("Collection");
+            }
         },
     );
     restore

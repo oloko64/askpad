@@ -73,7 +73,7 @@ struct Saved {
     pem: Zeroizing<String>,
 }
 
-fn file_name(collection: Uuid) -> String {
+pub(crate) fn file_name(collection: Uuid) -> String {
     format!("certificates/{collection}.json")
 }
 

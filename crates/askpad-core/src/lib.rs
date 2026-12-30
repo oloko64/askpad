@@ -7,6 +7,7 @@ pub mod certificates;
 pub mod codegen;
 pub mod cookies;
 pub mod decode;
+pub mod deletion;
 pub mod document;
 pub mod export;
 mod files;

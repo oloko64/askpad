@@ -18,7 +18,7 @@
 | Headers and auth of a folder | [folder_settings.rs](../../crates/askpad/src/folder_settings.rs), [app/folders.rs](../../crates/askpad/src/app/folders.rs) |
 | "About…" and the check for updates | [about_window.rs](../../crates/askpad/src/about_window.rs), handled in [app/about.rs](../../crates/askpad/src/app/about.rs) |
 | "Proxy…" | [proxy_window.rs](../../crates/askpad/src/proxy_window.rs), handled in [app/proxy.rs](../../crates/askpad/src/app/proxy.rs). See [proxy.md](proxy.md) |
-| Deleted items | [deleted_window.rs](../../crates/askpad/src/deleted_window.rs) |
+| Deleted items | [deleted_window.rs](../../crates/askpad/src/deleted_window.rs), handled in [app/deleted.rs](../../crates/askpad/src/app/deleted.rs), also the question before a collection is deleted (`Modal::DeleteCollection`) |
 | The history | [history_window.rs](../../crates/askpad/src/history_window.rs), handled by `App::history_action`. See "History" in [requests.md](requests.md) |
 | The ⚙ menu, theme, size, whether built-in variables are suggested | [preferences.rs](../../crates/askpad/src/preferences.rs) (`Preferences` lives in the egui `Context`), colors in [theme.rs](../../crates/askpad/src/theme.rs) |
 | The size of the window at the start | [window_size.rs](../../crates/askpad/src/window_size.rs), see [below](#the-size-of-the-window) |

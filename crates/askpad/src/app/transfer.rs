@@ -14,7 +14,7 @@ use askpad_core::{
 };
 use eframe::egui::{Context, Ui};
 
-use super::{App, Purpose};
+use super::{App, Purpose, deleted::has_secrets};
 use crate::{
     modals::{ExportOptions, Modal, Summary},
     password::Password,
@@ -67,12 +67,7 @@ impl App {
             None => store.collection().name.clone(),
         };
         let has_secrets = if path.as_os_str().is_empty() {
-            let environments = store.environments().iter();
-            store.collection().variables.iter().any(|v| v.secret)
-                || store.nodes().iter().any(Node::has_secrets)
-                || environments
-                    .filter_map(|file| file.environment.as_ref().ok())
-                    .any(|environment| environment.value.variables.iter().any(|v| v.secret))
+            has_secrets(store)
         } else {
             store.node(&path).is_some_and(Node::has_secrets)
         };

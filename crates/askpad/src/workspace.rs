@@ -9,15 +9,13 @@ use std::{
 
 use askpad_core::{
     certificates::{self, Certificate},
-    cookies::Jar,
+    cookies::{self, Jar},
     local::LocalStore,
     model::Request,
     oauth::Tokens,
     state::{self, State},
     storage::{Error, Store},
 };
-
-use uuid::Uuid;
 
 pub struct Entry {
     pub root: PathBuf,
@@ -32,14 +30,10 @@ pub struct Entry {
     pub open_folders: HashSet<PathBuf>,
 }
 
-fn cookie_file(collection: Uuid) -> String {
-    format!("cookies/{collection}.json")
-}
-
 impl Entry {
     pub fn save_cookies(&self, local: &LocalStore) -> io::Result<()> {
         match (&self.store, self.cookies.save()) {
-            (Ok(store), Some(content)) => local.save(&cookie_file(store.id()), &content),
+            (Ok(store), Some(content)) => local.save(&cookies::file_name(store.id()), &content),
             _ => Ok(()),
         }
     }
@@ -75,7 +69,7 @@ impl Entry {
             .unwrap_or_default();
         self.certificates = Arc::new(certificates::load(local, store.id()));
         self.tokens = Arc::new(Tokens::load(local, store.id()));
-        let cookies = local.load(&cookie_file(store.id()));
+        let cookies = local.load(&cookies::file_name(store.id()));
         self.cookies = Arc::new(cookies.map_or_else(Jar::default, |saved| Jar::load(&saved)));
     }
 

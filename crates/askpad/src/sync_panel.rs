@@ -143,6 +143,15 @@ impl SyncPanel {
         &self.folder
     }
 
+    /// Whether a push would share what changes in a collection.
+    pub fn is_shared(&self, root: &Path) -> bool {
+        let has_remote = matches!(
+            &self.status,
+            Some(Ok(Status::Ready(repository))) if repository.remote.is_some()
+        );
+        has_remote && root.starts_with(&self.folder)
+    }
+
     pub fn has_window(&self) -> bool {
         self.window.is_some()
     }

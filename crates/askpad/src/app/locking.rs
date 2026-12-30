@@ -1,6 +1,7 @@
 //! Opening the encrypted data at the start, and working without it.
 
 use askpad_core::{
+    deletion,
     local::{Note, Protection},
     model::Request,
 };
@@ -34,6 +35,7 @@ impl App {
     }
 
     fn restore_session(&mut self) {
+        self.waiting = deletion::waiting(&self.local);
         let session: Session = self.local.load(SESSION_FILE).unwrap_or_default();
         let mut active = None;
         for (index, saved) in session.tabs.iter().cloned().enumerate() {

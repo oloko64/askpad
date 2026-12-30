@@ -110,7 +110,7 @@ impl fmt::Debug for Tokens {
     }
 }
 
-fn file_name(collection: Uuid) -> String {
+pub(crate) fn file_name(collection: Uuid) -> String {
     format!("tokens/{collection}.json")
 }
 

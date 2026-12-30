@@ -184,8 +184,21 @@ impl LocalStore {
 
     /// Deletes a file. Nothing happens if there is none or if it is locked.
     pub fn remove(&self, name: &str) {
-        if self.current_key().is_ok() {
-            let _ = fs::remove_file(self.path(&encrypted_name(name)));
+        let _ = self.try_remove(name);
+    }
+
+    /// Like [`LocalStore::remove`], for a file that must be gone afterwards.
+    pub(crate) fn try_remove(&self, name: &str) -> io::Result<()> {
+        self.current_key()?;
+        remove_if_there(&self.path(&encrypted_name(name)))
+    }
+
+    /// Deletes a folder with everything in it.
+    pub(crate) fn try_remove_folder(&self, name: &str) -> io::Result<()> {
+        self.current_key()?;
+        match fs::remove_dir_all(self.path(name)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
         }
     }
 
