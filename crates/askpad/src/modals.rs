@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use askpad_core::{bundle::Encrypted, export::Format, import::curl, oauth::Server, storage::Node};
 use eframe::egui::{
-    self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
+    self, Align, Button, ComboBox, Context, Frame, Id, Key, Layout, Margin, RichText, TextEdit, Ui,
 };
 
 use crate::{
@@ -361,7 +361,8 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             _ => {}
         }
         ui.add_space(10.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Centered buttons would keep the window as high as it was before.
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             let label = RichText::new(current.confirm_label()).strong();
             let mut button = Button::new(label);
             // The highlighted button is always the safe choice.
@@ -422,48 +423,75 @@ fn token_servers(ui: &mut Ui, servers: &[Server]) {
 }
 
 fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
-    ui.label(format!("\"{name}\" becomes one JSON file."));
-    ui.add_space(4.0);
-    ui.radio_value(&mut options.format, Format::Askpad, "For askpad")
-        .on_hover_text("Contains everything");
-    ui.radio_value(&mut options.format, Format::Postman, "For Postman")
-        .on_hover_text(
+    ui.weak(format!("\"{name}\" becomes one JSON file."));
+    ui.add_space(8.0);
+    ui.strong("Format");
+    ui.radio_value(&mut options.format, Format::Askpad, "For askpad");
+    below_choice(ui, |ui| ui.weak("Contains everything"));
+    ui.radio_value(&mut options.format, Format::Postman, "For Postman");
+    below_choice(ui, |ui| {
+        ui.weak(
             "Collection v2.1, which most other API clients can read too. \
              Every environment gets a file of its own.",
-        );
+        )
+    });
     if !options.has_secrets {
         return;
     }
     ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.strong("Secrets");
     if options.format == Format::Postman {
         ui.weak("The values of secrets are left out.");
         return;
     }
     ui.checkbox(&mut options.with_secrets, "Include the values of secrets");
-    if !options.with_secrets {
-        return;
+    if options.with_secrets {
+        below_choice(ui, |ui| {
+            Frame::group(ui.style())
+                .inner_margin(10)
+                .show(ui, |ui| protection_of_export(ui, options));
+        });
     }
+}
+
+fn protection_of_export(ui: &mut Ui, options: &mut ExportOptions) {
     ui.radio_value(&mut options.is_readable, false, "Encrypted with a password");
+    if !options.is_readable {
+        below_choice(ui, |ui| {
+            ui.weak("askpad asks for the password during the import.");
+            password::field(ui, &mut options.password, "Password for the file", false);
+            password::field(ui, &mut options.repeated, "Repeat the password", false);
+            if !options.password.as_str().is_empty()
+                && let Some(problem) = new_password_problem(&options.password, &options.repeated)
+            {
+                ui.weak(problem);
+            }
+            ui.colored_label(
+                theme::warning(ui.visuals().dark_mode),
+                "Everyone who has the file and this password can read your secrets. \
+                 Do not send them together. Without the password, nobody can open the file.",
+            );
+        });
+    }
+    ui.separator();
     ui.radio_value(&mut options.is_readable, true, "Not encrypted");
-    ui.add_space(4.0);
     if options.is_readable {
-        readable_warning(ui);
-        return;
+        below_choice(ui, readable_warning);
     }
-    ui.label("askpad asks for the password during the import.");
-    ui.add_space(4.0);
-    password::field(ui, &mut options.password, "Password for the file", false);
-    password::field(ui, &mut options.repeated, "Repeat the password", false);
-    if !options.password.as_str().is_empty()
-        && let Some(problem) = new_password_problem(&options.password, &options.repeated)
-    {
-        ui.weak(problem);
-    }
-    ui.colored_label(
-        theme::warning(ui.visuals().dark_mode),
-        "Everyone who has the file and this password can read your secrets. \
-         Do not send them together. Without the password, nobody can open the file.",
-    );
+}
+
+/// Lines up with the text of a radio button or a checkbox.
+fn below_choice<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let left = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    Frame::new()
+        .inner_margin(Margin {
+            left: left.round() as i8,
+            ..Margin::ZERO
+        })
+        .show(ui, add_contents)
+        .inner
 }
 
 fn readable_warning(ui: &mut Ui) {
