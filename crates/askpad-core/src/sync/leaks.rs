@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 
 use super::files::is_private;
 use crate::{
+    bundle::{Bundle, Item},
     model::{Auth, Body, Collection, Environment, Folder, KeyValue, PartValue, Request, Variable},
     storage::{COLLECTION_FILE, ENVIRONMENTS, FOLDER_FILE, REQUESTS},
     variables::{HIDDEN, references},
@@ -137,6 +138,13 @@ pub fn scan(path: &str, text: &str) -> Vec<Finding> {
     if is_private(path) {
         scan.add("File", "a file that usually holds secrets", text);
         return scan.found;
+    }
+    if let Ok(bundle) = serde_json::from_str::<Bundle>(text) {
+        scan.bundle(&bundle);
+        // Files of newer versions can look like an empty bundle.
+        if !scan.found.is_empty() {
+            return scan.found;
+        }
     }
     let parts: Vec<_> = path.splitn(3, '/').collect();
     let is_known = match parts[..] {
@@ -271,6 +279,43 @@ impl Scan {
             }
         }
         self.place = Place::Elsewhere;
+    }
+
+    /// An export that was copied into a collection. Its values cannot be corrected in the app.
+    fn bundle(&mut self, bundle: &Bundle) {
+        let file = self.item.clone();
+        if let Some(settings) = &bundle.collection {
+            self.variables(None, &settings.variables);
+            self.rows("Header", &settings.headers);
+            self.auth(&settings.auth);
+        }
+        for environment in &bundle.environments {
+            self.variables(None, &environment.variables);
+        }
+        self.items(&bundle.items);
+        self.item = file;
+        for finding in &mut self.found {
+            finding.item.clone_from(&self.item);
+            finding.place = Place::Elsewhere;
+        }
+    }
+
+    fn items(&mut self, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::Request(request) => self.request(request),
+                Item::Folder {
+                    headers,
+                    auth,
+                    items,
+                    ..
+                } => {
+                    self.rows("Header", headers);
+                    self.auth(auth);
+                    self.items(items);
+                }
+            }
+        }
     }
 
     fn collection(&mut self, collection: &Collection) {
@@ -663,6 +708,50 @@ mod tests {
         assert_eq!(auth("{{secret}}", "{{key}}"), [""; 0]);
         let found = ["Client secret", "Token parameter \"api_key\""];
         assert_eq!(auth("hunter2", "hunter3"), found);
+    }
+
+    #[test]
+    fn an_export_with_secrets_is_found_under_every_name() {
+        let secret = |name: &str, value: &str| Variable {
+            secret: true,
+            ..Variable::new(name, value)
+        };
+        let request = Request {
+            variables: vec![secret("c", "hush-3")],
+            ..Request::default()
+        };
+        let mut environment = Environment::new("Dev");
+        environment.variables = vec![secret("b", "hush-2")];
+        let bundle = Bundle {
+            collection: Some(crate::bundle::Settings {
+                variables: vec![secret("a", "hush-1")],
+                ..Default::default()
+            }),
+            environments: vec![environment],
+            items: vec![Item::Folder {
+                name: "Users".into(),
+                headers: Vec::new(),
+                auth: Auth::Bearer {
+                    token: "hush-4".into(),
+                },
+                items: vec![Item::Request(Box::new(request))],
+            }],
+            ..Bundle::default()
+        };
+        for path in ["api/requests/a.json", "api/environments/a.json", "a.json"] {
+            let found = scan(path, &bundle.to_json());
+            let fields: Vec<_> = found.iter().map(|f| f.field.as_str()).collect();
+            let expected = [
+                "Variable \"a\"",
+                "Variable \"b\"",
+                "Bearer token",
+                "Variable \"c\"",
+            ];
+            assert_eq!(fields, expected, "{path}");
+            assert!(found.iter().all(|f| f.place == Place::Elsewhere));
+            assert!(found.iter().all(|f| f.item == "a.json"));
+            assert_eq!(scan(path, &bundle.clone().without_secrets().to_json()), []);
+        }
     }
 
     #[test]

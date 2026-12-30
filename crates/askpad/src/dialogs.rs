@@ -11,11 +11,16 @@ use rfd::{AsyncFileDialog, FileHandle};
 /// Open dialogs. `P` says what the chosen path is for.
 pub struct Dialogs<P> {
     open: Vec<(P, Receiver<Option<PathBuf>>)>,
+    /// Tests cannot use the dialogs of the system.
+    answer: Option<PathBuf>,
 }
 
 impl<P> Default for Dialogs<P> {
     fn default() -> Self {
-        Self { open: Vec::new() }
+        Self {
+            open: Vec::new(),
+            answer: None,
+        }
     }
 }
 
@@ -36,6 +41,10 @@ impl<P> Dialogs<P> {
         );
     }
 
+    pub fn answer_next_with(&mut self, path: PathBuf) {
+        self.answer = Some(path);
+    }
+
     fn wait(
         &mut self,
         ctx: &Context,
@@ -43,6 +52,12 @@ impl<P> Dialogs<P> {
         dialog: impl Future<Output = Option<FileHandle>> + Send + 'static,
     ) {
         let (sender, receiver) = channel();
+        if let Some(path) = self.answer.take() {
+            let _ = sender.send(Some(path));
+            ctx.request_repaint();
+            self.open.push((purpose, receiver));
+            return;
+        }
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let path = pollster::block_on(dialog).map(PathBuf::from);

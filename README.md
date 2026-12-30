@@ -201,6 +201,8 @@ From an OpenAPI or Swagger file, askpad makes a folder for each tag and a reques
 
 Collections, folders and requests can be exported for askpad or for Postman (v2.1), which most other API clients can read too. The values of secrets are left out. For askpad, you can include them: the file is then encrypted with a password that you choose, and askpad asks for it during the import. This is also the way to move your secrets to another computer.
 
+You can also choose "Not encrypted", for example for a script. askpad then warns you and asks again, each time. **Everyone who can read such a file can read your secrets, and you are responsible for it:** askpad does not protect it, track it or delete it. It cannot be saved with your collections.
+
 ## Shortcuts
 
 | Keys | Action |

@@ -935,6 +935,25 @@ impl App {
                 path,
                 name,
                 options,
+            } if options.includes_secrets() && options.is_readable => {
+                self.modal = Some(Modal::ExportReadable {
+                    root,
+                    path,
+                    name,
+                    options,
+                });
+            }
+            Modal::Export {
+                root,
+                path,
+                name,
+                options,
+            }
+            | Modal::ExportReadable {
+                root,
+                path,
+                name,
+                options,
             } => self.choose_export_file(ui, root, path, name, options),
             Modal::ImportCurl { text } => {
                 if let Some(request) = self.read_curl(&text) {
@@ -1603,6 +1622,11 @@ impl App {
                 .toasts
                 .error(format!("Could not write {}: {error}", path.display())),
         }
+    }
+
+    /// The next file dialog is not shown and gets this path. For tests.
+    pub fn answer_dialog_with(&mut self, path: PathBuf) {
+        self.dialogs.answer_next_with(path);
     }
 
     pub fn request_mut(&mut self) -> &mut Request {
