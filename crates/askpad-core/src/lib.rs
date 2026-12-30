@@ -27,6 +27,7 @@ pub mod picture;
 pub mod prepare;
 pub mod proxy;
 pub mod resolve;
+pub mod secrets;
 pub mod sent;
 pub mod socket;
 mod sse;

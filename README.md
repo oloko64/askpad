@@ -37,7 +37,7 @@
 | **Proxy** | The one of your system, none, or an own HTTP or SOCKS5 proxy, only for askpad |
 | **Flow** | Filter a JSON response with a JSONPath. Right-click a value to put it into a variable, for example a token after a login |
 | **Code** | Copy a request as curl, JavaScript, Python, Rust or Go, with the names of its variables or their values |
-| **Import and export** | OpenAPI, Swagger, Postman, Insomnia, Bruno and curl in, Postman out |
+| **Import and export** | OpenAPI, Swagger, Postman, Insomnia, Bruno and curl in, Postman out. The secrets of a collection can be moved on their own |
 | **Sharing** | Pull and push all collections with a click, with a check for secrets before every push |
 | **Privacy** | Secrets, cookies, the history and open tabs are encrypted from the first start. A password on top is optional |
 | **Comfort** | Dark and light theme, line numbers and a search in every text body, tabs that survive a restart, cookies per collection, and a history for each collection, each request, and requests outside of a collection |
@@ -126,7 +126,7 @@ For more protection, set a password under "⚙", "Protection of secrets…". You
 
 Some Linux systems have no key store. There, askpad needs a password.
 
-**Your secrets open only on this computer.** Another computer cannot open them, and neither can this one after its system was installed again, not even with the password. To move them, export your collections with their secrets. Nobody can recover a forgotten password or a lost key. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) has the details.
+**Your secrets open only on this computer.** Another computer cannot open them, and neither can this one after its system was installed again, not even with the password. To move them, export your collections with their secrets, or [only the secrets](#only-the-secrets). Nobody can recover a forgotten password or a lost key. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) has the details.
 
 Deleted requests, folders and environments can be restored under "⚙", "Deleted items…", but without the values of their secrets.
 
@@ -200,6 +200,12 @@ After an import, askpad lists what it could not take over, such as scripts. The 
 From an OpenAPI or Swagger file, askpad makes a folder for each tag and a request for each operation, with the examples of the file or made-up values. Optional parameters and form fields are there, but off. The first server becomes `{{baseUrl}}`, and each other server becomes an environment. An id in the address without an example, such as `{{id}}`, stays empty, so you fill it in before you send. askpad does not load other files or addresses that the file refers to.
 
 Collections, folders and requests can be exported for askpad or for Postman (v2.1), which most other API clients can read too. The values of secrets are left out. For askpad, you can include them: the file is then encrypted with a password that you choose, and askpad asks for it during the import. This is also the way to move your secrets to another computer.
+
+### Only the secrets
+
+If the other side has the collection already, for example from Git, use "Export secrets…" and "Import secrets…" in the menu of the collection. Each value goes to the secret variable with the same name in the same place: the collection, an environment or a request. Before anything changes, askpad shows how many values are new or replace another one. Values without a secret variable are left out and listed by name.
+
+The file is encrypted with a password. For a password manager or a script, you can choose "Not encrypted". askpad then warns you and asks again, each time. **Everybody who can read such a file can read your secrets, and you are responsible for it:** askpad does not protect it, track it or delete it. It cannot be saved with your collections.
 
 ## Shortcuts
 

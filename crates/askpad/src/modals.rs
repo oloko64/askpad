@@ -2,7 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use askpad_core::{bundle::Encrypted, export::Format, import::curl, oauth::Server, storage::Node};
+use askpad_core::{
+    bundle::Encrypted,
+    export::Format,
+    import::curl,
+    oauth::Server,
+    secrets::{Changes, Secrets},
+    storage::Node,
+};
 use eframe::egui::{
     self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
 };
@@ -23,10 +30,32 @@ pub enum Modal {
         options: ExportOptions,
     },
     Imported(Summary),
+    /// Only the secrets of a collection.
+    ExportSecrets {
+        root: PathBuf,
+        name: String,
+        count: usize,
+        options: SecretsOptions,
+    },
+    /// The second question before a file with secrets that everybody can read.
+    ExportReadable {
+        root: PathBuf,
+        name: String,
+        count: usize,
+    },
+    ImportSecrets(Box<SecretsImport>),
+    SecretsImported {
+        collection: String,
+        count: usize,
+        /// The name of a file that is not encrypted.
+        readable: Option<String>,
+    },
     /// Opens an export that has secrets.
     ImportPassword {
         name: String,
         file: Encrypted,
+        /// The collection that gets the secrets, if the file has nothing else.
+        secrets_for: Option<PathBuf>,
         password: Password,
         error: Option<String>,
         is_running: bool,
@@ -137,6 +166,25 @@ impl ExportOptions {
     }
 }
 
+/// Asked for again each time, so nothing of it is remembered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretsOptions {
+    pub is_readable: bool,
+    pub password: Password,
+    pub repeated: Password,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretsImport {
+    pub root: PathBuf,
+    /// The name of the collection that gets the secrets.
+    pub collection: String,
+    pub secrets: Secrets,
+    pub changes: Changes,
+    /// The name of a file that is not encrypted.
+    pub readable: Option<String>,
+}
+
 /// What an import did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -160,6 +208,10 @@ impl Modal {
         match self {
             Self::Export { .. } => "Export",
             Self::Imported(_) => "Import finished",
+            Self::ExportSecrets { .. } => "Export secrets",
+            Self::ExportReadable { .. } => "Export without encryption?",
+            Self::ImportSecrets(_) => "Import secrets",
+            Self::SecretsImported { .. } => "Secrets imported",
             Self::ImportPassword { .. } => "Encrypted file",
             Self::ImportCurl { .. } => "Paste a curl command",
             Self::NewCollection { .. } => "New collection",
@@ -183,9 +235,17 @@ impl Modal {
                 "Create"
             }
             Self::Rename { .. } | Self::RenameCollection { .. } => "Rename",
-            Self::ImportCurl { .. } | Self::ImportPassword { .. } => "Import",
-            Self::Export { .. } => "Choose file…",
-            Self::Imported(_) => "OK",
+            Self::ImportPassword {
+                secrets_for: Some(_),
+                ..
+            } => "Open",
+            Self::ImportCurl { .. } | Self::ImportPassword { .. } | Self::ImportSecrets(_) => {
+                "Import"
+            }
+            Self::ExportSecrets { options, .. } if options.is_readable => "Continue…",
+            Self::Export { .. } | Self::ExportSecrets { .. } => "Choose file…",
+            Self::ExportReadable { .. } => "Export without encryption",
+            Self::Imported(_) | Self::SecretsImported { .. } => "OK",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::CloseOthers { tabs } if tabs.len() == 1 => "Keep it open",
             Self::CloseOthers { .. } => "Keep them open",
@@ -218,6 +278,10 @@ impl Modal {
             | Self::UseAsVariable { name, .. } => Some(name),
             Self::Export { .. }
             | Self::Imported(_)
+            | Self::ExportSecrets { .. }
+            | Self::ExportReadable { .. }
+            | Self::ImportSecrets(_)
+            | Self::SecretsImported { .. }
             | Self::ImportPassword { .. }
             | Self::ImportCurl { .. }
             | Self::CloseChanged { .. }
@@ -234,6 +298,11 @@ impl Modal {
         let has_command = !matches!(self, Self::ImportCurl { text } if !curl::is_curl(text));
         let has_password = match self {
             Self::Export { options, .. } => options.is_complete(),
+            Self::ExportSecrets { options, .. } => {
+                options.is_readable
+                    || new_password_problem(&options.password, &options.repeated).is_none()
+            }
+            Self::ImportSecrets(import) => import.changes.new + import.changes.replaced > 0,
             Self::ImportPassword {
                 password,
                 is_running,
@@ -314,6 +383,32 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             }
             Modal::Export { name, options, .. } => export_options(ui, name, options),
             Modal::Imported(summary) => import_summary(ui, summary),
+            Modal::ExportSecrets {
+                name,
+                count,
+                options,
+                ..
+            } => secrets_options(ui, name, *count, options),
+            Modal::ExportReadable { name, count, .. } => readable_warning(ui, name, *count),
+            Modal::ImportSecrets(import) => secrets_import(ui, import),
+            Modal::SecretsImported {
+                collection,
+                count,
+                readable,
+            } => {
+                let secrets = self::count(*count, "secret");
+                ui.label(format!("Imported {secrets} into \"{collection}\"."));
+                if let Some(file) = readable {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        theme::warning(ui.visuals().dark_mode),
+                        format!(
+                            "\"{file}\" is not encrypted, and everybody who can read it can read \
+                             these secrets. askpad does not delete it, so delete it yourself."
+                        ),
+                    );
+                }
+            }
             Modal::ImportPassword {
                 name,
                 password,
@@ -341,12 +436,18 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             let label = RichText::new(current.confirm_label()).strong();
             let mut button = Button::new(label);
             // The highlighted button is always the safe choice.
-            if !matches!(current, Modal::TokenServers { .. }) {
+            if !matches!(
+                current,
+                Modal::TokenServers { .. } | Modal::ExportReadable { .. }
+            ) {
                 button = button.fill(ui.visuals().selection.bg_fill);
             }
             let is_complete = current.is_complete();
             confirmed = ui.add_enabled(is_complete, button).clicked() || (is_complete && submitted);
-            if !matches!(current, Modal::Imported(_) | Modal::CloseOthers { .. }) {
+            if !matches!(
+                current,
+                Modal::Imported(_) | Modal::SecretsImported { .. } | Modal::CloseOthers { .. }
+            ) {
                 canceled = ui.button("Cancel").clicked();
             }
             let discard = match current {
@@ -418,10 +519,15 @@ fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
     }
     ui.label("The file is then encrypted, and askpad asks for its password during the import.");
     ui.add_space(4.0);
-    password::field(ui, &mut options.password, "Password for the file", false);
-    password::field(ui, &mut options.repeated, "Repeat the password", false);
-    if !options.password.as_str().is_empty()
-        && let Some(problem) = new_password_problem(&options.password, &options.repeated)
+    new_password(ui, &mut options.password, &mut options.repeated);
+}
+
+/// The password for a file with secrets.
+fn new_password(ui: &mut Ui, password: &mut Password, repeated: &mut Password) {
+    password::field(ui, password, "Password for the file", false);
+    password::field(ui, repeated, "Repeat the password", false);
+    if !password.as_str().is_empty()
+        && let Some(problem) = new_password_problem(password, repeated)
     {
         ui.weak(problem);
     }
@@ -430,6 +536,73 @@ fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
         "Everyone who has the file and this password can read your secrets. \
          Do not send them together. Without the password, nobody can open the file.",
     );
+}
+
+fn secrets_options(ui: &mut Ui, name: &str, number: usize, options: &mut SecretsOptions) {
+    let secrets = count(number, "secret");
+    ui.label(format!("The file gets {secrets} of \"{name}\"."));
+    ui.add_space(4.0);
+    let is_readable = &mut options.is_readable;
+    ui.radio_value(is_readable, false, "Encrypted with a password");
+    ui.radio_value(is_readable, true, "Not encrypted");
+    ui.add_space(4.0);
+    if options.is_readable {
+        ui.weak("For a password manager or a script. askpad asks again before it does this.");
+    } else {
+        new_password(ui, &mut options.password, &mut options.repeated);
+    }
+}
+
+fn readable_warning(ui: &mut Ui, name: &str, number: usize) {
+    let secrets = count(number, "secret");
+    ui.colored_label(
+        theme::warning(ui.visuals().dark_mode),
+        format!(
+            "Everybody who can read this file can read every secret in it: {secrets} of \
+             \"{name}\"."
+        ),
+    );
+    ui.add_space(4.0);
+    ui.label(
+        "askpad does not protect this file. From now on, you are responsible for it: keep it \
+         safe, do not share it, and delete it when you do not need it any more.",
+    );
+}
+
+fn secrets_import(ui: &mut Ui, import: &SecretsImport) {
+    let Changes {
+        new,
+        replaced,
+        unchanged,
+        missing,
+    } = &import.changes;
+    ui.label(format!(
+        "From \"{}\" into \"{}\":",
+        import.secrets.collection, import.collection
+    ));
+    ui.add_space(4.0);
+    ui.label(format!("New values: {new}"));
+    ui.label(format!("Values that replace another: {replaced}"));
+    if *unchanged > 0 {
+        ui.label(format!("Values that are the same already: {unchanged}"));
+    }
+    ui.label(format!(
+        "Values without a secret variable: {}",
+        missing.len()
+    ));
+    if missing.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    ui.strong("Left out");
+    egui::ScrollArea::vertical()
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for name in missing {
+                ui.label(format!("• {name}"));
+            }
+        });
+    ui.weak("This collection has no secret variable with this name in the same place.");
 }
 
 pub fn count(count: usize, name: &str) -> String {

@@ -34,6 +34,8 @@ pub enum Action {
         root: PathBuf,
         path: PathBuf,
     },
+    ExportSecrets(PathBuf),
+    ImportSecrets(PathBuf),
     Search,
     Folder,
     Password,
@@ -259,6 +261,12 @@ fn collection(ui: &mut Ui, entry: &mut Entry, active: Option<&Path>, view: View)
                     root: root.clone(),
                     path: top(),
                 });
+            }
+            if button_unless(ui, is_locked, "Export secrets…").clicked() {
+                action = Some(Action::ExportSecrets(root.clone()));
+            }
+            if button_unless(ui, is_locked, "Import secrets…").clicked() {
+                action = Some(Action::ImportSecrets(root.clone()));
             }
             if ui.button("Rename…").clicked() {
                 action = Some(Action::RenameCollection(root.clone()));

@@ -4395,6 +4395,177 @@ fn an_encrypted_export_is_imported_with_its_password() {
     assert_eq!(files_with(&harness, "hush"), [""; 0]);
 }
 
+/// Clicks a button that opens a file dialog, which gets this path.
+fn click_and_choose(harness: &mut TestHarness, label: &str, path: &Path) {
+    let app = harness.state_mut().app.as_mut().unwrap();
+    app.answer_dialog_with(path.to_owned());
+    click(harness, label);
+}
+
+/// Opens "Import secrets…" of a collection with a file.
+fn import_secrets(harness: &mut TestHarness, row: &str, path: &Path) {
+    let app = harness.state_mut().app.as_mut().unwrap();
+    app.answer_dialog_with(path.to_owned());
+    choose(harness, row, "Import secrets…");
+}
+
+/// Two collections: `api` has a secret and an open request with one, and `other` has an
+/// own value for the first and nothing for the second.
+fn harness_with_two_collections() -> TestHarness {
+    let mut harness = harness_with_own_secret();
+    choose(&mut harness, "api", "Settings…");
+    add_row(&mut harness, "shared", "hush-shared");
+    click(&mut harness, "Save");
+    let bundle = Bundle {
+        collection: Some(Settings {
+            name: "other".into(),
+            variables: vec![Variable {
+                secret: true,
+                ..Variable::new("shared", "old-value")
+            }],
+            ..Settings::default()
+        }),
+        ..Bundle::default()
+    };
+    let file = Encrypted::new(&bundle, PASSWORD).unwrap();
+    import(&mut harness, "other.json", &file.to_json());
+    fill(&mut harness, "Password of the file", PASSWORD);
+    click(&mut harness, "Import");
+    wait_for(&mut harness, "Added 0 requests");
+    click(&mut harness, "OK");
+    harness
+}
+
+#[test]
+fn a_readable_file_with_secrets_needs_a_second_click_each_time() {
+    let mut harness = harness_with_two_collections();
+    let dir = harness.state().dir.path().to_owned();
+    let target = dir.join("readable.json");
+    for _ in 0..2 {
+        choose(&mut harness, "api", "Export secrets…");
+        harness.get_by_label("The file gets 2 secrets of \"api\".");
+        // Encryption is selected, also after a readable export.
+        assert!(!is_enabled(&harness, "Choose file…"));
+        click(&mut harness, "Not encrypted");
+        click(&mut harness, "Continue…");
+        harness.get_by_label_contains("you are responsible for it");
+        assert!(!target.exists());
+        assert_eq!(files_with(&harness, "hush"), [""; 0]);
+        click(&mut harness, "Cancel");
+    }
+    let export = |harness: &mut TestHarness, target: &Path| {
+        choose(harness, "api", "Export secrets…");
+        click(harness, "Not encrypted");
+        click(harness, "Continue…");
+        click_and_choose(harness, "Export without encryption", target);
+    };
+    let inside = dir.join("collections/readable.json");
+    export(&mut harness, &inside);
+    wait_for(&mut harness, "cannot be saved with your collections");
+    assert!(!inside.exists());
+
+    export(&mut harness, &target);
+    wait_for(&mut harness, "Exported 2 secrets to");
+    harness.get_by_label_contains("This file is not encrypted");
+    assert!(harness.query_by_label_contains("hush").is_none());
+    assert_eq!(files_with(&harness, "hush"), [target.display().to_string()]);
+    let before = files_with(&harness, "old-value");
+    assert_eq!(before, [""; 0]);
+
+    // The main import says where the file belongs.
+    let text = std::fs::read_to_string(&target).unwrap();
+    import(&mut harness, "readable.json", &text);
+    harness.get_by_label_contains("Use \"Import secrets…\"");
+
+    import_secrets(&mut harness, "other", &target);
+    harness.get_by_label("From \"api\" into \"other\":");
+    harness.get_by_label("New values: 0");
+    harness.get_by_label("Values that replace another: 1");
+    harness.get_by_label("Values without a secret variable: 1");
+    harness.get_by_label("• token (request one.json)");
+    assert!(harness.query_by_label_contains("hush").is_none());
+    let value = |harness: &TestHarness| {
+        let state = local_state(harness, "other");
+        state.values["collection"]["shared"].clone()
+    };
+    assert_eq!(value(&harness), "old-value");
+    click(&mut harness, "Import");
+    harness.get_by_label("Imported 1 secret into \"other\".");
+    harness.get_by_label_contains("delete it yourself");
+    assert_eq!(value(&harness), "hush-shared");
+    std::fs::remove_file(&target).unwrap();
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+}
+
+#[test]
+fn encrypted_secrets_are_imported_into_open_requests() {
+    let mut harness = harness_with_two_collections();
+    let target = harness.state().dir.path().join("secrets.json");
+    choose(&mut harness, "api", "Export secrets…");
+    fill(&mut harness, "Password for the file", PASSWORD);
+    fill(&mut harness, "Repeat the password", PASSWORD);
+    click_and_choose(&mut harness, "Choose file…", &target);
+    wait_for(&mut harness, "Exported 2 secrets to");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+
+    request(&mut harness).variables[0].value = "later".into();
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    import_secrets(&mut harness, "api", &target);
+    fill(&mut harness, "Password of the file", "wrong");
+    click(&mut harness, "Open");
+    wait_for(&mut harness, "The password is wrong");
+    fill(&mut harness, "Password of the file", PASSWORD);
+    click(&mut harness, "Open");
+    wait_for(&mut harness, "Values that replace another: 1");
+    harness.get_by_label("Values that are the same already: 1");
+    click(&mut harness, "Import");
+    harness.get_by_label("Imported 1 secret into \"api\".");
+    assert!(harness.query_by_label_contains("delete it").is_none());
+    click(&mut harness, "OK");
+    assert_eq!(request(&mut harness).variables[0].value, "hush-own");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+
+    // A value that was typed and not saved is not lost.
+    request(&mut harness).variables[0].value = "later".into();
+    harness.run();
+    shortcut(&mut harness, Key::S);
+    request(&mut harness).variables[0].value = "typed".into();
+    harness.run();
+    import_secrets(&mut harness, "api", &target);
+    fill(&mut harness, "Password of the file", PASSWORD);
+    click(&mut harness, "Open");
+    wait_for(&mut harness, "Values that replace another: 1");
+    click(&mut harness, "Import");
+    click(&mut harness, "OK");
+    assert_eq!(request(&mut harness).variables[0].value, "typed");
+    let state = local_state(&harness, "api");
+    assert_eq!(state.values["requests/one.json"]["token"], "hush-own");
+
+    // Nothing is left to import, and another kind of file is explained.
+    import_secrets(&mut harness, "api", &target);
+    fill(&mut harness, "Password of the file", PASSWORD);
+    click(&mut harness, "Open");
+    wait_for(&mut harness, "Values that are the same already: 2");
+    assert!(!is_enabled(&harness, "Import"));
+    click(&mut harness, "Cancel");
+    let other = harness.state().dir.path().join("other.json");
+    import_secrets(&mut harness, "api", &other);
+    harness.get_by_label_contains("was not made with \"Export secrets…\"");
+}
+
+#[test]
+fn secrets_are_not_exported_or_imported_while_locked() {
+    let mut harness = harness_with_own_secret();
+    set_password(&mut harness);
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    harness.get_by_label("api").click_secondary();
+    harness.run();
+    assert!(!is_enabled(&harness, "Export secrets…"));
+    assert!(!is_enabled(&harness, "Import secrets…"));
+}
+
 #[test]
 fn typed_secrets_never_reach_a_file() {
     let mut harness = harness();

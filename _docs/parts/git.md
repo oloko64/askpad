@@ -18,7 +18,7 @@
 
 **Fetching.** At the start and when the window gets the focus, at most every five minutes (`FETCH_INTERVAL`). These checks are quiet: they never open a window that asks for a login.
 
-**Findings.** `Scan` reads each kind of file with its own function (`collection`, `folder`, `environment`, `request`), and `Place` says where the user can correct the value.
+**Findings.** `Scan` reads each kind of file with its own function (`collection`, `folder`, `environment`, `request`), and `Place` says where the user can correct the value. A readable export of secrets (`SecretsFile`) is found first, whatever its name is, because it would otherwise pass for a request without content.
 
 ## Add a kind of secret
 

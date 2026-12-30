@@ -11,6 +11,7 @@ use crate::{
         Auth, Body, Collection, Environment, FORMAT_VERSION, KeyValue, PartValue, Request,
         Variable, Versioned,
     },
+    secrets::{SECRETS_VERSION, Secrets},
     state::{COLLECTION_SCOPE, State, Values, environment_scope},
     storage::{Error, Node, Store},
     typed::{
@@ -86,7 +87,8 @@ pub(crate) const ENCRYPTED_VERSION: u32 = 2;
 /// The version of a readable file with settings that older versions would leave out.
 pub(crate) const EXTENDED_BUNDLE_VERSION: u32 = 3;
 
-/// An export with secrets. It has its own password, so that it opens on every computer.
+/// An export with secrets, or only the secrets of a collection. It has its own password,
+/// so that it opens on every computer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Encrypted {
     askpad: u32,
@@ -96,22 +98,43 @@ pub struct Encrypted {
 impl Encrypted {
     /// Slow on purpose, like [`Encrypted::open`].
     pub fn new(bundle: &Bundle, password: &str) -> Result<Self, vault::Error> {
-        let text = Zeroizing::new(bundle.to_json());
+        Self::seal(ENCRYPTED_VERSION, bundle.to_json(), password)
+    }
+
+    pub(crate) fn with_secrets(secrets: &Secrets, password: &str) -> Result<Self, vault::Error> {
+        Self::seal(SECRETS_VERSION, secrets.to_json(), password)
+    }
+
+    fn seal(askpad: u32, text: String, password: &str) -> Result<Self, vault::Error> {
+        let text = Zeroizing::new(text);
         Ok(Self {
-            askpad: ENCRYPTED_VERSION,
+            askpad,
             encrypted: Sealed::new(password, text.as_bytes())?,
         })
     }
 
     pub fn open(&self, password: &str) -> Result<Bundle, vault::Error> {
+        if self.askpad != ENCRYPTED_VERSION {
+            return Err(vault::Error::Damaged);
+        }
+        let text = self.encrypted.open(password)?;
+        serde_json::from_slice(&text).map_err(|_| vault::Error::Damaged)
+    }
+
+    /// Like [`Encrypted::open`], for a file that has only secrets.
+    pub fn open_secrets(&self, password: &str) -> Result<Secrets, vault::Error> {
         let text = self.encrypted.open(password)?;
         serde_json::from_slice(&text).map_err(|_| vault::Error::Damaged)
     }
 
     /// `None` for every other kind of file.
     pub fn read(text: &str) -> Option<Self> {
+        Self::read_version(text, ENCRYPTED_VERSION)
+    }
+
+    pub(crate) fn read_version(text: &str, version: u32) -> Option<Self> {
         let file: Self = serde_json::from_str(text).ok()?;
-        (file.askpad == ENCRYPTED_VERSION).then_some(file)
+        (file.askpad == version).then_some(file)
     }
 
     pub fn to_json(&self) -> String {

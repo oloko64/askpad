@@ -9,6 +9,7 @@ use askpad_core::{
     bundle::{Bundle, Converted, EXTENSION, Item},
     export::{Exported, Format, write, write_encrypted},
     import::{self, Import},
+    secrets::Secrets,
     storage::{COLLECTION_FILE, Node, slug},
     vault,
 };
@@ -29,9 +30,17 @@ pub(super) enum Transfer {
         result: Receiver<Result<Exported, vault::Error>>,
     },
     Import(Receiver<Result<Bundle, vault::Error>>),
+    ExportSecrets {
+        target: PathBuf,
+        count: usize,
+        /// What was left out.
+        notes: Vec<String>,
+        result: Receiver<Result<(), vault::Error>>,
+    },
+    ImportSecrets(Receiver<Result<Secrets, vault::Error>>),
 }
 
-fn on_thread<T: Send + 'static>(
+pub(super) fn on_thread<T: Send + 'static>(
     ctx: &Context,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Receiver<T> {
@@ -171,11 +180,17 @@ impl App {
                 self.modal = Some(Modal::ImportPassword {
                     name: name.to_string_lossy().into_owned(),
                     file,
+                    secrets_for: None,
                     password: Password::default(),
                     error: None,
                     is_running: false,
                 });
             }
+            Ok(Import::Secrets(_)) => self.toasts.long(
+                "This file has only the secrets of a collection. Use \"Import secrets…\" in the \
+                 menu of a collection",
+                true,
+            ),
             Err(error) => self.toasts.error(error),
         }
     }
@@ -184,6 +199,7 @@ impl App {
     pub(super) fn open_import(&mut self, ctx: &Context, mut modal: Modal) {
         if let Modal::ImportPassword {
             file,
+            secrets_for,
             password,
             error,
             is_running,
@@ -194,10 +210,15 @@ impl App {
             *is_running = true;
             let (file, password) = (file.clone(), password.clone());
             // A file whose window was closed is not imported any more.
-            self.transfers
-                .retain(|transfer| !matches!(transfer, Transfer::Import(_)));
-            let result = on_thread(ctx, move || file.open(password.as_str()));
-            self.transfers.push(Transfer::Import(result));
+            self.transfers.retain(|transfer| {
+                !matches!(transfer, Transfer::Import(_) | Transfer::ImportSecrets(_))
+            });
+            self.transfers.push(if secrets_for.is_some() {
+                let open = move || file.open_secrets(password.as_str());
+                Transfer::ImportSecrets(on_thread(ctx, open))
+            } else {
+                Transfer::Import(on_thread(ctx, move || file.open(password.as_str())))
+            });
         }
         self.modal = Some(modal);
     }
@@ -212,36 +233,68 @@ impl App {
                     None => self.transfers.push(transfer),
                 },
                 Transfer::Import(result) => match finished(result) {
-                    Some(result) => self.opened_import(result),
+                    Some(result) => {
+                        if let Some((bundle, _)) = self.opened_import(result) {
+                            self.add_import(Converted {
+                                bundle,
+                                notes: Vec::new(),
+                            });
+                        }
+                    }
+                    None => self.transfers.push(transfer),
+                },
+                Transfer::ExportSecrets {
+                    target,
+                    count,
+                    notes,
+                    result,
+                } => match finished(result) {
+                    Some(result) => {
+                        let result = result.map_err(|error| error.to_string());
+                        self.exported_secrets(target, *count, notes, result);
+                    }
+                    None => self.transfers.push(transfer),
+                },
+                Transfer::ImportSecrets(result) => match finished(result) {
+                    Some(result) => {
+                        if let Some((secrets, Some(root))) = self.opened_import(result) {
+                            self.ask_to_import_secrets(root, secrets, None);
+                        }
+                    }
                     None => self.transfers.push(transfer),
                 },
             }
         }
     }
 
-    fn opened_import(&mut self, result: Result<Bundle, vault::Error>) {
+    /// Returns the content of a file, and the collection that gets its secrets. `None` if
+    /// the window was closed or the file did not open, which the window then says.
+    fn opened_import<T>(
+        &mut self,
+        result: Result<T, vault::Error>,
+    ) -> Option<(T, Option<PathBuf>)> {
         let Some(Modal::ImportPassword {
-            error, is_running, ..
+            secrets_for,
+            error,
+            is_running,
+            ..
         }) = &mut self.modal
         else {
-            return;
+            return None;
         };
         if !*is_running {
-            return;
+            return None;
         }
         match result {
-            Ok(bundle) => {
+            Ok(content) => {
+                let root = secrets_for.take();
                 self.modal = None;
-                if !self.needs_password() {
-                    self.add_import(Converted {
-                        bundle,
-                        notes: Vec::new(),
-                    });
-                }
+                (!self.needs_password()).then_some((content, root))
             }
             Err(problem) => {
                 *is_running = false;
                 *error = Some(problem.to_string());
+                None
             }
         }
     }

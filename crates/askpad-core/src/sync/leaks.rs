@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 use super::files::is_private;
 use crate::{
     model::{Auth, Body, Collection, Environment, Folder, KeyValue, PartValue, Request, Variable},
+    secrets::SecretsFile,
     storage::{COLLECTION_FILE, ENVIRONMENTS, FOLDER_FILE, REQUESTS},
     variables::{HIDDEN, references},
 };
@@ -136,6 +137,15 @@ pub fn scan(path: &str, text: &str) -> Vec<Finding> {
     };
     if is_private(path) {
         scan.add("File", "a file that usually holds secrets", text);
+        return scan.found;
+    }
+    // It would otherwise pass for a request without content.
+    if text.contains("\"secrets\"")
+        && let Some(SecretsFile::Readable(secrets)) = SecretsFile::read(text)
+    {
+        for (name, value) in secrets.values() {
+            scan.add(&format!("Secret \"{name}\""), "a secret", value);
+        }
         return scan.found;
     }
     let parts: Vec<_> = path.splitn(3, '/').collect();

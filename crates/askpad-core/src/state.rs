@@ -65,7 +65,7 @@ pub type RequestValues = Vec<(String, Values)>;
 
 /// Where the values of secrets are kept. Names can repeat, for example to switch
 /// between two values. The row that is used gets the plain name, like a captured value.
-fn secret_keys(variables: &[Variable]) -> Vec<(usize, String)> {
+pub(crate) fn secret_keys(variables: &[Variable]) -> Vec<(usize, String)> {
     let secrets = variables.iter().enumerate().filter(|(_, v)| v.secret);
     let mut secrets: Vec<_> = secrets.collect();
     secrets.sort_by_key(|(index, variable)| (!variable.enabled, Reverse(*index)));

@@ -42,7 +42,7 @@ use crate::{
     folder_window::FolderWindow,
     history_window::{self, HistoryWindow, Scope},
     modals::{self, ExportOptions, Modal, Outcome},
-    password::PasswordWindow,
+    password::{Password, PasswordWindow},
     preferences::Preferences,
     proxy_window::ProxyWindow,
     quick_open::{self, QuickOpen},
@@ -73,6 +73,7 @@ mod locking;
 mod proxy;
 mod saving;
 mod secrets;
+mod secrets_file;
 mod syncing;
 mod tokens;
 mod transfer;
@@ -154,6 +155,12 @@ enum Purpose {
         name: String,
         options: ExportOptions,
     },
+    /// Without a password, the file is readable.
+    ExportSecrets {
+        root: PathBuf,
+        password: Option<Password>,
+    },
+    ImportSecrets(PathBuf),
 }
 
 pub struct App {
@@ -823,6 +830,8 @@ impl App {
             Action::Import => self.dialogs.pick_file(ui.ctx(), Purpose::Import),
             Action::ImportFolder => self.dialogs.pick_folder(ui.ctx(), Purpose::Import),
             Action::Export { root, path } => self.ask_to_export(root, path),
+            Action::ExportSecrets(root) => self.ask_to_export_secrets(root),
+            Action::ImportSecrets(root) => self.pick_secrets_file(ui, root),
             Action::ImportCurl => {
                 self.modal = Some(Modal::ImportCurl {
                     text: String::new(),
@@ -925,7 +934,7 @@ impl App {
 
     fn confirmed(&mut self, ui: &Ui, modal: Modal) {
         match modal {
-            Modal::Imported(_) | Modal::CloseOthers { .. } => {}
+            Modal::Imported(_) | Modal::SecretsImported { .. } | Modal::CloseOthers { .. } => {}
             Modal::QuitLocked { .. } => {
                 self.may_quit = true;
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -936,6 +945,22 @@ impl App {
                 name,
                 options,
             } => self.choose_export_file(ui, root, path, name, options),
+            Modal::ExportSecrets {
+                root,
+                name,
+                count,
+                options,
+            } => {
+                if options.is_readable {
+                    self.modal = Some(Modal::ExportReadable { root, name, count });
+                } else {
+                    self.choose_secrets_file(ui, root, &name, Some(options.password));
+                }
+            }
+            Modal::ExportReadable { root, name, .. } => {
+                self.choose_secrets_file(ui, root, &name, None);
+            }
+            Modal::ImportSecrets(import) => self.store_secrets(*import),
             Modal::ImportCurl { text } => {
                 if let Some(request) = self.read_curl(&text) {
                     if !self.tab().is_blank() {
@@ -1537,6 +1562,10 @@ impl App {
                     name,
                     options,
                 } => self.export(ui.ctx(), &root, &item, &name, options, &path),
+                Purpose::ExportSecrets { root, password } => {
+                    self.export_secrets(ui.ctx(), &root, password, path);
+                }
+                Purpose::ImportSecrets(root) => self.import_secrets(root, &path),
                 Purpose::Certificate(kind) => {
                     if let Some(settings) = &mut self.settings {
                         settings.certificates.set_file(kind, &path);
@@ -1603,6 +1632,11 @@ impl App {
                 .toasts
                 .error(format!("Could not write {}: {error}", path.display())),
         }
+    }
+
+    /// The next file dialog is not shown and gets this path. For tests.
+    pub fn answer_dialog_with(&mut self, path: PathBuf) {
+        self.dialogs.answer_next_with(path);
     }
 
     pub fn request_mut(&mut self) -> &mut Request {

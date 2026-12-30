@@ -3,11 +3,13 @@
 use std::{fs, path::Path};
 
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::{
     bundle::{Bundle, Converted, Encrypted},
     bundle::{ENCRYPTED_VERSION, EXTENDED_BUNDLE_VERSION},
     model::FORMAT_VERSION,
+    secrets::{SECRETS_VERSION, SecretsFile},
 };
 
 mod bruno;
@@ -24,14 +26,20 @@ pub enum Import {
     Ready(Converted),
     /// Needs the password of the file.
     Encrypted(Encrypted),
+    /// Only the secrets of a collection, which belong into one that exists.
+    Secrets(SecretsFile),
 }
 
 /// Reads an exported file or a folder of Bruno.
 pub fn read_path(path: &Path) -> Result<Import, String> {
-    if path.is_file()
-        && let Some(file) = Encrypted::read(&read_text(path)?)
-    {
-        return Ok(Import::Encrypted(file));
+    if path.is_file() {
+        let text = Zeroizing::new(read_text(path)?);
+        if let Some(file) = Encrypted::read(&text) {
+            return Ok(Import::Encrypted(file));
+        }
+        if let Some(file) = SecretsFile::read(&text) {
+            return Ok(Import::Secrets(file));
+        }
     }
     read_plain(path).map(Import::Ready)
 }
@@ -81,6 +89,9 @@ pub fn read(text: &str) -> Result<Converted, String> {
     };
     if let Some(version) = json.get("askpad") {
         let version = version.as_u64();
+        if version == Some(SECRETS_VERSION.into()) {
+            return Err("The file has secrets of a collection, but it is damaged".into());
+        }
         if version > Some(EXTENDED_BUNDLE_VERSION.into()) {
             return Err("This file was exported by a newer version of askpad".into());
         }
