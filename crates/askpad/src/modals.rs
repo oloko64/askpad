@@ -22,6 +22,13 @@ pub enum Modal {
         name: String,
         options: ExportOptions,
     },
+    /// The second question before secrets are written without encryption.
+    ExportReadable {
+        root: PathBuf,
+        path: PathBuf,
+        name: String,
+        options: ExportOptions,
+    },
     Imported(Summary),
     /// Opens an export that has secrets.
     ImportPassword {
@@ -112,6 +119,8 @@ pub struct ExportOptions {
     pub has_secrets: bool,
     /// Asked for again each time.
     pub with_secrets: bool,
+    /// Whether the secrets are written without encryption.
+    pub is_readable: bool,
     pub password: Password,
     pub repeated: Password,
 }
@@ -122,14 +131,19 @@ impl ExportOptions {
             format: Format::Askpad,
             has_secrets,
             with_secrets: false,
+            is_readable: false,
             password: Password::default(),
             repeated: Password::default(),
         }
     }
 
-    /// Other programs cannot read an encrypted file.
-    pub fn is_encrypted(&self) -> bool {
+    /// Files for other programs never have secrets.
+    pub fn includes_secrets(&self) -> bool {
         self.has_secrets && self.with_secrets && self.format == Format::Askpad
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.includes_secrets() && !self.is_readable
     }
 
     fn is_complete(&self) -> bool {
@@ -159,6 +173,7 @@ impl Modal {
     fn title(&self) -> &'static str {
         match self {
             Self::Export { .. } => "Export",
+            Self::ExportReadable { .. } => "Export without encryption?",
             Self::Imported(_) => "Import finished",
             Self::ImportPassword { .. } => "Encrypted file",
             Self::ImportCurl { .. } => "Paste a curl command",
@@ -184,7 +199,11 @@ impl Modal {
             }
             Self::Rename { .. } | Self::RenameCollection { .. } => "Rename",
             Self::ImportCurl { .. } | Self::ImportPassword { .. } => "Import",
+            Self::Export { options, .. } if options.includes_secrets() && options.is_readable => {
+                "Continue"
+            }
             Self::Export { .. } => "Choose file…",
+            Self::ExportReadable { .. } => "Export without encryption",
             Self::Imported(_) => "OK",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::CloseOthers { tabs } if tabs.len() == 1 => "Keep it open",
@@ -217,6 +236,7 @@ impl Modal {
             | Self::SaveAs { name, .. }
             | Self::UseAsVariable { name, .. } => Some(name),
             Self::Export { .. }
+            | Self::ExportReadable { .. }
             | Self::Imported(_)
             | Self::ImportPassword { .. }
             | Self::ImportCurl { .. }
@@ -313,6 +333,10 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
                     });
             }
             Modal::Export { name, options, .. } => export_options(ui, name, options),
+            Modal::ExportReadable { name, .. } => {
+                ui.label(format!("The file will have the secrets of \"{name}\"."));
+                readable_warning(ui);
+            }
             Modal::Imported(summary) => import_summary(ui, summary),
             Modal::ImportPassword {
                 name,
@@ -341,7 +365,10 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             let label = RichText::new(current.confirm_label()).strong();
             let mut button = Button::new(label);
             // The highlighted button is always the safe choice.
-            if !matches!(current, Modal::TokenServers { .. }) {
+            if !matches!(
+                current,
+                Modal::TokenServers { .. } | Modal::ExportReadable { .. }
+            ) {
                 button = button.fill(ui.visuals().selection.bg_fill);
             }
             let is_complete = current.is_complete();
@@ -416,7 +443,14 @@ fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
     if !options.with_secrets {
         return;
     }
-    ui.label("The file is then encrypted, and askpad asks for its password during the import.");
+    ui.radio_value(&mut options.is_readable, false, "Encrypted with a password");
+    ui.radio_value(&mut options.is_readable, true, "Not encrypted");
+    ui.add_space(4.0);
+    if options.is_readable {
+        readable_warning(ui);
+        return;
+    }
+    ui.label("askpad asks for the password during the import.");
     ui.add_space(4.0);
     password::field(ui, &mut options.password, "Password for the file", false);
     password::field(ui, &mut options.repeated, "Repeat the password", false);
@@ -429,6 +463,14 @@ fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
         theme::warning(ui.visuals().dark_mode),
         "Everyone who has the file and this password can read your secrets. \
          Do not send them together. Without the password, nobody can open the file.",
+    );
+}
+
+fn readable_warning(ui: &mut Ui) {
+    ui.colored_label(
+        theme::warning(ui.visuals().dark_mode),
+        "Everyone who can read the file can read your secrets. askpad does not protect \
+         this file: from now on, you are responsible for it.",
     );
 }
 

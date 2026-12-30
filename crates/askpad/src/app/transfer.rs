@@ -7,7 +7,7 @@ use std::{
 
 use askpad_core::{
     bundle::{Bundle, Converted, EXTENSION, Item},
-    export::{Exported, Format, write, write_encrypted},
+    export::{Exported, Format, write, write_encrypted, write_readable},
     import::{self, Import},
     storage::{COLLECTION_FILE, Node, slug},
     vault,
@@ -115,13 +115,16 @@ impl App {
         options: ExportOptions,
         target: &Path,
     ) {
+        let with_secrets = options.includes_secrets();
+        if with_secrets && self.needs_password() {
+            return;
+        }
         let Some(entry) = self.workspace.entry(root) else {
             return;
         };
         let Ok(store) = &entry.store else { return };
-        let is_encrypted = options.is_encrypted();
-        let converted = Bundle::collect(store, &entry.state, path, is_encrypted);
-        if is_encrypted {
+        let converted = Bundle::collect(store, &entry.state, path, with_secrets);
+        if options.is_encrypted() {
             let to = target.to_owned();
             self.transfers.push(Transfer::Export {
                 target: to.clone(),
@@ -129,6 +132,24 @@ impl App {
                     write_encrypted(converted, options.password.as_str(), &to)
                 }),
             });
+            return;
+        }
+        if with_secrets {
+            let roots = self.workspace.entries.iter().map(|entry| &entry.root);
+            let folders: Vec<_> = roots
+                .chain([&self.basics.collections_dir])
+                .cloned()
+                .collect();
+            let result = write_readable(converted, target, &folders);
+            let is_written = result.is_ok();
+            self.exported(target, result.map_err(|error| error.to_string()));
+            if is_written {
+                self.toasts.long(
+                    "This file is not encrypted. Keep it safe, and delete it when you do not \
+                     need it any more.",
+                    true,
+                );
+            }
             return;
         }
         let result = write(converted, name, options.format, target);

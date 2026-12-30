@@ -4364,6 +4364,71 @@ fn an_export_warns_before_it_contains_secrets() {
     assert!(harness.query_by_label_contains(warning).is_none());
 }
 
+/// Clicks a button that opens a file dialog, which gets this path.
+fn click_and_choose(harness: &mut TestHarness, label: &str, path: &Path) {
+    let app = harness.state_mut().app.as_mut().unwrap();
+    app.answer_dialog_with(path.to_owned());
+    click(harness, label);
+}
+
+#[test]
+fn secrets_are_exported_readable_only_after_a_second_question() {
+    let mut harness = harness_with_own_secret();
+    choose(&mut harness, "api", "Settings…");
+    add_row(&mut harness, "key", "hush-shared");
+    click(&mut harness, "Save");
+    let warning = "you are responsible for it";
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("api.json");
+    let inside = harness.state().dir.path().join("collections/api.json");
+
+    for path in [&inside, &target] {
+        choose(&mut harness, "api", "Export…");
+        assert!(harness.query_by_label("Not encrypted").is_none());
+        click(&mut harness, "Include the values of secrets");
+        // Encryption is selected each time.
+        harness.get_by_label_contains("Everyone who has the file and this password");
+        assert!(harness.query_by_label_contains(warning).is_none());
+        assert!(!is_enabled(&harness, "Choose file…"));
+
+        click(&mut harness, "Not encrypted");
+        harness.get_by_label_contains(warning);
+        assert!(harness.query_by_label("Password for the file").is_none());
+        assert!(harness.query_by_label("Choose file…").is_none());
+        click(&mut harness, "Continue");
+        harness.get_by_label("Export without encryption?");
+        harness.get_by_label_contains(warning);
+        assert!(!path.exists());
+        click_and_choose(&mut harness, "Export without encryption", path);
+        harness.run();
+    }
+    assert!(!inside.exists());
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(text.contains("hush-own") && text.contains("hush-shared"));
+
+    harness.state_mut().app.as_mut().unwrap().import(&target);
+    harness.run();
+    wait_for(&mut harness, "Added 1 request");
+    click(&mut harness, "OK");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+}
+
+#[test]
+fn a_readable_export_for_postman_leaves_the_secrets_out() {
+    let mut harness = harness_with_own_secret();
+    choose(&mut harness, "api", "Export…");
+    click(&mut harness, "Include the values of secrets");
+    click(&mut harness, "Not encrypted");
+    click(&mut harness, "For Postman");
+    harness.get_by_label("The values of secrets are left out.");
+    let target = harness.state().dir.path().join("api.json");
+    click_and_choose(&mut harness, "Choose file…", &target);
+    harness.run();
+    assert!(target.exists());
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+}
+
 #[test]
 fn an_encrypted_export_is_imported_with_its_password() {
     let bundle = Bundle {

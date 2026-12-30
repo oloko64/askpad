@@ -10,7 +10,7 @@ A secret is every value that gives access: secret variables, tokens and password
 
 1. **On the disk:** a secret is encrypted. New kinds of secrets go through `LocalStore::save`, never into a file of a collection and never into `preferences.json`.
 2. **On the screen:** a secret is hidden until the user clicks to show it. This includes previews, hover texts, lists and error messages.
-3. **On the way out:** exports, copied code, Git and the history leave secrets out. Adding them takes an extra click each time, next to a warning. The choice is never remembered.
+3. **On the way out:** exports, copied code, Git and the history leave secrets out. Adding them takes an extra click each time, next to a warning. The choice is never remembered. A file with secrets is encrypted. The one exception is the readable export for askpad, which needs a second question and belongs to the user from then on.
 4. **New things start safe:** a new variable is secret, and a new option that could show or share a secret is off.
 5. **In the code:** a type with a secret does not print it with `Debug`, and a new secret gets a test that looks for its value in the files, exports and copied code.
 

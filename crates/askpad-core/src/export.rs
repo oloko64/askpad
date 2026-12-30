@@ -4,20 +4,24 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, ErrorKind, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{
     bundle::{Bundle, Converted, Encrypted, Item},
+    files,
     import::common::{Notes, map_request, map_variables},
+    library::resolved,
     model::{
         ApiKeyPlacement, Auth, Body, ClientAuth, Environment, Grant, KeyValue, PartValue, Request,
         Variable,
     },
     resolve::{active_rows, add_headers},
+    storage::COLLECTION_FILE,
     url::encode_pairs,
     vault,
 };
@@ -100,6 +104,50 @@ pub fn write_encrypted(
         environments: 0,
         notes: converted.notes,
     })
+}
+
+/// Writes a file for askpad that has the secrets and that everybody can read. Only for
+/// a user who confirmed that. `folders` are those that others may get to see.
+pub fn write_readable(
+    converted: Converted,
+    target: &Path,
+    folders: &[PathBuf],
+) -> io::Result<Exported> {
+    if is_in_collections(target, folders) {
+        return Err(io::Error::other(
+            "a file that is not encrypted cannot be saved with your collections. \
+             Choose another folder",
+        ));
+    }
+    write_private(target, &Zeroizing::new(converted.bundle.to_json()))?;
+    Ok(Exported {
+        environments: 0,
+        notes: converted.notes,
+    })
+}
+
+/// Only the user can read the file. A link in its place is replaced, not followed.
+fn write_private(target: &Path, text: &str) -> io::Result<()> {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::Builder::new()
+        .prefix(".askpad-")
+        .tempfile_in(dir)?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    files::replace(file, target)
+}
+
+fn is_in_collections(target: &Path, folders: &[PathBuf]) -> bool {
+    let target = std::path::absolute(target).unwrap_or_else(|_| target.to_owned());
+    let Some(dir) = target.parent().map(resolved) else {
+        return true;
+    };
+    folders
+        .iter()
+        .any(|folder| dir.starts_with(resolved(folder)))
+        || dir
+            .ancestors()
+            .any(|folder| folder.join(COLLECTION_FILE).is_file())
 }
 
 /// Writes one file without the values of secrets. Postman keeps environments in files of
@@ -804,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn a_readable_file_never_has_secrets() {
+    fn a_readable_file_has_no_secrets_unless_the_user_confirmed_it() {
         for format in [Format::Askpad, Format::Postman] {
             let dir = tempfile::tempdir().unwrap();
             write(with_secrets(), "Api", format, &dir.path().join("api.json")).unwrap();
@@ -812,6 +860,75 @@ mod tests {
                 let text = fs::read_to_string(file.unwrap().path()).unwrap();
                 assert!(!text.contains("hush"), "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn a_confirmed_readable_file_brings_every_secret_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bundle = with_secrets().bundle;
+        bundle.collection.as_mut().unwrap().name = "Shop".into();
+        let (store, state) = bundle.create(dir.path()).unwrap();
+        let full = Bundle::collect(&store, &state, Path::new(""), true);
+
+        let other = tempfile::tempdir().unwrap();
+        let target = other.path().join("shop.json");
+        write_readable(full.clone(), &target, &[dir.path().to_owned()]).unwrap();
+        let text = fs::read_to_string(&target).unwrap();
+        for secret in ["hush-variable", "hush-typed", "hush-header"] {
+            assert!(text.contains(secret), "{secret}");
+        }
+
+        let Ok(import::Import::Ready(converted)) = import::read_path(&target) else {
+            panic!("not readable");
+        };
+        let (store, state) = converted.bundle.create(other.path()).unwrap();
+        let again = Bundle::collect(&store, &state, Path::new(""), true);
+        assert_eq!(again, full);
+        let shared = Bundle::collect(&store, &state, Path::new(""), false);
+        assert!(!shared.bundle.to_json().contains("hush"));
+        for file in [
+            "collection.json",
+            "requests/a.json",
+            "environments/dev.json",
+        ] {
+            let text = fs::read_to_string(store.root().join(file)).unwrap();
+            assert!(!text.contains("hush"), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_readable_file_with_secrets_is_never_saved_with_collections() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("collections");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::create_dir_all(elsewhere.join("requests")).unwrap();
+        fs::write(elsewhere.join(COLLECTION_FILE), "{}").unwrap();
+        let folders = [folder.clone()];
+        for target in [
+            folder.join("a.json"),
+            folder.join("sub/a.json"),
+            folder.join("sub/../a.json"),
+            elsewhere.join("a.json"),
+            elsewhere.join("requests/a.json"),
+        ] {
+            assert!(write_readable(with_secrets(), &target, &folders).is_err());
+            assert!(!target.exists(), "{}", target.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let link = dir.path().join("link");
+            symlink(&folder, &link).unwrap();
+            assert!(write_readable(with_secrets(), &link.join("a.json"), &folders).is_err());
+
+            let target = dir.path().join("a.json");
+            symlink(folder.join("a.json"), &target).unwrap();
+            write_readable(with_secrets(), &target, &folders).unwrap();
+            assert!(!folder.join("a.json").exists());
+            let mode = fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
         }
     }
 
