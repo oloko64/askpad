@@ -4510,6 +4510,8 @@ fn an_export_warns_before_it_contains_secrets() {
             .query_by_label("Include the values of secrets")
             .is_none()
     );
+    harness.get_by_label("Format");
+    assert!(harness.query_by_label("Secrets").is_none());
     click(&mut harness, "Cancel");
 
     choose(&mut harness, "Shop", "Settings…");
@@ -4517,6 +4519,8 @@ fn an_export_warns_before_it_contains_secrets() {
     click(&mut harness, "Save");
     choose(&mut harness, "Shop", "Export…");
     let warning = "Everyone who has the file and this password";
+    let height = height_of_window(&harness, "modal");
+    harness.get_by_label("Secrets");
     assert!(harness.query_by_label_contains(warning).is_none());
     assert!(is_enabled(&harness, "Choose file…"));
     click(&mut harness, "Include the values of secrets");
@@ -4534,6 +4538,8 @@ fn an_export_warns_before_it_contains_secrets() {
     harness.get_by_label("The values of secrets are left out.");
     let checkbox = harness.query_by_label("Include the values of secrets");
     assert!(checkbox.is_none());
+    // The window gets smaller again, without a gap above the buttons.
+    assert!(height_of_window(&harness, "modal") < height);
     click(&mut harness, "Cancel");
     // The choice is not remembered.
     choose(&mut harness, "Shop", "Export…");
@@ -4570,6 +4576,8 @@ fn secrets_are_exported_readable_only_after_a_second_question() {
         click(&mut harness, "Not encrypted");
         harness.get_by_label_contains(warning);
         assert!(harness.query_by_label("Password for the file").is_none());
+        let password_warning = "Everyone who has the file and this password";
+        assert!(harness.query_by_label_contains(password_warning).is_none());
         assert!(harness.query_by_label("Choose file…").is_none());
         click(&mut harness, "Continue");
         harness.get_by_label("Export without encryption?");
@@ -4628,7 +4636,7 @@ fn an_encrypted_export_is_imported_with_its_password() {
     fill(&mut harness, "Password of the file", PASSWORD);
     click(&mut harness, "Import");
     wait_for(&mut harness, "Added 0 requests");
-    click(&mut harness, "OK");
+    click_when_shown(&mut harness, "OK");
     choose(&mut harness, "Moved", "Settings…");
     click(&mut harness, "Cancel");
     let state = local_state(&harness, "moved");
