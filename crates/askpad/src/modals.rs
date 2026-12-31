@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use askpad_core::{bundle::Encrypted, export::Format, import::curl, oauth::Server, storage::Node};
 use eframe::egui::{
-    self, Align, Button, ComboBox, Context, Id, Key, Layout, RichText, TextEdit, Ui,
+    self, Align, Button, ComboBox, Context, Frame, Id, Key, Layout, Margin, RichText, TextEdit, Ui,
 };
 
 use crate::{
@@ -18,6 +18,13 @@ pub enum Modal {
     Export {
         root: PathBuf,
         /// Empty for the whole collection.
+        path: PathBuf,
+        name: String,
+        options: ExportOptions,
+    },
+    /// The second question before secrets are written without encryption.
+    ExportReadable {
+        root: PathBuf,
         path: PathBuf,
         name: String,
         options: ExportOptions,
@@ -69,6 +76,7 @@ pub enum Modal {
         tab: u64,
         name: String,
     },
+    DeleteCollection(CollectionToDelete),
     /// The changed tabs that are left after all others were closed.
     CloseOthers {
         tabs: Vec<u64>,
@@ -99,6 +107,19 @@ pub enum Modal {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionToDelete {
+    pub root: PathBuf,
+    pub name: String,
+    pub requests: usize,
+    pub environments: usize,
+    /// Open requests with changes that are not saved.
+    pub changed: usize,
+    pub has_secrets: bool,
+    /// Whether the next push deletes it for others too.
+    pub is_shared: bool,
+}
+
 /// What goes on after the servers are confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextStep {
@@ -112,6 +133,8 @@ pub struct ExportOptions {
     pub has_secrets: bool,
     /// Asked for again each time.
     pub with_secrets: bool,
+    /// Whether the secrets are written without encryption.
+    pub is_readable: bool,
     pub password: Password,
     pub repeated: Password,
 }
@@ -122,14 +145,19 @@ impl ExportOptions {
             format: Format::Askpad,
             has_secrets,
             with_secrets: false,
+            is_readable: false,
             password: Password::default(),
             repeated: Password::default(),
         }
     }
 
-    /// Other programs cannot read an encrypted file.
-    pub fn is_encrypted(&self) -> bool {
+    /// Files for other programs never have secrets.
+    pub fn includes_secrets(&self) -> bool {
         self.has_secrets && self.with_secrets && self.format == Format::Askpad
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.includes_secrets() && !self.is_readable
     }
 
     fn is_complete(&self) -> bool {
@@ -159,6 +187,7 @@ impl Modal {
     fn title(&self) -> &'static str {
         match self {
             Self::Export { .. } => "Export",
+            Self::ExportReadable { .. } => "Export without encryption?",
             Self::Imported(_) => "Import finished",
             Self::ImportPassword { .. } => "Encrypted file",
             Self::ImportCurl { .. } => "Paste a curl command",
@@ -172,6 +201,7 @@ impl Modal {
                 "Unsaved changes"
             }
             Self::Conflict { .. } => "Changed on disk",
+            Self::DeleteCollection(_) => "Delete collection?",
             Self::TokenServers { .. } => "Not sent yet",
             Self::UseAsVariable { .. } => "Use as variable",
         }
@@ -184,12 +214,17 @@ impl Modal {
             }
             Self::Rename { .. } | Self::RenameCollection { .. } => "Rename",
             Self::ImportCurl { .. } | Self::ImportPassword { .. } => "Import",
+            Self::Export { options, .. } if options.includes_secrets() && options.is_readable => {
+                "Continue"
+            }
             Self::Export { .. } => "Choose file…",
+            Self::ExportReadable { .. } => "Export without encryption",
             Self::Imported(_) => "OK",
             Self::SaveAs { .. } | Self::CloseChanged { .. } => "Save",
             Self::CloseOthers { tabs } if tabs.len() == 1 => "Keep it open",
             Self::CloseOthers { .. } => "Keep them open",
             Self::Conflict { .. } => "Keep mine",
+            Self::DeleteCollection(_) => "Delete collection",
             Self::QuitLocked { .. } => "Quit without saving",
             Self::TokenServers { servers, .. } if servers.len() > 1 => "Allow these servers",
             Self::TokenServers { .. } => "Allow this server",
@@ -217,6 +252,7 @@ impl Modal {
             | Self::SaveAs { name, .. }
             | Self::UseAsVariable { name, .. } => Some(name),
             Self::Export { .. }
+            | Self::ExportReadable { .. }
             | Self::Imported(_)
             | Self::ImportPassword { .. }
             | Self::ImportCurl { .. }
@@ -224,6 +260,7 @@ impl Modal {
             | Self::CloseOthers { .. }
             | Self::QuitLocked { .. }
             | Self::TokenServers { .. }
+            | Self::DeleteCollection(_)
             | Self::Conflict { .. } => None,
         }
     }
@@ -313,6 +350,10 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
                     });
             }
             Modal::Export { name, options, .. } => export_options(ui, name, options),
+            Modal::ExportReadable { name, .. } => {
+                ui.label(format!("The file will have the secrets of \"{name}\"."));
+                readable_warning(ui);
+            }
             Modal::Imported(summary) => import_summary(ui, summary),
             Modal::ImportPassword {
                 name,
@@ -334,14 +375,21 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
             }
             Modal::SaveAs { target, .. } => target_field(ui, target, workspace),
             Modal::TokenServers { servers, .. } => token_servers(ui, servers),
+            Modal::DeleteCollection(collection) => delete_collection(ui, collection),
             _ => {}
         }
         ui.add_space(10.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Centered buttons would keep the window as high as it was before.
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             let label = RichText::new(current.confirm_label()).strong();
             let mut button = Button::new(label);
             // The highlighted button is always the safe choice.
-            if !matches!(current, Modal::TokenServers { .. }) {
+            if !matches!(
+                current,
+                Modal::TokenServers { .. }
+                    | Modal::ExportReadable { .. }
+                    | Modal::DeleteCollection(_)
+            ) {
                 button = button.fill(ui.visuals().selection.bg_fill);
             }
             let is_complete = current.is_complete();
@@ -374,6 +422,42 @@ pub fn show(ctx: &Context, modal: &mut Option<Modal>, workspace: &Workspace) -> 
     None
 }
 
+fn delete_collection(ui: &mut Ui, collection: &CollectionToDelete) {
+    let requests = count(collection.requests, "request");
+    let environments = count(collection.environments, "environment");
+    ui.label(format!(
+        "\"{}\" has {requests} and {environments}. Its files are deleted from {}.",
+        collection.name,
+        collection.root.display()
+    ));
+    if collection.changed > 0 {
+        let changed = count(collection.changed, "open request");
+        let verb = if collection.changed == 1 {
+            "has changes that are not saved. It stays open as a draft."
+        } else {
+            "have changes that are not saved. They stay open as drafts."
+        };
+        ui.add_space(4.0);
+        ui.label(format!("{changed} {verb}"));
+    }
+    if collection.is_shared {
+        ui.add_space(4.0);
+        ui.colored_label(
+            theme::warning(ui.visuals().dark_mode),
+            "The next push also deletes it for everybody who shares your collections.",
+        );
+    }
+    ui.add_space(4.0);
+    ui.weak("You can restore it later under \"⚙\", \"Deleted items…\".");
+    if collection.has_secrets {
+        ui.colored_label(
+            theme::warning(ui.visuals().dark_mode),
+            "The values of its secrets are deleted for good. To keep them, export the \
+             collection with its secrets first.",
+        );
+    }
+}
+
 fn token_servers(ui: &mut Ui, servers: &[Server]) {
     ui.label("To get an access token, askpad would send your login to:");
     ui.add_space(4.0);
@@ -395,40 +479,82 @@ fn token_servers(ui: &mut Ui, servers: &[Server]) {
 }
 
 fn export_options(ui: &mut Ui, name: &str, options: &mut ExportOptions) {
-    ui.label(format!("\"{name}\" becomes one JSON file."));
-    ui.add_space(4.0);
-    ui.radio_value(&mut options.format, Format::Askpad, "For askpad")
-        .on_hover_text("Contains everything");
-    ui.radio_value(&mut options.format, Format::Postman, "For Postman")
-        .on_hover_text(
+    ui.weak(format!("\"{name}\" becomes one JSON file."));
+    ui.add_space(8.0);
+    ui.strong("Format");
+    ui.radio_value(&mut options.format, Format::Askpad, "For askpad");
+    below_choice(ui, |ui| ui.weak("Contains everything"));
+    ui.radio_value(&mut options.format, Format::Postman, "For Postman");
+    below_choice(ui, |ui| {
+        ui.weak(
             "Collection v2.1, which most other API clients can read too. \
              Every environment gets a file of its own.",
-        );
+        )
+    });
     if !options.has_secrets {
         return;
     }
     ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.strong("Secrets");
     if options.format == Format::Postman {
         ui.weak("The values of secrets are left out.");
         return;
     }
     ui.checkbox(&mut options.with_secrets, "Include the values of secrets");
-    if !options.with_secrets {
-        return;
+    if options.with_secrets {
+        below_choice(ui, |ui| {
+            Frame::group(ui.style())
+                .inner_margin(10)
+                .show(ui, |ui| protection_of_export(ui, options));
+        });
     }
-    ui.label("The file is then encrypted, and askpad asks for its password during the import.");
-    ui.add_space(4.0);
-    password::field(ui, &mut options.password, "Password for the file", false);
-    password::field(ui, &mut options.repeated, "Repeat the password", false);
-    if !options.password.as_str().is_empty()
-        && let Some(problem) = new_password_problem(&options.password, &options.repeated)
-    {
-        ui.weak(problem);
+}
+
+fn protection_of_export(ui: &mut Ui, options: &mut ExportOptions) {
+    ui.radio_value(&mut options.is_readable, false, "Encrypted with a password");
+    if !options.is_readable {
+        below_choice(ui, |ui| {
+            ui.weak("askpad asks for the password during the import.");
+            password::field(ui, &mut options.password, "Password for the file", false);
+            password::field(ui, &mut options.repeated, "Repeat the password", false);
+            if !options.password.as_str().is_empty()
+                && let Some(problem) = new_password_problem(&options.password, &options.repeated)
+            {
+                ui.weak(problem);
+            }
+            ui.colored_label(
+                theme::warning(ui.visuals().dark_mode),
+                "Everyone who has the file and this password can read your secrets. \
+                 Do not send them together. Without the password, nobody can open the file.",
+            );
+        });
     }
+    ui.separator();
+    ui.radio_value(&mut options.is_readable, true, "Not encrypted");
+    if options.is_readable {
+        below_choice(ui, readable_warning);
+    }
+}
+
+/// Lines up with the text of a radio button or a checkbox.
+fn below_choice<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let left = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    Frame::new()
+        .inner_margin(Margin {
+            left: left.round() as i8,
+            ..Margin::ZERO
+        })
+        .show(ui, add_contents)
+        .inner
+}
+
+fn readable_warning(ui: &mut Ui) {
     ui.colored_label(
         theme::warning(ui.visuals().dark_mode),
-        "Everyone who has the file and this password can read your secrets. \
-         Do not send them together. Without the password, nobody can open the file.",
+        "Everyone who can read the file can read your secrets. askpad does not protect \
+         this file: from now on, you are responsible for it.",
     );
 }
 

@@ -1,4 +1,4 @@
-//! Deleted requests, folders and environments. They stay encrypted on this computer until
+//! Deleted collections, requests, folders and environments. They stay encrypted on this computer until
 //! the user restores them or deletes them for good.
 
 use std::{
@@ -6,9 +6,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{local::LocalStore, model::Request, storage::Packed};
+use crate::{deletion::PackedCollection, local::LocalStore, model::Request, storage::Packed};
 
 const FOLDER: &str = "trash/";
 
@@ -18,6 +19,7 @@ pub struct Trash(LocalStore);
 #[derive(Debug, Clone)]
 pub enum Content {
     Packed(Packed),
+    Collection(Box<PackedCollection>),
     /// From an older version, which did not keep the place of a request.
     Request(Box<Request>),
 }
@@ -34,6 +36,7 @@ impl Item {
     pub fn name(&self) -> &str {
         match &self.content {
             Content::Packed(packed) => &packed.name,
+            Content::Collection(packed) => &packed.name,
             Content::Request(request) => &request.name,
         }
     }
@@ -46,6 +49,14 @@ impl Trash {
 
     /// Returns the name of the file. Fails while the secrets are locked.
     pub fn add(&self, packed: &Packed) -> io::Result<String> {
+        self.save(packed)
+    }
+
+    pub fn add_collection(&self, packed: &PackedCollection) -> io::Result<String> {
+        self.save(packed)
+    }
+
+    fn save(&self, packed: &impl Serialize) -> io::Result<String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let seconds = now.map_or(0, |time| time.as_secs());
         let file = format!("{FOLDER}{seconds}-{}.json", Uuid::new_v4());
@@ -61,9 +72,13 @@ impl Trash {
             .into_iter()
             .filter_map(|file| {
                 let value: serde_json::Value = self.0.load(&file)?;
-                let content = match serde_json::from_value(value.clone()) {
-                    Ok(packed) => Content::Packed(packed),
-                    Err(_) => Content::Request(serde_json::from_value(value).ok()?),
+                let content = if let Ok(packed) = serde_json::from_value::<Packed>(value.clone()) {
+                    Content::Packed(packed)
+                } else if let Ok(packed) = serde_json::from_value::<PackedCollection>(value.clone())
+                {
+                    Content::Collection(Box::new(packed))
+                } else {
+                    Content::Request(serde_json::from_value(value).ok()?)
                 };
                 let time = file.strip_prefix(FOLDER)?.split('-').next()?;
                 Some(Item {

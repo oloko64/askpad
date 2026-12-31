@@ -11,38 +11,51 @@ use rfd::{AsyncFileDialog, FileHandle};
 /// Open dialogs. `P` says what the chosen path is for.
 pub struct Dialogs<P> {
     open: Vec<(P, Receiver<Option<PathBuf>>)>,
+    /// Tests cannot use the dialogs of the system.
+    answer: Option<PathBuf>,
 }
 
 impl<P> Default for Dialogs<P> {
     fn default() -> Self {
-        Self { open: Vec::new() }
+        Self {
+            open: Vec::new(),
+            answer: None,
+        }
     }
 }
 
 impl<P> Dialogs<P> {
     pub fn pick_file(&mut self, ctx: &Context, purpose: P) {
-        self.wait(ctx, purpose, AsyncFileDialog::new().pick_file());
+        self.wait(ctx, purpose, || AsyncFileDialog::new().pick_file());
     }
 
     pub fn pick_folder(&mut self, ctx: &Context, purpose: P) {
-        self.wait(ctx, purpose, AsyncFileDialog::new().pick_folder());
+        self.wait(ctx, purpose, || AsyncFileDialog::new().pick_folder());
     }
 
     pub fn save_file(&mut self, ctx: &Context, purpose: P, name: &str) {
-        self.wait(
-            ctx,
-            purpose,
-            AsyncFileDialog::new().set_file_name(name).save_file(),
-        );
+        self.wait(ctx, purpose, || {
+            AsyncFileDialog::new().set_file_name(name).save_file()
+        });
     }
 
-    fn wait(
-        &mut self,
-        ctx: &Context,
-        purpose: P,
-        dialog: impl Future<Output = Option<FileHandle>> + Send + 'static,
-    ) {
+    pub fn answer_next_with(&mut self, path: PathBuf) {
+        self.answer = Some(path);
+    }
+
+    /// On macOS, a dialog opens as soon as it is created, so `open` is not called in tests.
+    fn wait<F>(&mut self, ctx: &Context, purpose: P, open: impl FnOnce() -> F)
+    where
+        F: Future<Output = Option<FileHandle>> + Send + 'static,
+    {
         let (sender, receiver) = channel();
+        if let Some(path) = self.answer.take() {
+            let _ = sender.send(Some(path));
+            ctx.request_repaint();
+            self.open.push((purpose, receiver));
+            return;
+        }
+        let dialog = open();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let path = pollster::block_on(dialog).map(PathBuf::from);

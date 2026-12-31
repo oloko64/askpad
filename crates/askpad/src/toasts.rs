@@ -5,19 +5,29 @@ use std::{
     time::{Duration, Instant},
 };
 
-use askpad_core::{state::RequestValues, storage::Deleted};
+use askpad_core::{deletion::DeletedCollection, state::RequestValues, storage::Deleted};
 use eframe::egui::{Align2, Area, Context, Frame, Id, Order, RichText, Vec2};
+use uuid::Uuid;
 
 use crate::theme;
 
 const VISIBLE: Duration = Duration::from_secs(5);
 
 /// A deleted item that can be put back.
-pub struct Undo {
-    pub root: PathBuf,
-    pub deleted: Deleted,
-    /// They are only kept here, so that they are gone when the message is.
-    pub secrets: RequestValues,
+pub enum Undo {
+    Item {
+        root: PathBuf,
+        deleted: Deleted,
+        /// They are only kept here, so that they are gone when the message is.
+        secrets: RequestValues,
+    },
+    Collection(Box<DeletedCollection>),
+}
+
+impl Undo {
+    fn is_for(&self, id: Uuid) -> bool {
+        matches!(self, Self::Collection(deleted) if deleted.packed.collection == id)
+    }
 }
 
 struct Toast {
@@ -37,6 +47,18 @@ impl Toasts {
 
     pub fn undoable(&mut self, text: impl Into<String>, undo: Undo) {
         self.push(text.into(), false, Some(undo));
+    }
+
+    pub fn can_undo(&self, collection: Uuid) -> bool {
+        let mut undos = self.0.iter().filter_map(|toast| toast.undo.as_ref());
+        undos.any(|undo| undo.is_for(collection))
+    }
+
+    /// Removes the message of a collection that came back in another way.
+    pub fn forget_undo(&mut self, collection: Uuid) {
+        let is_other = |undo: &Undo| !undo.is_for(collection);
+        self.0
+            .retain(|toast| toast.undo.as_ref().is_none_or(is_other));
     }
 
     pub fn error(&mut self, text: impl Into<String>) {

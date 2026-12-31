@@ -762,6 +762,182 @@ fn deleted_items_can_be_restored_later() {
     assert_eq!(names(&harness, "api"), ["Login"]);
 }
 
+/// Files outside of the collections that belong to a collection.
+fn local_files_of(harness: &TestHarness, id: &str) -> usize {
+    fn search(dir: &Path, id: &str) -> usize {
+        let entries = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap());
+        entries
+            .map(|entry| {
+                let is_found = entry.path().display().to_string().contains(id);
+                let inside = if entry.path().is_dir() {
+                    search(&entry.path(), id)
+                } else {
+                    0
+                };
+                inside + usize::from(is_found)
+            })
+            .sum()
+    }
+    search(&harness.state().dir.path().join("local"), id)
+}
+
+fn delete_collection(harness: &mut TestHarness, name: &str) {
+    choose(harness, name, "Delete…");
+    harness.get_by_label("Delete collection?");
+    harness.get_by_label("Delete collection").click();
+    harness.run_steps(3);
+}
+
+/// Waits until the deletion cannot be undone any more.
+fn wait_until_undo_is_gone(harness: &mut TestHarness) {
+    let start = Instant::now();
+    while harness.query_by_label("Undo").is_some() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still there");
+        std::thread::sleep(Duration::from_millis(50));
+        harness.step();
+    }
+    harness.step();
+}
+
+#[test]
+fn a_collection_is_deleted_only_after_a_question_and_can_be_undone() {
+    let (_runtime, server) = server(ResponseTemplate::new(200));
+    let mut harness = harness_with_secrets(&server);
+    let root = harness.state().dir.path().join("collections/api");
+    let id = collection(&harness, "api").id().to_string();
+    let files = local_files_of(&harness, &id);
+    assert!(files > 1);
+
+    choose(&mut harness, "api", "Delete…");
+    harness.get_by_label_contains("\"api\" has 1 request and 0 environments.");
+    harness.get_by_label_contains("1 open request has changes that are not saved.");
+    harness.get_by_label_contains("The values of its secrets are deleted for good.");
+    let shared = "The next push also deletes it";
+    assert!(harness.query_by_label_contains(shared).is_none());
+    click(&mut harness, "Cancel");
+    assert!(root.join("requests/login.json").exists());
+
+    delete_collection(&mut harness, "api");
+    assert!(!root.exists());
+    assert!(harness.query_by_label("api").is_none());
+    // The draft stays.
+    assert!(request(&mut harness).url.ends_with("/hush-draft"));
+    harness.get_by_label("Undo").click();
+    harness.run_steps(3);
+    assert_eq!(names(&harness, "api"), ["login"]);
+    let state = local_state(&harness, "api");
+    assert_eq!(state.values["collection"]["token"], "hush-secret");
+
+    // Nothing is deleted later, also not at the end.
+    let harness = restart(harness);
+    assert_eq!(local_files_of(&harness, &id), files);
+}
+
+#[test]
+fn the_local_data_of_a_collection_goes_when_undo_does() {
+    let mut harness = harness_with_own_secret();
+    click(&mut harness, "Add");
+    click(&mut harness, "New collection…");
+    fill(&mut harness, "Name", "other");
+    click(&mut harness, "Create");
+    let id = collection(&harness, "api").id().to_string();
+    let other = collection(&harness, "other").id().to_string();
+    choose(&mut harness, "other", "Settings…");
+    add_row(&mut harness, "key", "hush-other");
+    click(&mut harness, "Save");
+    delete_collection(&mut harness, "api");
+    assert!(local_files_of(&harness, &id) > 0);
+    wait_until_undo_is_gone(&mut harness);
+    assert_eq!(local_files_of(&harness, &id), 0);
+    assert!(local_files_of(&harness, &other) > 0);
+
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Deleted items…");
+    harness.get_by_label("Collection");
+    click(&mut harness, "Restore api");
+    harness.get_by_label("Nothing was deleted");
+    click(&mut harness, "Close");
+    assert_eq!(names(&harness, "api"), ["one"]);
+    click(&mut harness, "one");
+    let variable = &request(&mut harness).variables[0];
+    assert_eq!((&*variable.name, &*variable.value), ("token", ""));
+}
+
+#[test]
+fn a_running_request_leaves_nothing_behind_for_a_deleted_collection() {
+    let slow = ResponseTemplate::new(200).set_delay(Duration::from_secs(1));
+    let (_runtime, server) = server(slow);
+    let mut harness = harness_with_own_secret();
+    let id = collection(&harness, "api").id().to_string();
+    request(&mut harness).url = server.uri();
+    harness.run();
+    click(&mut harness, "Send");
+    harness.get_by_label("api").click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label("Delete…").click();
+    harness.run_steps(3);
+    harness.get_by_label("Delete collection").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Undo").is_some());
+    wait_for(&mut harness, "200");
+    quit(&mut harness);
+    assert_eq!(local_files_of(&harness, &id), 0);
+    // It is kept as a request outside of a collection.
+    let outside = "00000000-0000-0000-0000-000000000000";
+    assert!(local_files_of(&harness, outside) > 0);
+}
+
+#[test]
+fn an_interrupted_deletion_is_finished_at_the_next_start() {
+    for is_interrupted in [true, false] {
+        let mut harness = harness_with_own_secret();
+        let id = collection(&harness, "api").id().to_string();
+        delete_collection(&mut harness, "api");
+        assert!(local_files_of(&harness, &id) > 0);
+        if is_interrupted {
+            let state = harness.state_mut();
+            let dir = std::mem::replace(&mut state.dir, tempfile::tempdir().unwrap());
+            harness = harness_with_keys(dir, Arc::clone(&state.keys));
+        } else {
+            quit(&mut harness);
+        }
+        assert_eq!(local_files_of(&harness, &id), 0);
+    }
+}
+
+#[test]
+fn a_missing_collection_keeps_its_local_data() {
+    let harness = harness_with_own_secret();
+    let id = collection(&harness, "api").id().to_string();
+    let root = harness.state().dir.path().join("collections/api");
+    let files = local_files_of(&harness, &id);
+    std::fs::rename(&root, harness.state().dir.path().join("elsewhere")).unwrap();
+    let harness = restart(restart(harness));
+    assert_eq!(local_files_of(&harness, &id), files);
+}
+
+#[test]
+fn a_collection_is_not_deleted_while_the_secrets_are_locked() {
+    let mut harness = harness_with_own_secret();
+    set_password(&mut harness);
+    let mut harness = restart(harness);
+    click(&mut harness, "Continue without secrets");
+    harness.get_by_label("api").click_secondary();
+    harness.run();
+    assert!(!is_enabled(&harness, "Delete…"));
+    assert!(is_enabled(&harness, "Close"));
+}
+
+#[test]
+fn deleting_a_shared_collection_warns_about_the_next_push() {
+    let (mut harness, folder, _) = connected_harness();
+    choose(&mut harness, "api", "Delete…");
+    harness.get_by_label_contains("The next push also deletes it for everybody");
+    click(&mut harness, "Delete collection");
+    assert!(!folder.join("api").exists());
+    assert!(folder.join(".git").exists());
+}
+
 /// A server that only answers clients with a certificate. Returns its address, and the
 /// certificate and key of such a client.
 fn server_for_certificates() -> (tokio::runtime::Runtime, String, [String; 2]) {
@@ -4334,6 +4510,8 @@ fn an_export_warns_before_it_contains_secrets() {
             .query_by_label("Include the values of secrets")
             .is_none()
     );
+    harness.get_by_label("Format");
+    assert!(harness.query_by_label("Secrets").is_none());
     click(&mut harness, "Cancel");
 
     choose(&mut harness, "Shop", "Settings…");
@@ -4341,6 +4519,8 @@ fn an_export_warns_before_it_contains_secrets() {
     click(&mut harness, "Save");
     choose(&mut harness, "Shop", "Export…");
     let warning = "Everyone who has the file and this password";
+    let height = height_of_window(&harness, "modal");
+    harness.get_by_label("Secrets");
     assert!(harness.query_by_label_contains(warning).is_none());
     assert!(is_enabled(&harness, "Choose file…"));
     click(&mut harness, "Include the values of secrets");
@@ -4358,10 +4538,79 @@ fn an_export_warns_before_it_contains_secrets() {
     harness.get_by_label("The values of secrets are left out.");
     let checkbox = harness.query_by_label("Include the values of secrets");
     assert!(checkbox.is_none());
+    // The window gets smaller again, without a gap above the buttons.
+    assert!(height_of_window(&harness, "modal") < height);
     click(&mut harness, "Cancel");
     // The choice is not remembered.
     choose(&mut harness, "Shop", "Export…");
     assert!(harness.query_by_label_contains(warning).is_none());
+}
+
+/// Clicks a button that opens a file dialog, which gets this path.
+fn click_and_choose(harness: &mut TestHarness, label: &str, path: &Path) {
+    let app = harness.state_mut().app.as_mut().unwrap();
+    app.answer_dialog_with(path.to_owned());
+    click(harness, label);
+}
+
+#[test]
+fn secrets_are_exported_readable_only_after_a_second_question() {
+    let mut harness = harness_with_own_secret();
+    choose(&mut harness, "api", "Settings…");
+    add_row(&mut harness, "key", "hush-shared");
+    click(&mut harness, "Save");
+    let warning = "you are responsible for it";
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("api.json");
+    let inside = harness.state().dir.path().join("collections/api.json");
+
+    for path in [&inside, &target] {
+        choose(&mut harness, "api", "Export…");
+        assert!(harness.query_by_label("Not encrypted").is_none());
+        click(&mut harness, "Include the values of secrets");
+        // Encryption is selected each time.
+        harness.get_by_label_contains("Everyone who has the file and this password");
+        assert!(harness.query_by_label_contains(warning).is_none());
+        assert!(!is_enabled(&harness, "Choose file…"));
+
+        click(&mut harness, "Not encrypted");
+        harness.get_by_label_contains(warning);
+        assert!(harness.query_by_label("Password for the file").is_none());
+        let password_warning = "Everyone who has the file and this password";
+        assert!(harness.query_by_label_contains(password_warning).is_none());
+        assert!(harness.query_by_label("Choose file…").is_none());
+        click(&mut harness, "Continue");
+        harness.get_by_label("Export without encryption?");
+        harness.get_by_label_contains(warning);
+        assert!(!path.exists());
+        click_and_choose(&mut harness, "Export without encryption", path);
+        harness.run();
+    }
+    assert!(!inside.exists());
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(text.contains("hush-own") && text.contains("hush-shared"));
+
+    harness.state_mut().app.as_mut().unwrap().import(&target);
+    harness.run();
+    wait_for(&mut harness, "Added 1 request");
+    click(&mut harness, "OK");
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
+}
+
+#[test]
+fn a_readable_export_for_postman_leaves_the_secrets_out() {
+    let mut harness = harness_with_own_secret();
+    choose(&mut harness, "api", "Export…");
+    click(&mut harness, "Include the values of secrets");
+    click(&mut harness, "Not encrypted");
+    click(&mut harness, "For Postman");
+    harness.get_by_label("The values of secrets are left out.");
+    let target = harness.state().dir.path().join("api.json");
+    click_and_choose(&mut harness, "Choose file…", &target);
+    harness.run();
+    assert!(target.exists());
+    assert_eq!(files_with(&harness, "hush"), [""; 0]);
 }
 
 #[test]
@@ -4387,7 +4636,7 @@ fn an_encrypted_export_is_imported_with_its_password() {
     fill(&mut harness, "Password of the file", PASSWORD);
     click(&mut harness, "Import");
     wait_for(&mut harness, "Added 0 requests");
-    click(&mut harness, "OK");
+    click_when_shown(&mut harness, "OK");
     choose(&mut harness, "Moved", "Settings…");
     click(&mut harness, "Cancel");
     let state = local_state(&harness, "moved");

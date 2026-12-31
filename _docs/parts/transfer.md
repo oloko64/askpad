@@ -14,7 +14,11 @@
   - `example.rs` uses the values of the file first (`written`), then makes some up from the schema (`build`). Schemas can contain themselves or grow very fast, so `Budget` limits the depth, each example and all examples together. Keep every new walk through a schema inside it.
   - `target_of` only follows references inside the file. An import never opens another file or address.
 - A request that names a file of this computer is not trusted after an import. The file is in `State::unconfirmed_files` until the user confirms it.
-- Every file for others goes through `export::write`, which removes secrets with `Bundle::without_secrets`. There is no way to write a readable file with secrets.
+- Every file for others goes through `export::write`, which removes secrets with `Bundle::without_secrets`. The one exception is `export::write_readable`, for the user who chooses "Not encrypted".
+  - Only the confirmed path of the window may call it. It needs a warning and a second click each time (`Modal::ExportReadable`), and the choice is never remembered. Encryption stays the default.
+  - It refuses the collections folder and every collection, also through a link, and only the user can read the file.
+  - The user owns this file and is responsible for it: askpad does not encrypt it, track it or delete it.
+  - It is a normal bundle, so every version of askpad can import it. The import encrypts the values again, and none of them gets into a file of the collection.
 - An export with secrets is an `Encrypted` bundle with a password of its own (`export::write_encrypted`), only in the format of askpad. It does not use the key store, so it opens on every computer. Its version is 2, so older versions refuse it instead of importing an empty collection.
 - A readable file with settings that older versions would leave out has the version `EXTENDED_BUNDLE_VERSION` (`Bundle::needed_version`). All others keep version 1.
 - Folders keep their headers and auth (`Item::Folder`). Variables of folders in other programs are copied into the requests that need them (`Parent::add_variables`). Postman has no headers for folders and collections, so its export copies them into the requests.

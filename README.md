@@ -128,7 +128,9 @@ Some Linux systems have no key store. There, askpad needs a password.
 
 **Your secrets open only on this computer.** Another computer cannot open them, and neither can this one after its system was installed again, not even with the password. To move them, export your collections with their secrets. Nobody can recover a forgotten password or a lost key. You can then delete the encrypted data and enter your secrets again. The [security page](SECURITY.md) has the details.
 
-Deleted requests, folders and environments can be restored under "⚙", "Deleted items…", but without the values of their secrets.
+Deleted collections, requests, folders and environments can be restored under "⚙", "Deleted items…", but without the values of their secrets.
+
+To delete a collection, right-click it and choose "Delete…". Files in its folder that do not belong to askpad stay. If you share your collections, the next push deletes it for everybody. "Close" only takes a collection off the list.
 
 ## OAuth 2
 
@@ -200,6 +202,8 @@ After an import, askpad lists what it could not take over, such as scripts. The 
 From an OpenAPI or Swagger file, askpad makes a folder for each tag and a request for each operation, with the examples of the file or made-up values. Optional parameters and form fields are there, but off. The first server becomes `{{baseUrl}}`, and each other server becomes an environment. An id in the address without an example, such as `{{id}}`, stays empty, so you fill it in before you send. askpad does not load other files or addresses that the file refers to.
 
 Collections, folders and requests can be exported for askpad or for Postman (v2.1), which most other API clients can read too. The values of secrets are left out. For askpad, you can include them: the file is then encrypted with a password that you choose, and askpad asks for it during the import. This is also the way to move your secrets to another computer.
+
+You can also choose "Not encrypted", for example for a script. askpad then warns you and asks again, each time. **Everyone who can read such a file can read your secrets, and you are responsible for it:** askpad does not protect it, track it or delete it. It cannot be saved with your collections.
 
 ## Shortcuts
 
